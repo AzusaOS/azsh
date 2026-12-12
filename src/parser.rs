@@ -151,6 +151,9 @@ pub struct Parser<'a> {
     /// Reading the word of `${x-word}` (`-`, `=`, `?`, `+`) in double
     /// quotes: single quotes are text there.
     dq_default: bool,
+    /// Reading a `"..."` inside the word of a `"${x-word}"`: there a
+    /// backslash quotes any character, as outside double quotes.
+    dq_unescape: bool,
     /// `shopt -s extglob`: `@(...)` and the like are patterns (else `(`
     /// there is a syntax error, as in bash).
     extglob: bool,
@@ -201,6 +204,7 @@ impl<'a> Parser<'a> {
             posix: false,
             in_dq_param: false,
             dq_default: false,
+            dq_unescape: false,
             extglob: true,
             cond_pattern: false,
             funsub: 0,
@@ -1916,6 +1920,11 @@ impl<'a> Parser<'a> {
         // regular expression, where blanks and operators are text.
         let mut group_depth = 0usize;
         let regex = std::mem::take(&mut self.regex);
+        // The word of `"${x-word}"` follows double-quote rules.
+        let dq_word = mode == Mode::Brace && self.dq_default;
+        // In `"${x-'w'}"`, a single-quoted span: text, in which `}`
+        // does not end the word.
+        let mut in_sq = false;
 
         fn flush(parts: &mut Word, lit: &mut Vec<u8>, quoted: bool) {
             if !lit.is_empty() {
@@ -1958,6 +1967,10 @@ impl<'a> Parser<'a> {
         let start_line = self.line();
         loop {
             let Some(b) = self.peek() else {
+                if in_sq {
+                    let line = self.line();
+                    return self.eof_err_at("matching `''", line);
+                }
                 if mode == Mode::Cond && group_depth > 0 {
                     // An open `(` of a pattern or regular expression.
                     return self.eof_err_at("matching `)'", start_line);
@@ -2003,7 +2016,7 @@ impl<'a> Parser<'a> {
             match mode {
                 Mode::Normal | Mode::Cond if is_meta(b) => break,
                 Mode::DQuote if b == b'"' => break,
-                Mode::Brace if b == b'}' => break,
+                Mode::Brace if b == b'}' && !in_sq => break,
                 Mode::BraceSlash if b == b'}' || b == b'/' => break,
                 Mode::Index => {
                     if b == b'[' {
@@ -2041,18 +2054,22 @@ impl<'a> Parser<'a> {
                             lit.push(b'\\');
                         }
                         (Mode::DQuote | Mode::HereDoc | Mode::Arith, Some(c))
-                            if !matches!(c, b'$' | b'`' | b'"' | b'\\' | b'\n')
-                                || (mode == Mode::HereDoc && c == b'"') =>
+                            if (!matches!(c, b'$' | b'`' | b'"' | b'\\' | b'\n')
+                                || (mode == Mode::HereDoc && c == b'"'))
+                                && !(mode == Mode::DQuote && self.dq_unescape) =>
                         {
                             self.pos += 1;
                             lit.push(b'\\');
                         }
-                        // `"${x+\b}"`: as in double quotes (and `\}`).
+                        // A single-quoted span ends at its `'` whatever
+                        // comes before.
+                        (Mode::Brace, Some(b'\'')) if in_sq => {
+                            self.pos += 1;
+                            lit.push(b'\\');
+                        }
                         (Mode::Brace, Some(c))
-                            if self.dq_default
-                                && !matches!(c, b'$' | b'`' | b'"' | b'\\' | b'}') =>
+                            if dq_word && !matches!(c, b'$' | b'`' | b'"' | b'\\' | b'}') =>
                         {
-                            // Both are text (`\'` starts no quote).
                             self.pos += 2;
                             lit.extend_from_slice(&[b'\\', c]);
                         }
@@ -2069,15 +2086,13 @@ impl<'a> Parser<'a> {
                     lit.push(b'\'');
                     self.pos += 1;
                 }
-                b'\'' if mode == Mode::Brace && self.dq_default => {
-                    let rest = &self.src[self.pos + 1..];
-                    let Some(end) = rest.iter().position(|&c| c == b'\'') else {
-                        let line = self.line();
-                        return self.eof_err_at("matching `''", line);
-                    };
-                    lit.extend_from_slice(&self.src[self.pos..self.pos + end + 2]);
-                    self.pos += end + 2;
+                b'\'' if dq_word => {
+                    in_sq = !in_sq;
+                    lit.push(b'\'');
+                    self.pos += 1;
                 }
+                // `"` in such a span is removed.
+                b'"' if in_sq => self.pos += 1,
                 b'\''
                     if matches!(
                         mode,
@@ -2110,7 +2125,10 @@ impl<'a> Parser<'a> {
                     flush(&mut parts, &mut lit, text_quoted);
                     self.pos += 1;
                     let line = self.line();
-                    let inner = self.parse_word(Mode::DQuote).map_err(|mut e| {
+                    let unescape = std::mem::replace(&mut self.dq_unescape, dq_word);
+                    let inner = self.parse_word(Mode::DQuote);
+                    self.dq_unescape = unescape;
+                    let inner = inner.map_err(|mut e| {
                         if e.incomplete && e.msg.ends_with("matching `\"'") {
                             e.line = line;
                         }
@@ -2221,6 +2239,13 @@ impl<'a> Parser<'a> {
     /// `)`. As bash, the input ending inside is "unexpected EOF while
     /// looking for matching `)'", whatever construct was open.
     fn subst_list(&mut self) -> R<Program> {
+        let unescape = std::mem::take(&mut self.dq_unescape);
+        let r = self.subst_list_inner();
+        self.dq_unescape = unescape;
+        r
+    }
+
+    fn subst_list_inner(&mut self) -> R<Program> {
         // `$( )`: no command.
         let save = self.pos;
         self.skip_linebreaks()?;
@@ -2325,15 +2350,16 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 // Inside double quotes (directly, or in the word of a
                 // `${...}` that is).
-                let saved = (self.in_dq_param, self.dq_default);
+                let saved = (self.in_dq_param, self.dq_default, self.dq_unescape);
                 self.in_dq_param = mode == Mode::DQuote
                     || (saved.0 && matches!(mode, Mode::Brace | Mode::BraceSlash));
                 self.dq_default = false;
+                self.dq_unescape = false;
                 let r = match self.parse_braced_param() {
                     Err(e) if e.msg == "bad substitution" => self.bad_substitution(start, e),
                     r => r.map(Some),
                 };
-                (self.in_dq_param, self.dq_default) = saved;
+                (self.in_dq_param, self.dq_default, self.dq_unescape) = saved;
                 r
             }
             b'[' => {
@@ -2529,7 +2555,8 @@ impl<'a> Parser<'a> {
         param.op = match self.peek() {
             Some(c @ (b'-' | b'=' | b'?' | b'+')) => {
                 self.pos += 1;
-                self.dq_default = self.in_dq_param;
+                // The word of `?` is read as if unquoted.
+                self.dq_default = self.in_dq_param && c != b'?';
                 let word = self.parse_word(Mode::Brace);
                 self.dq_default = false;
                 let word = word?;
