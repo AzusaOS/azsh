@@ -30,15 +30,35 @@ fn borrow(fd: i32) -> BorrowedHandle<'static> {
     unsafe { BorrowedHandle::borrow_raw(fd) }
 }
 
+/// The error (`errno`) of the last failed write to standard output, for
+/// the "write error" message of the builtin that wrote.
+static STDOUT_ERROR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The error of the last failed write to standard output since the last
+/// call, if any.
+pub fn take_stdout_error() -> Option<i32> {
+    match STDOUT_ERROR.swap(0, std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        e => Some(e),
+    }
+}
+
 /// Writes all of `buf` to `fd`, retrying on short writes and `EINTR`.
 pub fn write_all(fd: i32, mut buf: &[u8]) -> Result<()> {
     while !buf.is_empty() {
-        match oscall::io::write(borrow(fd), buf) {
-            Ok(0) => return Err(Error::from_raw_os_error(errno::EIO)),
-            Ok(n) => buf = &buf[n..],
-            Err(e) if e.raw_os_error() == errno::EINTR => {}
-            Err(e) => return Err(e),
+        let e = match oscall::io::write(borrow(fd), buf) {
+            Ok(0) => Error::from_raw_os_error(errno::EIO),
+            Ok(n) => {
+                buf = &buf[n..];
+                continue;
+            }
+            Err(e) if e.raw_os_error() == errno::EINTR => continue,
+            Err(e) => e,
+        };
+        if fd == 1 {
+            STDOUT_ERROR.store(e.raw_os_error(), std::sync::atomic::Ordering::Relaxed);
         }
+        return Err(e);
     }
     Ok(())
 }

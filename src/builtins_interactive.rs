@@ -58,7 +58,9 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 }
                 _ => {
                     sh.error(format!("history: -{}: invalid option", c as char));
-                    sh.error("history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]");
+                    crate::builtins::usage(
+                        "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]",
+                    );
                     return Ok(2);
                 }
             }
@@ -282,7 +284,9 @@ pub fn fc(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 }
                 _ => {
                     sh.error(format!("fc: -{}: invalid option", c as char));
-                    sh.error("fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]");
+                    crate::builtins::usage(
+                        "fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]",
+                    );
                     return Ok(2);
                 }
             }
@@ -422,6 +426,7 @@ fn parse_spec(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<SpecArgs, i32> {
     let mut i = 1;
     let usage = |sh: &Shell, msg: String| {
         sh.error(format!("{name}: {msg}"));
+        crate::builtins::builtin_usage(name);
         2
     };
     while i < a.len() {
@@ -600,7 +605,9 @@ pub fn complete(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         comp.initial = Some(r.spec.clone());
     }
     if r.names.is_empty() && !special {
-        sh.error("complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]");
+        crate::builtins::usage(
+            "complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]",
+        );
         return Ok(2);
     }
     for n in r.names {

@@ -639,8 +639,8 @@ pub fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             Ok(status)
         }
         None => {
-            if let Err(e) = sys::write_all(1, &buf) {
-                sh.error(format!("printf: write error: {}", sys::strerror(e)));
+            if sys::write_all(1, &buf).is_err() {
+                // The caller reports the error.
                 return Ok(1);
             }
             Ok(status)

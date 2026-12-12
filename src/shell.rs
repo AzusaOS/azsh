@@ -486,6 +486,7 @@ impl Shell {
                             if !caught {
                                 return Err(Flow::Discard(hard));
                             }
+                            self.misc.discard_status = None;
                             if kind != TextKind::Script || self.status == 0 {
                                 self.status = 1;
                             }
@@ -600,6 +601,7 @@ impl Shell {
                             Err(Flow::Exit(n)) => return self.finish(n),
                             Err(Flow::Return(n) | Flow::Error(n)) => self.status = n,
                             Err(Flow::Discard(_)) => {
+                                self.misc.discard_status = None;
                                 if self.status == 0 {
                                     self.status = 1;
                                 }
@@ -721,7 +723,7 @@ impl Shell {
                 self.close_procsubs(mark);
             }
             if let Err(Flow::Discard(_)) = r {
-                self.status = 1;
+                self.status = self.misc.discard_status.unwrap_or(1);
             }
             let (status, errexit_applies) = r?;
             self.status = status;
@@ -1750,7 +1752,7 @@ impl Shell {
                 // Outside POSIX mode, bash keeps them only for the
                 // builtin, as for any other.
                 let mut saved = self.push_temp_assigns(&assigns);
-                let r = self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
+                let r = self.with_redirects(&cmd.redirects, |sh| builtins::call(sh, b, &argv));
                 let unexport = argv[1..]
                     .iter()
                     .any(|a| a.starts_with(b"-") && a.contains(&b'n'));
@@ -1771,7 +1773,7 @@ impl Shell {
             if !self.specials.interactive_shell {
                 return self.run_special_posix(b, cmd, &argv);
             }
-            return self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
+            return self.with_redirects(&cmd.redirects, |sh| builtins::call(sh, b, &argv));
         }
         if let Some(body) = self.funcs.get(name).cloned() {
             let saved = self.push_temp_assigns(&assigns);
@@ -1781,7 +1783,7 @@ impl Shell {
         }
         if let Some(b) = builtins::regular_enabled(self, name) {
             let saved = self.push_temp_assigns(&assigns);
-            let r = self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
+            let r = self.with_redirects(&cmd.redirects, |sh| builtins::call(sh, b, &argv));
             self.pop_temp_assigns(saved);
             return r;
         }
@@ -1868,7 +1870,7 @@ impl Shell {
             Err(Flow::Error(n)) => return Err(Flow::Exit(n)),
             Err(f) => return Err(f),
         };
-        let r = b(self, argv);
+        let r = builtins::call(self, b, argv);
         self.restore_redirects(saved);
         match r {
             // A usage error (not the status of what `eval` or `.` ran).
@@ -2069,7 +2071,9 @@ impl Shell {
                     }
                     c => {
                         self.error(format!("exec: -{}: invalid option", c as char));
-                        self.error("exec: usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]");
+                        crate::builtins::usage(
+                            "exec: usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]",
+                        );
                         return Ok(2);
                     }
                 }
