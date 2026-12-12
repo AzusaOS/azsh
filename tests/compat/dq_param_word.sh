@@ -38,3 +38,9 @@ echo "${a#aaaa'$(aaaa)'aaaa\'}"
 unset a
 echo "${a-'$(echo x)'}"
 echo "${a-'$(echo "x y")'}"
+# Here-documents: the same rules, and $'...' in a ${...} is text.
+y=/h
+while IFS= read -r l; do echo "$l"; done <<X
+${none-'x'} ${none-\a\}} ${none-"\a"} ${none-'$y'} ${none#'a'} ${none-'}'}
+${none-a$'\x41'b} "${none-$'\x41'}" $(echo $'\x41')
+X

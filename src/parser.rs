@@ -168,6 +168,9 @@ pub struct Parser<'a> {
     /// The next [`parse_word`](Parser::parse_word) reads the inside of
     /// a single-quoted span of `"${x-'w'}"`, up to the end of the input.
     sq_span: bool,
+    /// Reading an unquoted here-document body (outside any `$(...)`):
+    /// `$'...'` in a `${...}` there is text.
+    heredoc: bool,
 }
 
 fn is_meta(b: u8) -> bool {
@@ -216,6 +219,7 @@ impl<'a> Parser<'a> {
             funsub: 0,
             comsub: 0,
             sq_span: false,
+            heredoc: false,
         }
     }
 
@@ -534,6 +538,7 @@ impl<'a> Parser<'a> {
             // As bash, a body that does not parse is an error when it is
             // expanded.
             let mut p = Parser::new(&body);
+            p.heredoc = true;
             match p.parse_word(Mode::HereDoc) {
                 Ok(w) => w,
                 Err(e) => vec![WordPart::Unparsed(body.clone(), e.msg, *line_no)],
@@ -2294,10 +2299,11 @@ impl<'a> Parser<'a> {
     /// looking for matching `)'", whatever construct was open.
     fn subst_list(&mut self) -> R<Program> {
         let unescape = std::mem::take(&mut self.dq_unescape);
+        let heredoc = std::mem::take(&mut self.heredoc);
         self.comsub += 1;
         let r = self.subst_list_inner();
         self.comsub -= 1;
-        self.dq_unescape = unescape;
+        (self.dq_unescape, self.heredoc) = (unescape, heredoc);
         r
     }
 
@@ -2421,7 +2427,7 @@ impl<'a> Parser<'a> {
                 // Inside double quotes (directly, or in the word of a
                 // `${...}` that is).
                 let saved = (self.in_dq_param, self.dq_default, self.dq_unescape);
-                self.in_dq_param = mode == Mode::DQuote
+                self.in_dq_param = matches!(mode, Mode::DQuote | Mode::HereDoc)
                     || (saved.0 && matches!(mode, Mode::Brace | Mode::BraceSlash));
                 self.dq_default = false;
                 self.dq_unescape = false;
@@ -2459,7 +2465,7 @@ impl<'a> Parser<'a> {
                 let expr = p.parse_word(Mode::Arith)?;
                 Ok(Some(WordPart::OldArith(expr)))
             }
-            b'\'' if !matches!(mode, Mode::DQuote | Mode::HereDoc) => {
+            b'\'' if !matches!(mode, Mode::DQuote | Mode::HereDoc) && !self.heredoc => {
                 self.pos += 1;
                 self.parse_ansi_c().map(Some)
             }

@@ -35,4 +35,6 @@ dq_param_word.sh: line 31: x: $y a \ }
 4
 'x'
 'x y'
+'x' \a} a '/h'  '}'
+a$'\x41'b "$'\x41'" A
 [exit 0]
