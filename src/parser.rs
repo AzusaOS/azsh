@@ -2128,7 +2128,7 @@ impl<'a> Parser<'a> {
         // Aliases are expanded inside, as bash does.
         let prog = match self.aliases {
             Some(map) => {
-                let mut r = Reader::new(&inner);
+                let mut r = Reader::new(&inner).starting_at_line(line);
                 let mut out = Vec::new();
                 loop {
                     match r.next_command(Some(map)) {
@@ -2138,7 +2138,18 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            None => Parser::parse_all(&inner),
+            // Lines are counted as in the text around it (`$LINENO`).
+            None => {
+                let mut p = Parser::new(&inner).starting_at_line(line);
+                let mut out = Vec::new();
+                loop {
+                    match p.next_command() {
+                        Ok(Some(mut c)) => out.append(&mut c),
+                        Ok(None) => break Ok(out),
+                        Err(e) => break Err(e),
+                    }
+                }
+            }
         }
         .map_err(|mut e| {
             e.incomplete = false;

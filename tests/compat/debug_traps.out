@@ -1,0 +1,30 @@
+debug 14 main
+debug 15 main
+debug 7 f
+debug 8 f
+in f
+debug 9 f
+debug_traps.sh: line 9: caller: foo: invalid number
+caller: usage: caller [expr]
+debug 9 f
+debug 7 f
+debug 6 pr
+debug 6 pr
+return 7 f
+debug 16 main
+debug 17 main
+sourced 1
+return 17 main
+debug 18 main
+debug 19 main
+debug 1 source
+sourced 1
+debug 19 main
+debug 6 pr
+debug 6 pr
+return 19 main
+debug 20 main
+debug 21 main
+22 22 22
+24
+[exit 0]

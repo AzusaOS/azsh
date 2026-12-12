@@ -638,7 +638,8 @@ impl Shell {
 
     /// Runs the `RETURN` trap after a function or a sourced file.
     pub fn run_return_trap(&mut self) -> Result<(), Flow> {
-        if self.traps.in_return {
+        // Not for a function the `DEBUG` trap calls either (bash).
+        if self.traps.in_return || self.traps.in_debug {
             return Ok(());
         }
         if let Some(cmd) = self.traps.ret.clone() {

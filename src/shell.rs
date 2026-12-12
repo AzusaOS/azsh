@@ -2702,6 +2702,12 @@ impl Shell {
         self.source_depth += 1;
         self.trace_level += 1;
         let old_input = self.specials.input_name.take();
+        // Without `set -T`, the file runs without the `DEBUG` trap (bash).
+        let saved_debug = if self.opts.functrace {
+            None
+        } else {
+            self.traps.debug.take()
+        };
         let r = self.run_source(&src);
         self.specials.input_name = old_input;
         let r = match r {
@@ -2720,13 +2726,17 @@ impl Shell {
         // The `RETURN` trap runs once the file is done with, at the line
         // of the `.` command: a `return` in it is for the function that
         // sourced the file, as in bash.
-        match (r, self.traps.ret.is_some()) {
+        let r = match (r, self.traps.ret.is_some()) {
             (Ok(st), true) => {
                 self.specials.lineno = line;
                 self.run_return_trap().map(|()| st)
             }
             (r, _) => r,
+        };
+        if saved_debug.is_some() && self.traps.debug.is_none() {
+            self.traps.debug = saved_debug;
         }
+        r
     }
 }
 
