@@ -1,0 +1,22 @@
+4 three four five 0 1 2 3
+3 0 2 3 three four five
+0=one;2=three four;3=five;
+assoc has 3 keys, other key=2, x=y
+key set
+nope unset
+2
+pple anana herry apple bANana cherry Apple Banana Cherry
+banana cherry
+2 5 10 ten
+apple,banana,cherry
+4
+added
+declare -a d=([0]="x" [3]="y z")
+declare -A e=([a]="1" )
+2: second line
+w3
+sum=6 max_idx=2
+empty count 0
+a_b c_d
+[] []
+[exit 0]

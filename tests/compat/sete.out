@@ -1,0 +1,11 @@
+after false in f (not reached under set -e unless in a condition)
+f in if: true
+after false in f (not reached under set -e unless in a condition)
+after && list
+x=subst continues
+subshell +e continues
+subshell status 1
+test || ok
+before failing command
+cleanup ran: 1
+[exit 1]

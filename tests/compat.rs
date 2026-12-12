@@ -1,0 +1,86 @@
+//! Differential harness: every `tests/compat/NAME.sh` runs under azsh and
+//! its output (stdout and stderr interleaved, then an `[exit N]` line)
+//! must equal `tests/compat/NAME.out`, which was produced by bash 5.3.
+//!
+//! The scripts are self-contained idioms taken from real-world scripts
+//! (autoconf, bash-completion, profile files...). They run with a pinned
+//! environment: an empty scratch directory as the working directory,
+//! `PATH=/nonexistent` (no external commands), `LC_ALL=C.UTF-8`, `TZ=UTC`.
+//!
+//! To regenerate the expected outputs with bash:
+//!
+//! ```console
+//! $ AZSH_COMPAT_BASH=/bin/bash cargo test --test compat
+//! ```
+//!
+//! which runs the same harness under that shell and writes the `.out`
+//! files instead of comparing.
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Runs `script` (copied into a fresh directory) under `shell`; returns
+/// its interleaved output followed by `[exit N]`.
+fn run(shell: &str, is_azsh: bool, script: &Path, n: usize) -> String {
+    let dir = std::env::temp_dir().join(format!("azsh-compat-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let name = script.file_name().unwrap();
+    fs::copy(script, dir.join(name)).unwrap();
+    let out_path = dir.join(".output");
+    let out = File::create(&out_path).unwrap();
+    let mut cmd = Command::new(shell);
+    if is_azsh {
+        cmd.arg("--system-path");
+    }
+    let status = cmd
+        .arg(name)
+        .current_dir(&dir)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .env("HOME", "/nonexistent")
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .status()
+        .expect("start the shell");
+    let mut text = fs::read(&out_path).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    text.extend_from_slice(format!("[exit {}]\n", status.code().unwrap_or(-1)).as_bytes());
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+#[test]
+fn compat_scripts() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/compat");
+    let mut scripts: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "sh"))
+        .collect();
+    scripts.sort();
+    assert!(!scripts.is_empty());
+    let regen = std::env::var("AZSH_COMPAT_BASH").ok();
+    let mut failed = Vec::new();
+    for (n, script) in scripts.iter().enumerate() {
+        let expected_path = script.with_extension("out");
+        if let Some(bash) = &regen {
+            fs::write(&expected_path, run(bash, false, script, n)).unwrap();
+            continue;
+        }
+        let got = run(env!("CARGO_BIN_EXE_azsh"), true, script, n);
+        let expected = fs::read_to_string(&expected_path)
+            .unwrap_or_else(|_| panic!("missing {}", expected_path.display()));
+        if got != expected {
+            eprintln!(
+                "--- {} differs\n=== expected (bash)\n{expected}=== got (azsh)\n{got}",
+                script.display()
+            );
+            failed.push(script.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    assert!(failed.is_empty(), "compat scripts differ: {failed:?}");
+}

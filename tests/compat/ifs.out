@@ -1,0 +1,17 @@
+root 0 /root /bin/bash
+7 fields, 6th=/root
+3 [a  b]
+3
+3: lead|trail
+a,b,c
+abc
+a b c
+3 lines: two words
+[spaced value]
+[  spaced value  ]
+4: a b  c
+[/nonexistent:/also/missing::/x]
+1|2 3 4
+(x)(y)(z)
+(x y)(z)
+[exit 0]

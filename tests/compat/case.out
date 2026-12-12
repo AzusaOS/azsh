@@ -1,0 +1,32 @@
+x86_64-pc-linux-gnu: linux x86
+i686-w64-mingw32: windows x86
+arm-linux-gnueabihf: other arm
+aarch64-apple-darwin20: mac arm
+sparc-sun-solaris2.11: solaris other
+: empty other
+a b -> quoted-space
+* -> star
+[x] -> bracket
+x] -> close
+-v -> short
+-- -> dashdash
+\ -> backslash
+ab* -> prefix
+a.c matches unquoted pattern
+x*.c matches unquoted pattern
+one
+one-or-two
+one-or-two
+two-or-three
+two-or-three
+a other
+Z upper
+5 digit
+_ other
+' ' not alnum
+paren-pattern
+empty-matches
+foo.tar.gz tarball
+foo.zip other
+README no dot
+[exit 0]

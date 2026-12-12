@@ -1,0 +1,16 @@
+unknown option: -z
+prefix=/opt verbose=2 files=[a.c b.c]
+enable_foo_bar=yes enable_x=yes
+prefix=with space verbose=0 files=[]
+enable_foo_bar=yes enable_x=yes
+a
+b=1
+bad -x
+rest: x y
+a
+b=2
+rest: z
+missing arg for -b
+rest: 
+out=out long=val rest=-notopt last
+[exit 0]

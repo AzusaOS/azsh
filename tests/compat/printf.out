@@ -1,0 +1,32 @@
+a|    b|c    |de
+1 2     3 4    | 00005 +6 ff FF 10 0xff 010
+hw
+a	b
+c
+A
+A
+a\ b
+it\'s
+''
+\$x
+$'tab\t'
+one
+two
+three
+a=1
+b=2
+c=
+%
+  3.1|1.234568e+04|0.0001
+007-x
+65
+66
+   42
+ab    |
+no newline
+31
+8
+-3
+[       abc]
+status: 0 1
+[exit 0]

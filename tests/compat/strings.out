@@ -1,0 +1,25 @@
+libfoo.so.1.2.3 /usr/local/lib local/lib/libfoo.so.1.2.3 /usr/local/lib/libfoo
+/usr/local/LIB/libfoo.so.1.2.3 /usr/local/LIB/LIBfoo.so.1.2.3 USR/local/lib/libfoo.so.1.2.3 /usr/local/lib/libfoo.so.1.2.THREE
+HELLO WORLD hello world Hello World hELLO wORLD 11 World Hello Wor rld
+[default] [] [unset] [alt] []
+assigned
+[padded text]
+<a><b><><c>
+[----------]
+under /usr
+match libfoo.so.1 foo 1
+1.2: major=1 minor=2 patch=0
+1.2.3: major=1 minor=2 patch=3
+x.y: no
+gt
+eq
+lt
+a:97 b:98 c:99 
+chr=B
+SHOUT quiet
+'a '\''b'\'' $c'
+'x' 'y z'
+/USR/LOCAL/LIB/LIBFOO.SO.1.2.3
+/a/b c.txt c txt
+Xaaa -bbb- ...-...-... ^aa-bbb-aaa aaa-bbb-aa$
+[exit 0]
