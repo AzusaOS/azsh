@@ -1582,6 +1582,20 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     };
     let mut pos = 0;
     let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\n') && ifs.contains(&c);
+    // Past the separator at `k`: IFS whitespace, at most one other IFS
+    // character, IFS whitespace.
+    let skip_sep = |l: &[u8], mut k: usize| {
+        while k < l.len() && ws(l[k]) {
+            k += 1;
+        }
+        if k < l.len() && is_sep(l, k) && !ws(l[k]) {
+            k += 1;
+            while k < l.len() && ws(l[k]) {
+                k += 1;
+            }
+        }
+        k
+    };
     let status = if timed_out {
         142
     } else if got_eof {
@@ -1604,9 +1618,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 pos += 1;
             }
             fields.push(unmark(&line[start..pos]));
-            if pos < line.len() {
-                pos += 1;
-            }
+            pos = skip_sep(&line, pos);
         }
         sh.set_array_var(&name, fields)?;
         return Ok(status);
@@ -1620,6 +1632,16 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             while end > pos && ws(line[end - 1]) && (raw || end < 2 || line[end - 2] != 0xff) {
                 end -= 1;
             }
+            // One field and the separator after it: the separator goes
+            // (`IFS=: read a b <<< 1:2:` sets b to 2).
+            let rest = &line[..end];
+            let mut field_end = pos;
+            while field_end < end && !is_sep(rest, field_end) {
+                field_end += 1;
+            }
+            if field_end < end && skip_sep(rest, field_end) == end {
+                end = field_end;
+            }
             let v = unmark(&line[pos..end]);
             pos = line.len();
             v
@@ -1629,9 +1651,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 pos += 1;
             }
             let v = unmark(&line[start..pos]);
-            if pos < line.len() {
-                pos += 1;
-            }
+            pos = skip_sep(&line, pos);
             v
         };
         if !is_name(name) {

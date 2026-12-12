@@ -38,3 +38,10 @@ read -r a b <<< "1 2 3 4"; echo "$a|$b"
 set -- "x y" z
 for i in $@; do printf '(%s)' "$i"; done; echo
 for i in "$@"; do printf '(%s)' "$i"; done; echo
+# read: a separator is IFS whitespace around at most one other IFS
+# character; the last variable loses one trailing separator
+for s in "1:2:" "1:2::" "1:2 :" " 1 : 2 :: " "a b:" "1: :"; do
+  IFS=': ' read -r a b <<< "$s"; printf '[%s][%s] ' "$a" "$b"
+  IFS=: read -r a b <<< "$s"; printf '[%s][%s] ' "$a" "$b"
+  IFS=': ' read -ra f <<< "$s"; printf '<%s>' "${f[@]}"; echo
+done
