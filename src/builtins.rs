@@ -513,6 +513,10 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
     };
 
+    if oscall::fs::metadata(&path[..]).is_ok_and(|m| m.is_dir()) {
+        sh.error(format!("{name}: {}: is a directory", lossy(&path)));
+        return Ok(1);
+    }
     let args = (a.len() > 2).then(|| a[2..].to_vec());
     sh.source_file(&path, args)
 }
@@ -1798,6 +1802,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut timed_out = false;
     let mut count = 0usize;
     let mut b = [0u8; 1];
+    let read_error = std::cell::Cell::new(None);
     let mut next = |b: &mut [u8; 1]| -> Option<bool> {
         if let Some(q) = edited.as_mut() {
             return Some(match q.pop_front() {
@@ -1814,7 +1819,13 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 return None;
             }
         }
-        Some(matches!(sys::read(fd, b), Ok(1)))
+        Some(match sys::read(fd, b) {
+            Ok(n) => n == 1,
+            Err(e) => {
+                read_error.set(Some(e));
+                false
+            }
+        })
     };
     loop {
         if let Some(n) = nchars
@@ -1859,6 +1870,10 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         line.push(c);
     }
     drop(guard);
+    if let Some(e) = read_error.take() {
+        sh.error(format!("read: {fd}: read error: {}", sys::strerror(e)));
+        return Ok(1);
+    }
     if exact {
         let v = line.clone();
         sh.set_var(&names[0], v)?;
