@@ -726,20 +726,34 @@ impl<'a> Parser<'a> {
         r
     }
 
+    /// `( list )`, from its `(`.
+    fn parse_subshell(&mut self) -> R<Command> {
+        self.pos += 1;
+        let body = self.parse_compound_list(&[])?;
+        if !self.eat(b")") {
+            return self.unexpected();
+        }
+        self.finish_compound(Compound::Subshell(body))
+    }
+
     fn parse_command_inner(&mut self) -> R<Command> {
         if self.starts_with(b"((") {
             let line = self.line();
+            let (start, pending) = (self.pos, self.pending.len());
             self.pos += 2;
-            let expr = self.parse_word(Mode::Arith)?;
-            return self.finish_compound(Compound::Arith(expr, line));
+            match self.parse_word(Mode::Arith) {
+                Ok(expr) => return self.finish_compound(Compound::Arith(expr, line)),
+                // `((cmd) )`: nested subshells, as bash reads it.
+                Err(e) if !e.incomplete => {
+                    self.pos = start;
+                    self.pending.truncate(pending);
+                    return self.parse_subshell().map_err(|_| e);
+                }
+                Err(e) => return Err(e),
+            }
         }
         if self.peek() == Some(b'(') {
-            self.pos += 1;
-            let body = self.parse_compound_list(&[])?;
-            if !self.eat(b")") {
-                return self.unexpected();
-            }
-            return self.finish_compound(Compound::Subshell(body));
+            return self.parse_subshell();
         }
         match self.peek_reserved() {
             Some(b"{") => {
@@ -1660,6 +1674,17 @@ impl<'a> Parser<'a> {
         Ok(WordPart::CmdSub(prog))
     }
 
+    /// `$(...)` from its `(`.
+    fn parse_dollar_paren(&mut self) -> R<Option<WordPart>> {
+        self.pos += 1;
+        let prog = self.parse_compound_list(&[])?;
+        self.skip_linebreaks()?;
+        if !self.eat(b")") {
+            return self.unexpected();
+        }
+        Ok(Some(WordPart::CmdSub(prog)))
+    }
+
     /// After a `$`: the expansion, or `None` for a literal `$`.
     fn parse_dollar(&mut self, mode: Mode) -> R<Option<WordPart>> {
         let Some(b) = self.peek() else {
@@ -1667,19 +1692,21 @@ impl<'a> Parser<'a> {
         };
         match b {
             b'(' if self.peek_at(1) == Some(b'(') => {
+                let (start, pending) = (self.pos, self.pending.len());
                 self.pos += 2;
-                let expr = self.parse_word(Mode::Arith)?;
-                Ok(Some(WordPart::Arith(expr)))
-            }
-            b'(' => {
-                self.pos += 1;
-                let prog = self.parse_compound_list(&[])?;
-                self.skip_linebreaks()?;
-                if !self.eat(b")") {
-                    return self.unexpected();
+                match self.parse_word(Mode::Arith) {
+                    Ok(expr) => Ok(Some(WordPart::Arith(expr))),
+                    // `$((cmd) )` is not arithmetic: bash reads it as a
+                    // command substitution of a subshell.
+                    Err(e) if !e.incomplete => {
+                        self.pos = start;
+                        self.pending.truncate(pending);
+                        self.parse_dollar_paren().map_err(|_| e)
+                    }
+                    Err(e) => Err(e),
                 }
-                Ok(Some(WordPart::CmdSub(prog)))
             }
+            b'(' => self.parse_dollar_paren(),
             b'{' => {
                 let start = self.pos - 1;
                 self.pos += 1;

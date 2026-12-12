@@ -33,3 +33,6 @@ echo "${!ac_*}"
 # nested eval and set --
 eval set -- "'one two' three"
 echo "$#: $1"
+# $(( and (( that are not arithmetic: a subshell inside
+x=$((echo nested) ); echo "$x"
+((echo sub) ; echo shell)

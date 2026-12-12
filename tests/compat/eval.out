@@ -12,4 +12,7 @@ empty status 0
 yes
 ac_cv_foo ac_x ac_y
 2: one two
+nested
+sub
+shell
 [exit 0]
