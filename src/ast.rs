@@ -53,6 +53,8 @@ pub struct Param {
     /// brace expansion may put more name characters after it, which then
     /// are part of the name (`$x{a,b}` is `$xa $xb`, as in bash).
     pub bare: bool,
+    /// Written with braces (`${name}`), which printing keeps.
+    pub braced: bool,
 }
 
 impl Param {
@@ -64,6 +66,7 @@ impl Param {
             index: None,
             indirect: false,
             bare: false,
+            braced: false,
         }
     }
 }

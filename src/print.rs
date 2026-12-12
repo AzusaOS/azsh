@@ -579,8 +579,19 @@ impl Printer {
                         match p {
                             WordPart::Quoted(s) | WordPart::Lit(s) => {
                                 let mut t = String::new();
-                                for c in String::from_utf8_lossy(s).chars() {
-                                    if !raw && matches!(c, '"' | '\\' | '$' | '`') {
+                                let text = String::from_utf8_lossy(s);
+                                let mut chars = text.chars().peekable();
+                                while let Some(c) = chars.next() {
+                                    // A backslash before an ordinary
+                                    // character stands for itself.
+                                    let escape = match c {
+                                        '"' | '$' | '`' => true,
+                                        '\\' => chars.peek().is_none_or(|n| {
+                                            matches!(n, '"' | '\\' | '$' | '`' | '\n')
+                                        }),
+                                        _ => false,
+                                    };
+                                    if !raw && escape {
                                         t.push('\\');
                                     }
                                     t.push(c);
@@ -633,25 +644,9 @@ impl Printer {
             self.raw("''");
             return;
         }
-        if s.iter().any(|&c| c < b' ' || c == 0x7f) {
-            // `$'...'` keeps control characters readable.
-            let mut t = String::from("$'");
-            for &c in s {
-                match c {
-                    b'\n' => t.push_str("\\n"),
-                    b'\t' => t.push_str("\\t"),
-                    b'\r' => t.push_str("\\r"),
-                    b'\'' => t.push_str("\\'"),
-                    b'\\' => t.push_str("\\\\"),
-                    c if c < b' ' || c == 0x7f => t.push_str(&format!("\\{c:03o}")),
-                    c => t.push(c as char),
-                }
-            }
-            t.push('\'');
-            self.raw(&t);
-            return;
-        }
-        if s.len() == 1 {
+        // One character: `\c` for those scripts usually escape so,
+        // `'c'` for the others (the source form is not kept).
+        if s.len() == 1 && matches!(s[0], b' ' | b'"' | b'\'' | b'\\' | b'$' | b'`') {
             self.raw("\\");
             self.raw(&String::from_utf8_lossy(s));
             return;
@@ -709,7 +704,7 @@ impl Printer {
                 pr.raw("]");
             }
         };
-        if p.op == ParamOp::Plain && p.index.is_none() && !p.indirect {
+        if p.op == ParamOp::Plain && p.index.is_none() && !p.indirect && !p.braced {
             self.raw("$");
             self.raw(&name);
             return;

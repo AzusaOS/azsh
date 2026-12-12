@@ -1,0 +1,23 @@
+f () 
+{ 
+    local wrapper="__git_wrap${2}" cur=${cur}x;
+    COMPREPLY=($(compgen -W "${cur}ctrl-" -- "$cur"));
+    printf "%s\n" "a\\b" "\$x" "\"q\"";
+    local IFS='
+' tab='	' sep='|';
+    if [[ $cword > 1 && $cword < 9 ]]; then
+        echo "$IFS$tab" | while IFS= read -r line; do
+            echo "${line}";
+        done;
+    fi;
+    case "${1}" in 
+        'a b' | \"*)
+            echo quoted
+        ;;
+    esac
+}
+a\b
+$x
+"q"
+same
+[exit 0]

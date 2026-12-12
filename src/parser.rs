@@ -1109,7 +1109,7 @@ impl<'a> Parser<'a> {
             } else if self.peek() == Some(b'<') || self.peek() == Some(b'>') {
                 let op = self.src[self.pos..=self.pos].to_vec();
                 self.pos += 1;
-                CondToken::Word(vec![WordPart::Quoted(op)])
+                CondToken::Word(vec![WordPart::Lit(op)])
             } else {
                 self.regex = after_regex_op;
                 let w = self.parse_word(Mode::Cond);
@@ -1808,6 +1808,7 @@ impl<'a> Parser<'a> {
         self.pos += name_len;
         let mut param = Param::new(name, ParamOp::Plain);
         param.indirect = indirect;
+        param.braced = true;
 
         // `${!prefix*}`, `${!prefix@}`
         if indirect
