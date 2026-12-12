@@ -2482,6 +2482,21 @@ impl Shell {
 
     /// Calls a function with `argv` (whose first element is its name).
     pub fn call_function(&mut self, body: &Command, argv: &[Vec<u8>]) -> Exec {
+        // FUNCNEST: past it, the whole command line is abandoned (bash).
+        let max = self
+            .vars
+            .get(b"FUNCNEST")
+            .and_then(|v| std::str::from_utf8(v).ok()?.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0);
+        if let Some(max) = max
+            && self.func_depth >= max
+        {
+            self.error(format!(
+                "{}: maximum function nesting level exceeded ({max})",
+                lossy(&argv[0])
+            ));
+            return Err(self.discard(false));
+        }
         if self.func_depth >= 1000 {
             self.error(format!(
                 "{}: maximum function nesting level exceeded",

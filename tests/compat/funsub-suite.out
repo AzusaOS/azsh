@@ -1,0 +1,20 @@
+aa
+bb
+cc
+dd
+AAaa bb cc ddBB
+aa bb cc dd
+status 0 x=42
+y=7 x=42
+assignment: 12
+1 1
+out
+reply
+inner outer
+|
+grouped
+in f: 3
+208889
+nested a b c
+3
+[exit 0]

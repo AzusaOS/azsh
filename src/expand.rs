@@ -237,9 +237,31 @@ impl Shell {
                     let was_used = f.used;
                     f.used = true;
                     f.at_empty = false;
+                    let (before, fields) = (f.text.len(), f.done.len());
                     self.expand_parts(inner, f, ctx, true)?;
-                    if f.at_empty && matches!(inner.as_slice(), [WordPart::Param(_)]) {
-                        // "$@", "${a[@]}" with no elements: no field at all.
+                    // "$@", "${a[@]}" with no elements, and other
+                    // expansions that give nothing ("$x$@"): no field at
+                    // all. A `$@` inside `"${x-$@}"` does not count, as `x`
+                    // is not a list.
+                    let direct = inner.iter().any(|p| {
+                        matches!(p, WordPart::Param(q)
+                            if q.name == b"@" || q.index == Some(Subscript::At))
+                    });
+                    let only_expansions = inner.iter().all(|p| {
+                        matches!(
+                            p,
+                            WordPart::Param(_)
+                                | WordPart::CmdSub(_)
+                                | WordPart::Arith(_)
+                                | WordPart::OldArith(_)
+                        )
+                    });
+                    if f.at_empty
+                        && direct
+                        && only_expansions
+                        && f.text.len() == before
+                        && f.done.len() == fields
+                    {
                         f.used = was_used || !f.text.is_empty();
                     }
                     f.at_empty = false;

@@ -265,3 +265,62 @@ fn posix_option() {
     );
     assert_eq!(o, "on\ny\n");
 }
+
+/// Runs `azsh -c script` with `$AZSH` naming the binary, for scripts that
+/// start azsh again.
+fn run_nested(script: &str, env: &[(&str, &str)]) -> (String, String, i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .arg0("azsh")
+        .args(["-c", script])
+        .env("PATH", "/usr/bin:/bin")
+        .env("AZSH", env!("CARGO_BIN_EXE_azsh"))
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .expect("start azsh");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+#[test]
+fn exported_functions() {
+    // bash's exportfunc.tests: `export -f` passes a function on as
+    // `BASH_FUNC_name%%`, and the child shell defines it.
+    let (o, e, _) = run_nested(
+        r#"foo() { echo ok 1; }; export -f foo; "$AZSH" -c foo
+foo-a() { echo ok 2; }; export -f foo-a; "$AZSH" -c foo-a
+g() ( echo ok 3 ); export -f g; "$AZSH" -c 'g; declare -F g; declare -xF'
+export -f nofunc; echo "status $?"
+export -nf foo; "$AZSH" -c foo 2>/dev/null || echo "not exported"
+declare -F"#,
+        &[],
+    );
+    assert_eq!(
+        o,
+        "ok 1\nok 2\nok 3\ng\ndeclare -fx foo\ndeclare -fx foo-a\ndeclare -fx g\nstatus 1\nnot exported\n\
+         declare -f foo\ndeclare -fx foo-a\ndeclare -fx g\n"
+    );
+    assert_eq!(e, "azsh: line 4: export: nofunc: not a function\n");
+    // A value that is not exactly one definition of that name is refused.
+    for bad in [
+        "() { echo BAD; }; echo BAD",
+        "() { (a)=>\\",
+        "foo() { echo BAD; }",
+    ] {
+        let (o, _, _) = run_nested(r#""$AZSH" -c 'foo; echo $?'"#, &[("BASH_FUNC_foo%%", bad)]);
+        assert_eq!(o, "127\n", "{bad}");
+    }
+    let (o, _, _) = run_nested("foo", &[("BASH_FUNC_foo%%", "() { echo imported; }")]);
+    assert_eq!(o, "imported\n");
+}
+
+#[test]
+fn system_path_from_the_environment() {
+    let (o, _, _) = run_nested("echo $PATH", &[("AZSH_SYSTEM_PATH", "1")]);
+    assert_eq!(o, "/usr/bin:/bin\n");
+    let (o, _, _) = run_nested("echo $PATH", &[("AZSH_SYSTEM_PATH", "")]);
+    assert_eq!(o, "@/bin:@/sbin\n");
+}

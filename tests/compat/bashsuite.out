@@ -53,4 +53,7 @@ bashsuite.sh: line 122: !bar: unbound variable
 bashsuite.sh: line 126: g*: No such file or directory
 status 1
 hi
+4 2 3 
+bashsuite.sh: line 143: foo: maximum function nesting level exceeded (20)
+status 1 f=20
 [exit 0]

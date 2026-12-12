@@ -126,3 +126,24 @@ echo hi > 'g*1'
 (set -o posix; read -r l < g*; echo "status $?") 2>&1
 read -r l < g*
 echo "$l"
+
+# dollar-at-star5.sub: "$x$@" with no parameters is no field at all,
+# "${x-$@}" is one.
+(
+	set --
+	n() { echo -n "$# "; }
+	n "$@" ${foo-"$@"} "${foo-$@}" ""$@ """$@" $(true)$@ "$(true)$@"
+	n "$(true)""$@" $xxx$@ "$xxx$@" $xxx"$@" "$xxx""$@"
+	n ${foo:-$xxx"$@"} "${foo:-$xxx"$@"}" "${foo:-$xxx$@}"
+	echo
+)
+
+# func4.sub: FUNCNEST.
+FUNCNEST=20
+foo() { (( f++ )); foo; }
+f=0
+foo
+echo "status $? f=$f"
+unset FUNCNEST
+# func.tests: no function is exported.
+declare -xF
