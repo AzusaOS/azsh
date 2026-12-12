@@ -1433,6 +1433,7 @@ impl Shell {
             }
             None => cmd,
         };
+        let substs = self.substs_run;
         let argv = match self.expand_words(&cmd.words) {
             Ok(a) => a,
             Err(f) => return flow_status(f),
@@ -1443,7 +1444,7 @@ impl Shell {
             self.subshell_level += 1;
         }
         if argv.is_empty() {
-            let r = self.run_assignments_only(cmd);
+            let r = self.run_assignments_only(cmd, substs);
             // No words: `$_` is empty, as in bash.
             let _ = self.vars.set(b"_", Vec::new());
             return r;
@@ -1702,10 +1703,12 @@ impl Shell {
         let _ = sys::write_all(2, &line);
     }
 
-    fn run_assignments_only(&mut self, cmd: &SimpleCommand) -> Exec {
-        // The status is that of the last command substitution, if any;
-        // `$?` still reads the previous status until one runs.
-        let substs = self.substs_run;
+    /// Runs a command with no words left after expansion (`substs`: the
+    /// count of command substitutions before its words were expanded).
+    fn run_assignments_only(&mut self, cmd: &SimpleCommand, substs: u64) -> Exec {
+        // The status is that of the last command substitution, if any
+        // (`$(false)` alone fails); `$?` still reads the previous status
+        // until one runs.
         for a in &cmd.assigns {
             // `PS4` as it was before the assignment (`PS4=...` itself).
             let ps4 = if self.opts.xtrace {

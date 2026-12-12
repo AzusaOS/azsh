@@ -897,6 +897,9 @@ impl Shell {
     /// Runs `prog` in a subshell and returns its output, without trailing
     /// newlines. Sets `$?`.
     pub fn command_substitution(&mut self, prog: &Program) -> Vec<u8> {
+        if let Some(file) = only_input_redirect(prog) {
+            return self.read_file_substitution(file);
+        }
         let (r, w) = match sys::pipe() {
             Ok(p) => p,
             Err(e) => {
@@ -938,6 +941,73 @@ impl Shell {
                 out
             }
         }
+    }
+}
+
+/// `$(< file)`: the word of the program's only redirection, when it
+/// is one simple command made of a single `<`.
+fn only_input_redirect(prog: &Program) -> Option<&Word> {
+    let [item] = prog.as_slice() else {
+        return None;
+    };
+    if item.background || !item.and_or.rest.is_empty() || item.and_or.first.negate {
+        return None;
+    }
+    let [Command::Simple(cmd)] = item.and_or.first.commands.as_slice() else {
+        return None;
+    };
+    match (
+        cmd.words.as_slice(),
+        cmd.assigns.as_slice(),
+        cmd.redirects.as_slice(),
+    ) {
+        (
+            [],
+            [],
+            [
+                Redirect {
+                    fd: None | Some(0),
+                    var: None,
+                    op: RedirOp::In,
+                    target: RedirTarget::Word(w),
+                },
+            ],
+        ) => Some(w),
+        _ => None,
+    }
+}
+
+impl Shell {
+    /// `$(< file)`: the file's contents, without trailing newlines, read
+    /// by the shell itself. Sets `$?`.
+    fn read_file_substitution(&mut self, file: &Word) -> Vec<u8> {
+        self.substs_run += 1;
+        let path = match self.expand_redirect_target(file) {
+            Ok(p) => p,
+            Err(f) => {
+                self.status = match f {
+                    Flow::Error(n) | Flow::Exit(n) => n,
+                    _ => 1,
+                };
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        match sys::open(&path, sys::OpenMode::Read) {
+            Ok(fd) => {
+                let _ = sys::read_to_end(fd, &mut out);
+                sys::close(fd);
+                self.status = 0;
+            }
+            Err(e) => {
+                self.error(format!("{}: {}", lossy(&path), sys::strerror(e)));
+                self.status = 1;
+            }
+        }
+        while out.last() == Some(&b'\n') {
+            out.pop();
+        }
+        out
     }
 }
 
