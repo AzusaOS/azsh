@@ -39,8 +39,14 @@ Lookups are remembered like bash's `hash` (`hash -r` forgets them). Other
 
 When a command is found nowhere, azsh runs a small built-in version
 instead, busybox style, so a host without coreutils (or without
-`/pkg/main`) still has the basics: `basename`, `cat`, `cp`, `dirname`,
-`head`, `ln`, `ls`, `mkdir`, `mv`, `rm`, `rmdir`, `sleep`, `touch`, `wc`.
+`/pkg/main`) still has the basics, following the GNU tools' output,
+messages and exit statuses: `[`, `basename`, `cat`, `chmod`, `clear`,
+`cp`, `cut`, `date` (with GNU `-d` date strings), `df`, `dirname`, `du`,
+`echo`, `env`, `expr`, `false`, `find`, `grep`, `head`, `id`, `kill`,
+`ln`, `ls`, `mkdir`, `mktemp`, `mv`, `od`, `printf`, `pwd`, `readlink`,
+`realpath`, `rm`, `rmdir`, `sed`, `seq`, `sleep`, `sort`, `stat`, `tail`
+(with `-f`/`-F`), `tee`, `test`, `touch`, `tr`, `true`, `uname`, `uniq`,
+`wc`, `which`, `xargs`, `yes`.
 
 They also run when azsh is started under their name (`ln -s azsh ls`) or
 with `azsh --applet NAME ARGS...`; `azsh --applets` lists them.
