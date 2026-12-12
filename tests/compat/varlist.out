@@ -82,4 +82,7 @@ x='a{'
 x='a^b'
 x='a'\''b'
 x=é
-[exit 0]
+9
+10
+varlist.sh: line 45: RANDOM: readonly variable
+[exit 1]

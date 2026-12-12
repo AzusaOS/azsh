@@ -987,6 +987,9 @@ impl Shell {
     pub fn assign_scalar(&mut self, name: &[u8], value: Vec<u8>, append: bool) -> Result<(), Flow> {
         let resolved = self.vars.resolve(name).to_vec();
         if self.is_dynamic(&resolved) {
+            if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
+                return Err(self.readonly_error(&resolved));
+            }
             match resolved.as_slice() {
                 b"RANDOM" => {
                     let seed = std::str::from_utf8(&value)
@@ -1008,6 +1011,11 @@ impl Shell {
                 b"GROUPS" | b"DIRSTACK" => return Ok(()),
                 b"BASH_ARGV0" => {
                     self.arg0 = value;
+                    return Ok(());
+                }
+                b"BASH_SUBSHELL" => {
+                    let v = self.arith(&value).unwrap_or(0);
+                    self.subshell_level = v.clamp(0, u32::MAX as i64) as u32;
                     return Ok(());
                 }
                 _ => {}
