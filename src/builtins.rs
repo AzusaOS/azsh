@@ -229,6 +229,7 @@ fn loop_count(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
 
 fn break_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.loop_depth == 0 {
+        sh.error("break: only meaningful in a `for', `while', or `until' loop");
         return Ok(0);
     }
     Err(Flow::Break(loop_count(sh, "break", a)?))
@@ -236,6 +237,7 @@ fn break_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 fn continue_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.loop_depth == 0 {
+        sh.error("continue: only meaningful in a `for', `while', or `until' loop");
         return Ok(0);
     }
     Err(Flow::Continue(loop_count(sh, "continue", a)?))
@@ -288,7 +290,8 @@ fn shift(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if n < 0 || n as usize > sh.positional.len() {
         // Bash says so when the count is negative, or in POSIX mode.
         if n < 0 || sh.opts.posix {
-            sh.error(format!("shift: {n}: shift count out of range"));
+            let count = a.get(1).map_or_else(String::new, |_| format!("{n}: "));
+            sh.error(format!("shift: {count}shift count out of range"));
         }
         return Ok(1);
     }

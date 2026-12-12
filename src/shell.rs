@@ -1288,11 +1288,30 @@ impl Shell {
             return self.run_exec(cmd, &assigns, &argv[1..]);
         }
         if let Some(b) = builtins::special_enabled(self, name) {
-            // Assignments before a special builtin stay.
+            // Assignments before a special builtin stay, in POSIX mode.
+            if !self.opts.posix {
+                // Outside POSIX mode, bash keeps them only for the
+                // builtin, as for any other.
+                let mut saved = self.push_temp_assigns(&assigns);
+                let r = self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
+                let unexport = argv[1..]
+                    .iter()
+                    .any(|a| a.starts_with(b"-") && a.contains(&b'n'));
+                if matches!(name, b"export" | b"readonly") && !unexport {
+                    // Those it exports or makes read-only stay.
+                    saved.retain(|(k, _)| {
+                        !argv[1..]
+                            .iter()
+                            .any(|a| a.split(|&c| c == b'=').next() == Some(k.as_slice()))
+                    });
+                }
+                self.pop_temp_assigns(saved);
+                return r;
+            }
             for (k, v) in &assigns {
                 self.set_var(k, v.clone())?;
             }
-            if self.opts.posix && !self.specials.interactive_shell {
+            if !self.specials.interactive_shell {
                 return self.run_special_posix(b, cmd, &argv);
             }
             return self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
@@ -1539,8 +1558,11 @@ impl Shell {
             return flow_status(f);
         }
         let Some(name) = args.first() else {
-            for (k, v) in assigns {
-                self.set_var(k, v.clone())?;
+            // Assignments stay, in POSIX mode only.
+            if self.opts.posix {
+                for (k, v) in assigns {
+                    self.set_var(k, v.clone())?;
+                }
             }
             return Ok(0);
         };

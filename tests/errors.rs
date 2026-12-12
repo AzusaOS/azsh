@@ -664,6 +664,33 @@ fn pipeline_discard() {
 }
 
 #[test]
+fn special_builtin_assigns() {
+    check(
+        "x=1 :; echo \"[$x]\"; x=1 export x; echo \"[$x]\"; env | grep ^x=; z=3 eval \"echo \\$z\"; echo \"[$z]\"\nw=4 set -- a; echo \"[$w] $1\"; t=1 export t=2; echo \"[$t]\"; e=1 export -n e; echo \"[$e]\"\nPATH=/nonexistent exec 3>&1; echo \"$PATH\" | head -c 4; echo",
+        "[]\n[1]\nx=1\n3\n[]\n[] a\n[2]\n[]\n/usr\n",
+        (0, 0),
+    );
+}
+
+#[test]
+fn special_builtin_assigns_posix() {
+    check(
+        "set -o posix; y=1 :; echo \"[$y]\"; PATH=/nonexistent exec 3>&1; echo \"$PATH\"; a=5 shift; echo \"[$a]\"; shift 4; echo $?",
+        "[1]\n/nonexistent\nNAME: line 1: shift: shift count out of range\n[5]\nNAME: line 1: shift: 4: shift count out of range\n1\n",
+        (0, 0),
+    );
+}
+
+#[test]
+fn loop_control_outside() {
+    check(
+        "break; continue 2; f() { break; }; for i in 1; do f; echo in; done; echo $?",
+        "NAME: line 1: break: only meaningful in a `for', `while', or `until' loop\nNAME: line 1: continue: only meaningful in a `for', `while', or `until' loop\nNAME: line 1: break: only meaningful in a `for', `while', or `until' loop\nin\n0\n",
+        (0, 0),
+    );
+}
+
+#[test]
 fn underscore() {
     check(
         "echo a >/dev/null; x=1; echo \"[$_]\"; echo d > /dev/null; f(){ :; }; echo \"[$_]\"; echo e >/dev/null; [[ 1 ]]; echo \"[$_]\"; echo f g >/dev/null; < /dev/null; echo \"[$_]\"",
