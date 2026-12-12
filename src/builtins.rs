@@ -97,7 +97,7 @@ fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.opts.interactive && !sh.is_child {
         let _ = sys::write_all(2, b"exit\n");
     }
-    if sh.exit_blocked() {
+    if sh.exit_blocked(false) {
         return Ok(1);
     }
     let status = sh.status;

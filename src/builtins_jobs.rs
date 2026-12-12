@@ -51,8 +51,8 @@ pub fn jobs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     };
     sh.update_jobs();
     // `exit`, `jobs`, `exit` still counts as two exits in a row.
-    if sh.exit_warned == Some(sh.command_count) {
-        sh.exit_warned = Some(sh.command_count + 1);
+    if sh.exit_warned == Some(sh.command_count.wrapping_sub(1)) {
+        sh.exit_warned = Some(sh.command_count);
     }
     let long = opts.contains(&b'l');
     let pids = opts.contains(&b'p');

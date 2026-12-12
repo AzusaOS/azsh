@@ -671,8 +671,9 @@ impl Shell {
     }
 
     /// Whether `exit` must not end an interactive shell yet: the first
-    /// attempt with stopped jobs only warns.
-    pub fn exit_blocked(&mut self) -> bool {
+    /// attempt with stopped jobs only warns. `at_eof`: the attempt is an
+    /// end of file, not the `exit` builtin (which wrote `exit` already).
+    pub fn exit_blocked(&mut self, at_eof: bool) -> bool {
         if !self.opts.interactive || self.is_child {
             return false;
         }
@@ -682,11 +683,21 @@ impl Shell {
             .jobs
             .iter()
             .any(|j| matches!(j.state(), JobState::Stopped(_)));
-        if !stopped || self.exit_warned == Some(self.command_count) {
+        // A second attempt right after the warning (or after `jobs`) exits.
+        if !stopped
+            || self
+                .exit_warned
+                .is_some_and(|w| self.command_count.saturating_sub(w) <= 1)
+        {
             return false;
         }
-        self.exit_warned = Some(self.command_count + 1);
-        let _ = sys::write_all(2, b"There are stopped jobs.\n");
+        self.exit_warned = Some(self.command_count);
+        let msg: &[u8] = if at_eof {
+            b"exit\nThere are stopped jobs.\n"
+        } else {
+            b"There are stopped jobs.\n"
+        };
+        let _ = sys::write_all(2, msg);
         true
     }
 

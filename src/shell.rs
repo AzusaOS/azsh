@@ -259,6 +259,10 @@ impl Shell {
                 eof = true;
             }
             if buf.is_empty() && eof {
+                if self.opts.interactive && self.exit_blocked(true) {
+                    eof = false;
+                    continue;
+                }
                 break;
             }
             let mut parser = Parser::new(&buf);
@@ -497,6 +501,11 @@ impl Shell {
                         let _ = sys::dup2(fd, 0);
                         sys::close(fd);
                     }
+                }
+                // A lone command replaces the subshell, as in bash.
+                if ao.rest.is_empty() && ao.first.commands.len() == 1 && !ao.first.negate {
+                    let status = self.run_command_last(&ao.first.commands[0]);
+                    self.exit_child(status)
                 }
                 let status = match self.run_and_or(ao) {
                     Ok((s, _)) => s,
