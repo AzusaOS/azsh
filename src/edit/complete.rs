@@ -422,9 +422,30 @@ pub struct Words {
     pub redirect: bool,
 }
 
+/// The reserved words, in bash's order (`compgen -k`).
 const KEYWORDS: &[&str] = &[
-    "!", "[[", "]]", "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for",
-    "function", "if", "in", "select", "then", "time", "until", "while", "{", "}",
+    "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do",
+    "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc",
+];
+
+/// The help topics that are not builtins (bash's `help` has them).
+const KEYWORD_TOPICS: &[&str] = &[
+    "!",
+    "%",
+    "(( ... ))",
+    "[[ ... ]]",
+    "case",
+    "coproc",
+    "for",
+    "for ((",
+    "function",
+    "if",
+    "select",
+    "time",
+    "until",
+    "variables",
+    "while",
+    "{ ... }",
 ];
 
 /// Words after which a command name comes.
@@ -1021,36 +1042,6 @@ const SET_OPTS: &[&str] = &[
     "xtrace",
 ];
 
-const SHOPTS: &[&str] = &[
-    "autocd",
-    "cdable_vars",
-    "cdspell",
-    "checkhash",
-    "checkjobs",
-    "checkwinsize",
-    "cmdhist",
-    "dotglob",
-    "expand_aliases",
-    "extglob",
-    "extquote",
-    "failglob",
-    "globstar",
-    "histappend",
-    "histreedit",
-    "histverify",
-    "huponexit",
-    "lastpipe",
-    "lithist",
-    "login_shell",
-    "nocaseglob",
-    "nocasematch",
-    "nullglob",
-    "progcomp",
-    "promptvars",
-    "sourcepath",
-    "xpg_echo",
-];
-
 fn strs(list: &[&str]) -> Vec<Vec<u8>> {
     list.iter().map(|s| s.as_bytes().to_vec()).collect()
 }
@@ -1104,6 +1095,14 @@ fn commands_from(sh: &mut Shell, word: &[u8], apkg: ApkgLister) -> Vec<Vec<u8>> 
         .map(|k| k.to_vec())
         .collect();
     out.sort();
+    // As bash: aliases, reserved words, functions, builtins, `PATH`.
+    let words = |list: &[&str]| -> Vec<Vec<u8>> {
+        list.iter()
+            .filter(|n| n.as_bytes().starts_with(word))
+            .map(|n| n.as_bytes().to_vec())
+            .collect()
+    };
+    out.extend(words(KEYWORDS));
     let mut funcs: Vec<Vec<u8>> = sh
         .funcs
         .keys()
@@ -1112,18 +1111,7 @@ fn commands_from(sh: &mut Shell, word: &[u8], apkg: ApkgLister) -> Vec<Vec<u8>> 
         .collect();
     funcs.sort();
     out.extend(funcs);
-    for list in [crate::builtins::NAMES, KEYWORDS] {
-        out.extend(
-            list.iter()
-                .filter(|n| n.as_bytes().starts_with(word))
-                .map(|n| n.as_bytes().to_vec()),
-        );
-    }
-    out.extend(
-        crate::applets::names()
-            .filter(|n| n.as_bytes().starts_with(word))
-            .map(|n| n.as_bytes().to_vec()),
-    );
+    out.extend(words(crate::builtins::NAMES));
     let path = sh
         .vars
         .get(b"PATH")
@@ -1150,6 +1138,14 @@ fn commands_from(sh: &mut Shell, word: &[u8], apkg: ApkgLister) -> Vec<Vec<u8>> 
             }
         }
     }
+    // The fallback applets last, but those found some other way: one
+    // name once, as Tab lists it.
+    let applets: Vec<Vec<u8>> = crate::applets::names()
+        .filter(|n| n.as_bytes().starts_with(word))
+        .map(|n| n.as_bytes().to_vec())
+        .filter(|n| !out.contains(n))
+        .collect();
+    out.extend(applets);
     out
 }
 
@@ -1199,7 +1195,13 @@ fn action(sh: &mut Shell, a: Action, word: &[u8]) -> Vec<Vec<u8>> {
             .into_iter()
             .filter(|n| !sh.misc.disabled.contains(n))
             .collect(),
-        Action::Builtin | Action::HelpTopic => strs(crate::builtins::NAMES),
+        Action::Builtin => strs(crate::builtins::NAMES),
+        Action::HelpTopic => {
+            let mut v = strs(crate::builtins::NAMES);
+            v.extend(strs(KEYWORD_TOPICS));
+            v.sort();
+            v
+        }
         Action::Keyword => strs(KEYWORDS),
         Action::Export => sh
             .vars
@@ -1220,7 +1222,7 @@ fn action(sh: &mut Shell, a: Action, word: &[u8]) -> Vec<Vec<u8>> {
         Action::Hostname => hostnames(sh),
         Action::Signal => strs(SIGNALS),
         Action::SetOpt => strs(SET_OPTS),
-        Action::Shopt => strs(SHOPTS),
+        Action::Shopt => strs(crate::shopt::ShoptOptions::NAMES),
     };
     let mut v: Vec<Vec<u8>> = all.into_iter().filter(|n| n.starts_with(word)).collect();
     if matches!(
