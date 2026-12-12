@@ -231,10 +231,24 @@ pub fn uname(argv: &[Vec<u8>]) -> i32 {
     };
     let all = flags.contains(&b'a');
     if all {
-        flags.extend_from_slice(b"snrvmo");
+        flags.extend_from_slice(b"snrvmpio");
     } else if flags.is_empty() {
         flags = b"s".to_vec();
     }
+    // The processor and platform, as the GNU uname of distributions that
+    // patch it (Gentoo) reads them; `unknown` otherwise, as upstream.
+    let cpuinfo = std::fs::read("/proc/cpuinfo").unwrap_or_default();
+    let cpu_field = |key: &[u8]| -> Vec<u8> {
+        cpuinfo
+            .split(|&b| b == b'\n')
+            .find_map(|l| {
+                let (k, v) = l.split_at(l.iter().position(|&b| b == b':')?);
+                (k.trim_ascii() == key).then(|| v[1..].trim_ascii().to_vec())
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| b"unknown".to_vec())
+    };
+    let (processor, platform) = (cpu_field(b"model name"), cpu_field(b"vendor_id"));
     let mut parts: Vec<&[u8]> = Vec::new();
     for (c, v) in [
         (b's', u.system()),
@@ -242,8 +256,8 @@ pub fn uname(argv: &[Vec<u8>]) -> i32 {
         (b'r', u.release()),
         (b'v', u.version()),
         (b'm', u.machine()),
-        (b'p', b"unknown".as_slice()),
-        (b'i', b"unknown".as_slice()),
+        (b'p', processor.as_slice()),
+        (b'i', platform.as_slice()),
         (b'o', b"GNU/Linux".as_slice()),
     ] {
         // `-a` leaves out the unknown ones, as GNU.
