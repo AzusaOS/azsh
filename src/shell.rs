@@ -1602,6 +1602,7 @@ impl Shell {
                 if !self.before_command(|b| b.push_str(&crate::print::compound(c)))? {
                     return Ok(0);
                 }
+                self.specials.this_command = Some(b"((".to_vec());
                 let text = self.expand_string(expr)?;
                 if self.opts.xtrace {
                     let mut t = b"(( ".to_vec();

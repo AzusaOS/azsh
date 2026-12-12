@@ -21,6 +21,9 @@ pub struct Error {
     pub fatal: bool,
     /// Too deep: the expression that nested it reports it.
     too_deep: bool,
+    /// In an array subscript: the command line is abandoned (bash's
+    /// `jump_to_top_level (DISCARD)`).
+    pub discard: bool,
 }
 
 impl Error {
@@ -31,6 +34,7 @@ impl Error {
             msg: msg.into(),
             fatal: false,
             too_deep: false,
+            discard: false,
         }
     }
 }
@@ -95,6 +99,7 @@ pub fn eval(expr: &[u8], env: &mut dyn Env) -> Result<i64, Error> {
     if *env.depth() >= MAX_DEPTH {
         return Err(Error {
             too_deep: true,
+            discard: false,
             ..Error::raw("expression recursion level exceeded")
         });
     }
@@ -246,6 +251,7 @@ impl P<'_, '_> {
             ),
             fatal: false,
             too_deep: false,
+            discard: false,
         }
     }
 
@@ -333,14 +339,16 @@ impl P<'_, '_> {
         if self.curtok != Tok::Op(b'?') {
             return Ok(cval);
         }
-        self.readtok()?;
-        if matches!(self.curtok, Tok::Eof | Tok::Op(b':')) {
-            return Err(self.error("expression expected"));
-        }
+        // The first token of a branch not taken is not evaluated either.
         if cval == 0 {
             self.noeval += 1;
         }
-        let val1 = self.comma();
+        let val1 = self.readtok().and_then(|()| {
+            if matches!(self.curtok, Tok::Eof | Tok::Op(b':')) {
+                return Err(self.error("expression expected"));
+            }
+            self.comma()
+        });
         if cval == 0 {
             self.noeval -= 1;
         }

@@ -907,7 +907,13 @@ fn declare_one(
         if is_compound {
             sh.assign_array(name, parse_compound(val), append)?;
         } else if let Some(sub) = sub {
-            sh.assign_element(name, sub, val.to_vec(), append)?;
+            // An index is expanded once more (its quotes removed).
+            let sub = if sh.is_assoc(name) {
+                sub.into()
+            } else {
+                crate::params::dequote_subscript(sub)
+            };
+            sh.assign_element(name, &sub, val.to_vec(), append)?;
         } else {
             sh.assign_scalar(name, val.to_vec(), append)?;
         }
@@ -1041,7 +1047,10 @@ pub fn let_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     let mut last = 0;
     for e in &a[1..] {
-        match sh.arith(e) {
+        sh.specials.in_let = true;
+        let r = sh.arith(e);
+        sh.specials.in_let = false;
+        match r {
             Ok(v) => last = v,
             Err(e) => {
                 if let Some(f) = sh.arith_error("let: ", &e) {

@@ -72,6 +72,9 @@ pub struct Specials {
     pub expanded_under: Option<Vec<u8>>,
     /// Where `set -x` writes (`BASH_XTRACEFD`); `None`: standard error.
     pub xtrace_fd: Option<i32>,
+    /// `let` is evaluating: its subscripts were expanded with its
+    /// arguments (with `assoc_expand_once`, not again).
+    pub in_let: bool,
     /// The shell's own name (its `argv[0]`): an interactive shell's
     /// messages start with it.
     pub shell_name: Vec<u8>,
@@ -141,6 +144,7 @@ impl Default for Specials {
             this_command: None,
             expanded_under: None,
             xtrace_fd: None,
+            in_let: false,
             shell_name: b"azsh".to_vec(),
             interactive_shell: false,
             input_name: None,
@@ -252,6 +256,59 @@ impl crate::arith::Env for ReadArith<'_> {
 /// What arithmetic reads and assigns in a shell.
 struct ShellArith<'a>(&'a mut Shell);
 
+impl ShellArith<'_> {
+    /// A subscript in an expression, expanded once more as bash does
+    /// (`expand_arith_string`): quotes are removed as in double quotes.
+    /// Not for `let` with `assoc_expand_once`.
+    fn expand_sub<'s>(&self, sub: &'s [u8]) -> std::borrow::Cow<'s, [u8]> {
+        if self.0.specials.in_let
+            && (self.0.shopt.assoc_expand_once || self.0.shopt.array_expand_once)
+        {
+            return sub.into();
+        }
+        dequote_subscript(sub)
+    }
+}
+
+/// An array subscript as bash's `expand_arith_string` leaves it when it
+/// has quotes and no expansion: quotes removed as in double quotes.
+pub(crate) fn dequote_subscript(sub: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if sub.iter().any(|c| matches!(c, b'$' | b'`' | b'~'))
+        || !sub.iter().any(|c| matches!(c, b'"' | b'\\' | b'\''))
+    {
+        return sub.into();
+    }
+    let mut out = Vec::with_capacity(sub.len());
+    let mut i = 0;
+    while i < sub.len() {
+        match sub[i] {
+            b'"' => {}
+            b'\\' if matches!(sub.get(i + 1), Some(b'"' | b'\\' | b'\n')) => {
+                i += 1;
+                if sub[i] != b'\n' {
+                    out.push(sub[i]);
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out.into()
+}
+
+/// An error in an array subscript: reported without the name of the
+/// command (bash evaluates it with no `this_command_name`).
+fn subscript_error(e: ArithError) -> ArithError {
+    if e.expr.is_some() {
+        let mut r = ArithError::raw(e.to_string());
+        r.fatal = e.fatal;
+        r.discard = true;
+        r
+    } else {
+        e
+    }
+}
+
 impl crate::arith::Env for ShellArith<'_> {
     fn get(&mut self, name: &[u8]) -> Option<Vec<u8>> {
         self.0.var_scalar(name)
@@ -269,6 +326,15 @@ impl crate::arith::Env for ShellArith<'_> {
         name: &[u8],
         sub: &[u8],
     ) -> Result<(Option<Vec<u8>>, Option<i64>), ArithError> {
+        if sub.is_empty() {
+            // Reported twice, as bash does; the value is 0.
+            for _ in 0..2 {
+                self.0
+                    .error(format!("{}[]: bad array subscript", lossy(name)));
+            }
+            return Ok((None, None));
+        }
+        let sub = &*self.expand_sub(sub);
         if self.0.is_assoc(name) {
             return Ok((self.0.vars.get_key(name, sub).map(<[u8]>::to_vec), None));
         }
@@ -280,7 +346,7 @@ impl crate::arith::Env for ShellArith<'_> {
             ));
             return Ok((None, None));
         }
-        let i = crate::arith::eval(sub, self)?;
+        let i = crate::arith::eval(sub, self).map_err(subscript_error)?;
         if i < 0 && self.0.is_array(name) && self.0.var_index(name, i).is_none() {
             let len = self.0.with_value(name, |v| match v {
                 Some(Value::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
@@ -301,13 +367,28 @@ impl crate::arith::Env for ShellArith<'_> {
         index: Option<i64>,
         value: i64,
     ) -> Result<(), ArithError> {
+        if sub.is_empty() {
+            // Not assigned; named after the command running, as bash.
+            let prefix = (self.0.specials.this_command.as_ref())
+                .map(|c| format!("{}: ", lossy(c)))
+                .unwrap_or_default();
+            self.0.error(format!(
+                "{prefix}`{}[]': not a valid identifier",
+                lossy(name)
+            ));
+            return Ok(());
+        }
         let v = value.to_string().into_bytes();
         let r = if self.0.is_assoc(name) {
-            self.0.vars.set_key(name, sub.to_vec(), v)
+            let sub = self.expand_sub(sub).into_owned();
+            self.0.vars.set_key(name, sub, v)
         } else {
             let i = match index {
                 Some(i) => i,
-                None => crate::arith::eval(sub, self)?,
+                None => {
+                    let sub = self.expand_sub(sub).into_owned();
+                    crate::arith::eval(&sub, self).map_err(subscript_error)?
+                }
             };
             self.0.vars.set_index(name, i, v)
         };
@@ -436,7 +517,11 @@ impl Shell {
         } else {
             self.error(&e.msg);
         }
-        e.fatal.then(|| self.fatal())
+        if e.fatal {
+            Some(self.fatal())
+        } else {
+            e.discard.then(|| self.discard(true))
+        }
     }
 
     /// Defines the functions a parent shell exported, from environment
@@ -972,12 +1057,17 @@ impl Shell {
             None => (false, false, false, false),
         };
         let mut value = if integer {
+            // `+=`: the value there is evaluated first (an error in it is
+            // reported too).
+            let c = match cur.map(|c| self.arith(&c)).transpose() {
+                Ok(c) => c,
+                Err(e) => return Err(self.arith_error("", &e).unwrap_or(self.discard(true))),
+            };
             let mut v = match self.arith(&value) {
                 Ok(v) => v,
                 Err(e) => return Err(self.arith_error("", &e).unwrap_or(self.discard(true))),
             };
-            if let Some(c) = cur {
-                let c = self.arith(&c).unwrap_or(0);
+            if let Some(c) = c {
                 v = c.wrapping_add(v);
             }
             v.to_string().into_bytes()
