@@ -1020,7 +1020,17 @@ echo after
             digits.push(c);
             continue;
         }
-        masked.push_str(if digits.len() >= 4 { "PID" } else { &digits });
+        if digits.len() >= 4 {
+            // bash prints pids as `%5d`: drop the padding of short ones.
+            for _ in digits.len()..5 {
+                if masked.ends_with(' ') {
+                    masked.pop();
+                }
+            }
+            masked.push_str("PID");
+        } else {
+            masked.push_str(&digits);
+        }
         digits.clear();
         masked.push(c);
     }
