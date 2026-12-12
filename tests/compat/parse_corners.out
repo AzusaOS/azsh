@@ -1,0 +1,281 @@
+0 <<2>>
+0 <<3>>
+0 <<4>>
+0 <<5>>
+0 <<6>>
+0 <<7>>
+0 <<8>>
+0 <<9>>
+0 <<10>>
+0 <<11>>
+0 <<12>>
+0 <<13>>
+0 <<14>>
+0 <<15>>
+0 <<16>>
+parse_corners.sh: eval: line 24: syntax error: unexpected end of file from `{' command on line 23
+2 <<17>>
+0 <<18>>
+parse_corners.sh: eval: line 25: syntax error near unexpected token `}'
+parse_corners.sh: eval: line 25: `}'
+2 <<19>>
+parse_corners.sh: eval: line 26: syntax error near unexpected token `then'
+parse_corners.sh: eval: line 26: `then'
+2 <<20>>
+parse_corners.sh: eval: line 27: syntax error near unexpected token `fi'
+parse_corners.sh: eval: line 27: `fi'
+2 <<21>>
+parse_corners.sh: eval: line 28: syntax error near unexpected token `done'
+parse_corners.sh: eval: line 28: `done'
+2 <<22>>
+parse_corners.sh: eval: line 29: syntax error near unexpected token `esac'
+parse_corners.sh: eval: line 29: `esac'
+2 <<23>>
+parse_corners.sh: eval: line 30: syntax error near unexpected token `;;'
+parse_corners.sh: eval: line 30: `;;'
+2 <<24>>
+parse_corners.sh: eval: line 31: syntax error near unexpected token `;;'
+parse_corners.sh: eval: line 31: `echo a;;'
+2 <<25>>
+parse_corners.sh: eval: line 32: syntax error near unexpected token `;'
+parse_corners.sh: eval: line 32: `;'
+2 <<26>>
+parse_corners.sh: eval: line 33: syntax error near unexpected token `&'
+parse_corners.sh: eval: line 33: `&'
+2 <<27>>
+parse_corners.sh: eval: line 34: syntax error near unexpected token `;'
+parse_corners.sh: eval: line 34: `echo a & ;'
+2 <<28>>
+parse_corners.sh: eval: line 35: syntax error near unexpected token `|'
+parse_corners.sh: eval: line 35: `echo a | | b'
+2 <<29>>
+parse_corners.sh: eval: line 36: syntax error near unexpected token `&&'
+parse_corners.sh: eval: line 36: `echo a && && b'
+2 <<30>>
+parse_corners.sh: eval: line 37: syntax error near unexpected token `|'
+parse_corners.sh: eval: line 37: `| echo'
+2 <<31>>
+parse_corners.sh: eval: line 38: syntax error near unexpected token `newline'
+parse_corners.sh: eval: line 38: `echo >'
+2 <<32>>
+parse_corners.sh: eval: line 39: syntax error near unexpected token `;'
+parse_corners.sh: eval: line 39: `echo > ;'
+2 <<33>>
+parse_corners.sh: eval: line 40: syntax error near unexpected token `newline'
+parse_corners.sh: eval: line 40: `echo <<'
+2 <<34>>
+parse_corners.sh: eval: line 41: syntax error near unexpected token `newline'
+parse_corners.sh: eval: line 41: `echo 2>&'
+2 <<35>>
+0 <<36>>
+0 <<37>>
+0 <<38>>
+0 <<39>>
+0 <<40>>
+parse_corners.sh: eval: line 48: syntax error near unexpected token `}'
+parse_corners.sh: eval: line 48: `for x in a b { :; }'
+2 <<41>>
+0 <<42>>
+parse_corners.sh: eval: line 51: syntax error: unexpected end of file from `while' command on line 50
+2 <<43>>
+0 <<44>>
+0 <<45>>
+0 <<46>>
+parse_corners.sh: eval: line 54: syntax error near unexpected token `)'
+parse_corners.sh: eval: line 54: `case x in esac) ;; esac'
+2 <<47>>
+0 <<48>>
+0 <<49>>
+parse_corners.sh: eval: line 58: syntax error near unexpected token `newline'
+parse_corners.sh: eval: line 58: `case'
+2 <<50>>
+parse_corners.sh: eval: line 60: syntax error: unexpected end of file from `case' command on line 59
+2 <<51>>
+parse_corners.sh: eval: line 60: syntax error near unexpected token `newline'
+parse_corners.sh: eval: line 60: `case x in x'
+2 <<52>>
+parse_corners.sh: eval: line 62: syntax error: unexpected end of file from `case' command on line 61
+2 <<53>>
+parse_corners.sh: eval: line 62: syntax error near unexpected token `fi'
+parse_corners.sh: eval: line 62: `if true; then fi'
+2 <<54>>
+parse_corners.sh: eval: line 63: syntax error near unexpected token `then'
+parse_corners.sh: eval: line 63: `if then :; fi'
+2 <<55>>
+parse_corners.sh: eval: line 64: syntax error near unexpected token `fi'
+parse_corners.sh: eval: line 64: `if true; then :; else fi'
+2 <<56>>
+0 <<58>>
+0 <<59>>
+parse_corners.sh: eval: line 67: syntax error near unexpected token `!'
+parse_corners.sh: eval: line 67: `true | ! false'
+2 <<60>>
+0 <<61>>
+parse_corners.sh: eval: line 69: unexpected EOF while looking for matching `}'
+2 <<62>>
+parse_corners.sh: line 70: ${}: bad substitution
+1 <<63>>
+parse_corners.sh: eval: line 71: syntax error near unexpected token `('
+parse_corners.sh: eval: line 71: `echo a=(1 2)'
+2 <<64>>
+parse_corners.sh: eval: line 72: syntax error near unexpected token `newline'
+parse_corners.sh: eval: line 72: `echo ('
+2 <<65>>
+parse_corners.sh: eval: line 73: syntax error near unexpected token `)'
+parse_corners.sh: eval: line 73: `echo )'
+2 <<66>>
+parse_corners.sh: eval: line 74: syntax error near unexpected token `echo'
+parse_corners.sh: eval: line 74: `f() echo'
+2 <<69>>
+0 <<70>>
+0 <<71>>
+0 <<72>>
+0 <<73>>
+0 <<74>>
+0 <<75>>
+0 <<76>>
+0 <<77>>
+0 <<78>>
+0 <<79>>
+0 <<80>>
+0 <<81>>
+0 <<82>>
+parse_corners.sh: eval: line 95: syntax error near unexpected token `;;'
+parse_corners.sh: eval: line 95: `echo ;; echo'
+2 <<83>>
+parse_corners.sh: eval: line 96: syntax error near unexpected token `;'
+parse_corners.sh: eval: line 96: `echo a; ; echo'
+2 <<84>>
+parse_corners.sh: eval: line 97: syntax error near unexpected token `&'
+parse_corners.sh: eval: line 97: `echo & & echo'
+2 <<85>>
+parse_corners.sh: eval: line 99: unexpected EOF while looking for matching `)'
+2 <<86>>
+parse_corners.sh: eval: line 99: unexpected EOF while looking for matching ``'
+2 <<87>>
+parse_corners.sh: eval: line 100: unexpected EOF while looking for matching `"'
+2 <<88>>
+parse_corners.sh: eval: line 101: unexpected EOF while looking for matching `''
+2 <<89>>
+0 <<90>>
+0 <<91>>
+0 <<92>>
+0 <<93>>
+0 <<94>>
+parse_corners.sh: eval: line 110: syntax error near unexpected token `('
+parse_corners.sh: eval: line 110: `echo @(a)'
+2 <<95>>
+0 <<96>>
+parse_corners.sh: eval: line 113: syntax error near unexpected token `newline'
+parse_corners.sh: eval: line 113: `function'
+2 <<97>>
+0 <<100>>
+0 <<101>>
+parse_corners.sh: eval: line 116: syntax error near unexpected token `('
+parse_corners.sh: eval: line 116: `a=b() { :; }'
+2 <<102>>
+parse_corners.sh: line 117: `$x': not a valid identifier
+1 <<103>>
+parse_corners.sh: line 118: `"f"': not a valid identifier
+1 <<104>>
+parse_corners.sh: eval: line 119: syntax error near unexpected token `)'
+parse_corners.sh: eval: line 119: `f()() { :; }'
+2 <<105>>
+parse_corners.sh: eval: line 120: syntax error near unexpected token `x'
+parse_corners.sh: eval: line 120: `f(x) { :; }'
+2 <<106>>
+0 <<107>>
+0 <<108>>
+0 <<109>>
+0 <<110>>
+0 <<111>>
+0 <<112>>
+0 <<113>>
+0 <<114>>
+0 <<115>>
+1 <<116>>
+1 <<117>>
+parse_corners.sh: eval: line 138: unexpected EOF while looking for matching `)'
+2 <<118>>
+parse_corners.sh: eval: line 139: unexpected EOF while looking for matching `}'
+2 <<119>>
+parse_corners.sh: eval: line 141: unexpected EOF while looking for matching `)'
+2 <<120>>
+parse_corners.sh: eval: line 141: syntax error near unexpected token `)'
+parse_corners.sh: eval: line 141: `echo $(echo a ) b )'
+2 <<121>>
+0 <<122>>
+parse_corners.sh: eval: line 143: syntax error near unexpected token `;;'
+parse_corners.sh: eval: line 143: `case x in x) ;; ;; esac'
+2 <<123>>
+parse_corners.sh: eval: line 144: syntax error near unexpected token `)'
+parse_corners.sh: eval: line 144: `case x in ) ;; esac'
+2 <<124>>
+parse_corners.sh: eval: line 145: syntax error near unexpected token `|'
+parse_corners.sh: eval: line 145: `case x in |x) ;; esac'
+2 <<125>>
+parse_corners.sh: eval: line 146: syntax error near unexpected token `)'
+parse_corners.sh: eval: line 146: `case x in x|) ;; esac'
+2 <<126>>
+parse_corners.sh: eval: line 147: syntax error near unexpected token `;'
+parse_corners.sh: eval: line 147: `if :; then :; elif; then :; fi'
+2 <<127>>
+parse_corners.sh: eval: line 148: syntax error near unexpected token `;'
+parse_corners.sh: eval: line 148: `while; do :; done'
+2 <<128>>
+parse_corners.sh: eval: line 150: syntax error: unexpected end of file from `for' command on line 149
+2 <<129>>
+parse_corners.sh: eval: line 151: syntax error: unexpected end of file from `for' command on line 150
+2 <<130>>
+parse_corners.sh: eval: line 151: syntax error near unexpected token `}'
+parse_corners.sh: eval: line 151: `{ }'
+2 <<131>>
+parse_corners.sh: eval: line 152: syntax error near unexpected token `;'
+parse_corners.sh: eval: line 152: `{ ; }'
+2 <<132>>
+parse_corners.sh: eval: line 153: syntax error near unexpected token `;'
+parse_corners.sh: eval: line 153: `( ; )'
+2 <<133>>
+parse_corners.sh: eval: line 154: syntax error near unexpected token `;'
+parse_corners.sh: eval: line 154: `echo a | ;'
+2 <<134>>
+parse_corners.sh: eval: line 155: syntax error near unexpected token `then'
+parse_corners.sh: eval: line 155: `echo a; then'
+2 <<135>>
+parse_corners.sh: eval: line 156: syntax error near unexpected token `newline'
+parse_corners.sh: eval: line 156: `echo <&'
+2 <<136>>
+parse_corners.sh: line 157: 3: Bad file descriptor
+1 <<137>>
+0 <<138>>
+0 <<139>>
+parse_corners.sh: line 160: ${a[}: bad substitution
+1 <<140>>
+parse_corners.sh: line 161: ${a[1}: bad substitution
+1 <<141>>
+parse_corners.sh: line 162: 1 +: arithmetic syntax error: operand expected (error token is "+")
+1 <<142>>
+parse_corners.sh: eval: line 163: unexpected EOF while looking for matching `)'
+2 <<143>>
+parse_corners.sh: eval: line 165: syntax error: unexpected end of file from `(' command on line 164
+2 <<144>>
+parse_corners.sh: eval: line 165: unexpected EOF while looking for matching `)'
+2 <<145>>
+parse_corners.sh: line 166: !!: command not found
+127 <<146>>
+parse_corners.sh: eval: line 167: unexpected EOF while looking for matching `}'
+2 <<147>>
+parse_corners.sh: eval: line 168: unexpected EOF while looking for matching `)'
+parse_corners.sh: eval: line 169: unexpected argument to conditional binary operator
+2 <<148>>
+parse_corners.sh: eval: line 169: syntax error near unexpected token `]]'
+parse_corners.sh: eval: line 169: `[[ x ]] ]]'
+2 <<149>>
+0 <<150>>
+parse_corners.sh: eval: line 171: unexpected token `newline', conditional binary operator expected
+parse_corners.sh: eval: line 171: syntax error near `x'
+parse_corners.sh: eval: line 171: `[[ x'
+2 <<151>>
+parse_corners.sh: eval: line 174: syntax error near unexpected token `;;' while looking for matching `)'
+parse_corners.sh: eval: line 174: `echo $(echo a;;)'
+[exit 1]

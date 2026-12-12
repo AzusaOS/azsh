@@ -526,6 +526,17 @@ impl Shell {
                 Err(e) => {
                     self.syntax_error_in(&e, &parser);
                     self.status = 2;
+                    // One in a command substitution ends a non-interactive
+                    // shell, as in bash (with its statuses).
+                    if e.msg.starts_with("syntax error near unexpected token")
+                        && e.msg.ends_with("while looking for matching `)'")
+                        && !self.specials.interactive_shell
+                    {
+                        return Err(match kind {
+                            TextKind::Script => Flow::Exit(2),
+                            _ => self.fatal(),
+                        });
+                    }
                     // In POSIX mode, one in `eval` or `.` ends a
                     // non-interactive shell too.
                     let ends_shell = kind != TextKind::Nested
@@ -1237,6 +1248,18 @@ impl Shell {
         match cmd {
             Command::Simple(s) => self.run_simple(s, false).or_else(flow_status),
             Command::FuncDef(name, body, line) => {
+                // As bash: no quotes or expansions in the name.
+                if name
+                    .iter()
+                    .any(|b| matches!(b, b'$' | b'\'' | b'"' | b'\\' | b'`'))
+                {
+                    self.set_lineno(*line);
+                    self.error(format!("`{}': not a valid identifier", lossy(name)));
+                    if self.opts.posix && !self.specials.interactive_shell {
+                        return Err(Flow::Exit(2));
+                    }
+                    return Ok(1);
+                }
                 if self.opts.posix && builtins::special(name).is_some() {
                     self.set_lineno(*line);
                     self.error(format!("`{}': is a special builtin", lossy(name)));
