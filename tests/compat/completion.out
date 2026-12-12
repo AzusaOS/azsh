@@ -1,0 +1,19 @@
+start|stop|status|sub command| (4)
+start|stop|status| (3)
+--color | (1)
+always|auto| (2)
+json|yaml|two|words| (4)
+--color |--output |--help |--version |-o |-v | (6)
+sub command| (1)
+beta
+prexsuf
+preysuf
+_mycmd
+</nonexistent></nonexistent><a b>
+f1
+f2
+COMP_WORDBREAKS COMP_WORDS 
+while
+echo
+path paste
+[exit 0]

@@ -171,6 +171,9 @@ impl Shell {
         set(self, b"AZSH_VERSION", crate::VERSION.as_bytes());
         set(self, b"HOSTTYPE", arch.as_bytes());
         set(self, b"OSTYPE", b"linux-gnu");
+        if self.vars.get(b"COMP_WORDBREAKS").is_none() {
+            set(self, b"COMP_WORDBREAKS", b" \t\n\"'@><=;|&(:");
+        }
         set(self, b"MACHTYPE", machtype.as_bytes());
         let host = oscall::process::linux::system_name()
             .map(|n| n.host_name().to_vec())
