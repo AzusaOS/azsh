@@ -1,0 +1,113 @@
+f () 
+{ 
+    cat <<A && 
+a
+A
+ cat <<B
+b
+B
+
+    if cat <<C
+c
+C
+    then
+        echo y;
+    fi;
+    while read l; do
+        echo $l;
+    done <<D
+d
+D
+
+    while cat <<E
+e
+E
+    do
+        break;
+    done;
+    cat <<F |
+f
+F
+  cat <<G
+g
+G
+
+    { 
+        cat <<H
+h
+H
+
+    } > /dev/null;
+    ( cat <<I
+i
+I
+ );
+    case x in 
+        x)
+            cat <<J
+j
+J
+
+        ;;
+    esac
+    cat <<K &
+k
+K
+  echo next
+    x=$(cat <<L
+l
+L
+) y=1;
+    cat <<M
+m
+M
+
+    cat <<N
+n
+N
+
+}
+f () 
+{ 
+    echo 'a	b
+c' 'it'\''s' 'Aé' '' '' "loc" \';
+    echo "a$'b'c" '$x' "\$x" "\\" "\a" "x";
+    echo ${x:-'	'} ${x//'
+'/ } "${x:-'q'}" "${x#'q'}";
+    echo a\ b \* \? \[ \] \~ \# \& \; \| \< \> \( \) \{ \} \! \= \, \%;
+    echo ~ ~/ ~user a=~ "~" x~;
+    echo {a,b} {1..3};
+    echo $((1+2)) $(( $x * 2 )) $(( "1" + 1 ));
+    echo $1 ${10} $@ "$@" $* $# $? $$ $! $- $0 $_;
+    echo ${#} ${#x} ${#a[@]} ${!x} ${!a[@]} ${!pre*} ${!pre@};
+    echo ${x:1:2} ${x: -1} ${x:(-1)} ${x::2};
+    echo ${x^} ${x^^} ${x,} ${x,,} ${x~} ${x~~} ${x@U} ${x@Q} ${x@a};
+    echo ${x%%.*} ${x%.*} ${x##*/} ${x#*/} ${x/a} ${x//a} ${x/#a/b} ${x/%a/b};
+    a[1]=x a[$i]=y a+=(z) b=([k]=v [j]+=w);
+    echo "${a[@]}" "${a[*]}" "${a[1]}" "${a[@]:1}";
+    [[ $x == *.@(c|h) && ! $y =~ ^[0-9]+$ || -z ${z-} ]];
+    (( i++ ));
+    (( a[1] += 2 ));
+    ((x=y?1:2));
+    for ((i = 0; i < 10; i += 2))
+    do
+        :;
+    done;
+    for x in "$@";
+    do
+        :;
+    done;
+    select y in "$@";
+    do
+        break;
+    done
+}
+g () 
+{ 
+    :
+}
+h () 
+{ 
+    :
+}
+[exit 0]
