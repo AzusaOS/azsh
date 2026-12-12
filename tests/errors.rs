@@ -361,6 +361,12 @@ fn nounset() {
         "NAME: line 1: u: unbound variable\n",
         (127, 1),
     );
+    // Under set -e, `-c` exits 1 too.
+    check(
+        "set -eu; echo $u; echo next\necho l2 $?",
+        "NAME: line 1: u: unbound variable\n",
+        (1, 1),
+    );
 }
 
 #[test]
