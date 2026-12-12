@@ -768,7 +768,26 @@ impl Editor {
                 self.vi.replaced.clear();
                 Outcome::Redraw
             }
-            "vi-overstrike" | "vi-overstrike-delete" => Outcome::Bell,
+            // What `R` does with the keys typed: each replaces the
+            // character under the cursor; Backspace gives it back.
+            "vi-overstrike" => {
+                let was = self.vi.replacing;
+                self.vi.replacing = true;
+                let o = self.self_insert(&[key], hist);
+                self.vi.replacing = was;
+                o
+            }
+            "vi-overstrike-delete" => {
+                if self.vi.replaced.is_empty() {
+                    return Some(Outcome::Bell);
+                }
+                let was = self.vi.replacing;
+                self.vi.replacing = true;
+                let mut now = Last::Other;
+                let o = self.backward_delete(1, None, &mut now);
+                self.vi.replacing = was;
+                o
+            }
             "vi-movement-mode" => {
                 self.arg = None;
                 self.arg_neg = false;
@@ -792,7 +811,11 @@ impl Editor {
                     Outcome::Accept
                 }
             }
-            "vi-edit-and-execute-command" => Outcome::EditExternal,
+            "vi-edit-and-execute-command" => {
+                self.edit_arg = self.arg.take();
+                self.arg_neg = false;
+                Outcome::EditExternal
+            }
             "vi-search" => {
                 self.arg = None;
                 self.start_minibuf(key, key == b'/');

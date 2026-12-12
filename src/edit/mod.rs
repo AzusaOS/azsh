@@ -793,20 +793,20 @@ fn edit_line(
                 scr.draw(&sh.edit.editor, prompt);
             }
             Outcome::HistoryExpand(space) => {
-                let buf = sh.edit.editor.buf.clone();
-                let entries = std::mem::take(&mut sh.edit.history.entries);
-                let mut st = sh.edit.hist_exp.clone();
-                let r = history::expand(&buf, &entries, sh.edit.history.base, &mut st);
-                sh.edit.history.entries = entries;
-                let ed = &mut sh.edit.editor;
+                let (old, len) = (sh.edit.editor.pos, sh.edit.editor.buf.len());
+                let r = history_expanded(sh);
                 match r {
-                    Ok(Expanded::Changed(l) | Expanded::Print(l)) => {
+                    Ok(Some(l)) if space => {
+                        let ed = &mut sh.edit.editor;
                         let len = ed.buf.len();
                         ed.replace(0, len, &l);
                     }
-                    Ok(Expanded::Unchanged) => {}
-                    Err(_) if !space => bell(sh),
-                    Err(_) => {}
+                    Ok(Some(l)) => {
+                        set_line(sh, &l, old, len);
+                    }
+                    Ok(None) => {}
+                    Err(()) if !space => bell(sh),
+                    Err(()) => {}
                 }
                 let ed = &mut sh.edit.editor;
                 if space {
@@ -816,19 +816,27 @@ fn edit_line(
                 scr.draw(&sh.edit.editor, prompt);
             }
             Outcome::AliasExpand(with_history) => {
-                if with_history {
-                    let buf = sh.edit.editor.buf.clone();
-                    let entries = std::mem::take(&mut sh.edit.history.entries);
-                    let mut st = sh.edit.hist_exp.clone();
-                    let r = history::expand(&buf, &entries, sh.edit.history.base, &mut st);
-                    sh.edit.history.entries = entries;
-                    if let Ok(Expanded::Changed(l)) = r {
-                        let ed = &mut sh.edit.editor;
-                        let len = ed.buf.len();
-                        ed.replace(0, len, &l);
-                    }
+                let (old, len) = (sh.edit.editor.pos, sh.edit.editor.buf.len());
+                let mut line = sh.edit.editor.buf.clone();
+                if with_history && let Ok(Some(l)) = history_expanded(sh) {
+                    line = l;
                 }
-                alias_expand_line(sh);
+                let line = alias_expanded(sh, &line);
+                set_line(sh, &line, old, len);
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::ShellExpand => {
+                shell_expand_line(sh);
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::Dabbrev => {
+                if !dabbrev(sh) {
+                    bell(sh);
+                }
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::SpellCorrect => {
+                spell_correct_word(sh);
                 scr.draw(&sh.edit.editor, prompt);
             }
             Outcome::TildeExpand => {
@@ -857,18 +865,10 @@ fn edit_line(
                 scr.leave(&sh.edit.editor, prompt, b"");
                 paste_off(false);
                 drop(raw.take());
-                let text = sh.edit.editor.buf.clone();
-                return match edit_in_editor(sh, &text, None) {
-                    Some(t) => {
-                        let _ = sys::write_all(2, &t);
-                        line.extend_from_slice(&t);
-                        if !line.ends_with(b"\n") {
-                            line.push(b'\n');
-                        }
-                        Read::Line
-                    }
-                    None => Read::Discard,
-                };
+                match edit_and_execute(sh) {
+                    Some(n) => break Read::Exit(n),
+                    None => break Read::Discard,
+                }
             }
         }
     };
@@ -942,10 +942,50 @@ fn run_bound_command(sh: &mut Shell) {
     }
 }
 
-/// `alias-expand-line`: the command words that are aliases are replaced
-/// by their values.
-fn alias_expand_line(sh: &mut Shell) {
+/// The line, history expanded: `Ok(None)` when nothing changed.
+fn history_expanded(sh: &mut Shell) -> Result<Option<Vec<u8>>, ()> {
     let buf = sh.edit.editor.buf.clone();
+    let entries = std::mem::take(&mut sh.edit.history.entries);
+    let mut st = sh.edit.hist_exp.clone();
+    let r = history::expand(&buf, &entries, sh.edit.history.base, &mut st);
+    sh.edit.history.entries = entries;
+    match r {
+        Ok(Expanded::Changed(l) | Expanded::Print(l)) => {
+            Ok(Some(l.strip_suffix(b"\n").unwrap_or(&l).to_vec()))
+        }
+        Ok(Expanded::Unchanged) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Puts `line` in place of the edited line (which was `old_len` long
+/// with the cursor at `old`), the cursor moved as bash moves it after
+/// `history-expand-line` and `alias-expand-line`: by as much as the
+/// line grew, from the start of the line past the first word, or to the
+/// end if it was there.
+fn set_line(sh: &mut Shell, line: &[u8], old: usize, old_len: usize) {
+    let ed = &mut sh.edit.editor;
+    if line == ed.buf.as_slice() {
+        return;
+    }
+    let len = ed.buf.len();
+    ed.replace(0, len, line);
+    if old == old_len {
+        ed.pos = ed.buf.len();
+    } else if old == 0 {
+        ed.place_after_expansion(0, false);
+    } else {
+        let p = old as i64 + line.len() as i64 - old_len as i64;
+        ed.pos = p.clamp(0, ed.buf.len() as i64) as usize;
+        while ed.pos > 0 && ed.pos < ed.buf.len() && (ed.buf[ed.pos] & 0xc0) == 0x80 {
+            ed.pos -= 1;
+        }
+    }
+}
+
+/// `line` with the command words that are aliases replaced by their
+/// values (`alias-expand-line`).
+fn alias_expanded(sh: &Shell, buf: &[u8]) -> Vec<u8> {
     // The first word of the line (and after a separator).
     let mut out = Vec::new();
     let mut i = 0;
@@ -963,6 +1003,11 @@ fn alias_expand_line(sh: &mut Shell) {
             i += 1;
             continue;
         }
+        if c == b')' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
         let s = i;
         while i < buf.len() && !buf[i].is_ascii_whitespace() && !b";&|()".contains(&buf[i]) {
             i += 1;
@@ -974,10 +1019,166 @@ fn alias_expand_line(sh: &mut Shell) {
         }
         at_cmd = false;
     }
-    if out != buf {
+    out
+}
+
+/// The line with its unquoted blanks and operators (outside quotes and
+/// expansions) quoted, so that it reads as one shell word.
+fn as_one_word(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len() * 2);
+    // Open `$(`, `${`, `` ` `` and quotes inside them.
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        let c = line[i];
+        let top = stack.last().copied();
+        match top {
+            Some(b'\'') => {
+                if c == b'\'' {
+                    stack.pop();
+                }
+            }
+            Some(b'"') => match c {
+                b'\\' => {
+                    out.push(c);
+                    i += 1;
+                    if i < line.len() {
+                        out.push(line[i]);
+                    }
+                    i += 1;
+                    continue;
+                }
+                b'"' => {
+                    stack.pop();
+                }
+                b'$' if matches!(line.get(i + 1), Some(b'(' | b'{')) => {
+                    stack.push(if line[i + 1] == b'(' { b')' } else { b'}' });
+                    out.extend_from_slice(&line[i..i + 2]);
+                    i += 2;
+                    continue;
+                }
+                b'`' => stack.push(b'`'),
+                _ => {}
+            },
+            _ => match c {
+                b'\\' => {
+                    out.push(c);
+                    i += 1;
+                    if i < line.len() {
+                        out.push(line[i]);
+                    }
+                    i += 1;
+                    continue;
+                }
+                b'\'' | b'"' => stack.push(c),
+                b'`' if top == Some(b'`') => {
+                    stack.pop();
+                }
+                b'`' => stack.push(b'`'),
+                b'$' if matches!(line.get(i + 1), Some(b'(' | b'{')) => {
+                    stack.push(if line[i + 1] == b'(' { b')' } else { b'}' });
+                    out.extend_from_slice(&line[i..i + 2]);
+                    i += 2;
+                    continue;
+                }
+                b'(' if top == Some(b')') => stack.push(b')'),
+                b'{' if top == Some(b'}') => stack.push(b'}'),
+                b')' | b'}' if top == Some(c) => {
+                    stack.pop();
+                }
+                // (`{` too: no brace expansion; and the pattern
+                // characters: no file names.)
+                _ if top.is_none() && (c.is_ascii_whitespace() || b";&|<>(){*?[".contains(&c)) => {
+                    out.push(b'\\');
+                }
+                _ => {}
+            },
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// `shell-expand-line`: history and alias expansion, then the line is
+/// expanded as one word (parameters, arithmetic, command substitution,
+/// splitting of what they gave, quote removal; no tildes but at the
+/// start, no braces, no file names), the words joined by spaces.
+fn shell_expand_line(sh: &mut Shell) {
+    let (old, at_end) = (
+        sh.edit.editor.pos,
+        sh.edit.editor.pos == sh.edit.editor.buf.len(),
+    );
+    let mut line = sh.edit.editor.buf.clone();
+    if sh.edit.hist_expand
+        && let Ok(Some(l)) = history_expanded(sh)
+    {
+        line = l;
+    }
+    let line = alias_expanded(sh, &line);
+    {
         let ed = &mut sh.edit.editor;
+        if line != ed.buf {
+            let len = ed.buf.len();
+            ed.replace(0, len, &line);
+        }
+        ed.place_after_expansion(old, at_end);
+    }
+    let (old, at_end) = (
+        sh.edit.editor.pos,
+        sh.edit.editor.pos == sh.edit.editor.buf.len(),
+    );
+    let mut src = b": ".to_vec();
+    src.extend_from_slice(&as_one_word(&line));
+    let words = match crate::parser::Parser::parse_all(&src) {
+        Ok(prog) => match prog.first().map(|i| &i.and_or.first.commands[0]) {
+            Some(crate::ast::Command::Simple(cmd)) => cmd.words[1..].to_vec(),
+            _ => return bell(sh),
+        },
+        Err(_) => return bell(sh),
+    };
+    let Ok(fields) = sh.expand_words(&words) else {
+        return bell(sh);
+    };
+    let new = fields.join(&b' ');
+    let ed = &mut sh.edit.editor;
+    if new != ed.buf {
         let len = ed.buf.len();
-        ed.replace(0, len, &out);
+        ed.replace(0, len, &new);
+    }
+    ed.place_after_expansion(old, at_end);
+}
+
+/// `spell-correct-word`: the word at the cursor (or the next one, on a
+/// blank) is replaced by the closest file name (bash's `dirspell`).
+fn spell_correct_word(sh: &mut Shell) {
+    let (buf, pos) = (sh.edit.editor.buf.clone(), sh.edit.editor.pos);
+    let sep = |c: u8| c.is_ascii_whitespace() || b";&|<>()".contains(&c);
+    let mut s = pos.min(buf.len());
+    if s < buf.len() && sep(buf[s]) {
+        while s < buf.len() && sep(buf[s]) {
+            s += 1;
+        }
+    } else {
+        while s > 0 && !sep(buf[s - 1]) {
+            s -= 1;
+        }
+    }
+    let mut e = s;
+    while e < buf.len() && !sep(buf[e]) {
+        e += 1;
+    }
+    if s == e {
+        return;
+    }
+    let ed = &mut sh.edit.editor;
+    match complete::dirspell(&buf[s..e]) {
+        Some(new) => {
+            ed.replace(s, e, &new);
+            ed.set_mark(s);
+        }
+        // The cursor is left after the word.
+        None => ed.pos = e,
     }
 }
 
@@ -1056,6 +1257,51 @@ fn menu_complete(sh: &mut Shell, back: bool) -> bool {
     ed.replace(start, end, &text);
     ed.menu_completed();
     true
+}
+
+/// `dabbrev-expand`, as readline's `old-menu-complete` over the words
+/// of the history: their common prefix first (with the bell), then each
+/// word in turn. Returns `false` to ring the bell.
+fn dabbrev(sh: &mut Shell) -> bool {
+    let continuing = sh.edit.editor.after_menu() && sh.edit.menu.is_some();
+    if !continuing {
+        let (buf, pos) = (sh.edit.editor.buf.clone(), sh.edit.editor.pos);
+        let start = complete::dabbrev_start(sh, &buf, pos);
+        let words = complete::history_words(sh, &buf[start..pos]);
+        if words.is_empty() {
+            sh.edit.menu = None;
+            return false;
+        }
+        let mut items = vec![complete::common_prefix(&words)];
+        if words.len() > 1 {
+            items.extend(words);
+        }
+        sh.edit.menu = Some(Menu {
+            start,
+            end: pos,
+            items,
+            idx: Some(0),
+            orig: buf[start..pos].to_vec(),
+        });
+    }
+    let Some(m) = sh.edit.menu.as_mut() else {
+        return false;
+    };
+    let n = m.items.len();
+    let i = if n == 1 {
+        0
+    } else {
+        (m.idx.unwrap_or(0) + 1) % n
+    };
+    m.idx = Some(i);
+    let text = m.items[i].clone();
+    let (start, end) = (m.start, m.end);
+    m.end = start + text.len();
+    let ed = &mut sh.edit.editor;
+    ed.replace(start, end, &text);
+    ed.menu_completed();
+    // Back at the common prefix: the bell.
+    !(i == 0 && n > 1)
 }
 
 /// A `menu-complete` in progress.
@@ -1202,6 +1448,45 @@ fn list(sh: &Shell, fd: i32, found: &complete::Found, width: usize) {
             }
         }
     }
+}
+
+/// `edit-and-execute-command`, as bash: the line goes to the history,
+/// then `fc -e "${VISUAL:-${EDITOR:-emacs}}"` (`vi` in vi mode) edits
+/// and runs it, taking the place of a dummy entry. With an argument,
+/// `fc` edits that history entry. Returns the status if it ran `exit`.
+fn edit_and_execute(sh: &mut Shell) -> Option<i32> {
+    let ed = &sh.edit.editor;
+    let default = if ed.vi_mode { "vi" } else { "emacs" };
+    let mut cmd = format!("fc -e \"${{VISUAL:-${{EDITOR:-{default}}}}}\"");
+    let line = ed.buf.clone();
+    let mut dummy = false;
+    match ed.edit_arg {
+        Some(n) => {
+            cmd.push_str(&format!(" {n}"));
+            sh.edit.history.last_added = true;
+        }
+        None if sh.edit.history_on => {
+            record(sh, &line);
+            sh.edit.history.push(Vec::new(), crate::tz::now());
+            sh.edit.history.last_added = true;
+            dummy = true;
+        }
+        None => {}
+    }
+    let saved = sh.status;
+    let r = sh.run_source(cmd.as_bytes());
+    // The dummy entry goes when `fc` did not take its place.
+    let h = &mut sh.edit.history;
+    if dummy && h.entries.last().is_some_and(Vec::is_empty) {
+        h.pop();
+    }
+    h.last_added = false;
+    sh.status = match r {
+        Ok(n) => n,
+        Err(Flow::Exit(n)) => return Some(n),
+        Err(_) => saved,
+    };
+    None
 }
 
 /// Writes `text` to a temporary file, runs `editor` (or `$FCEDIT`,
@@ -1390,5 +1675,29 @@ pub fn run_bash_env(sh: &mut Shell) -> Option<i32> {
     match sh.source_file(&path, None) {
         Err(Flow::Exit(n)) => Some(n),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_word() {
+        assert_eq!(as_one_word(b"echo $((1+2)) x"), b"echo\\ $((1+2))\\ x");
+        assert_eq!(
+            as_one_word(b"a 'b c' \"$(x y)\" `p q`;{a,b}"),
+            b"a\\ 'b c'\\ \"$(x y)\"\\ `p q`\\;\\{a,b}"
+        );
+    }
+
+    #[test]
+    fn alias_words() {
+        let mut sh = Shell::new(b"azsh".to_vec(), true);
+        sh.misc.aliases.insert(b"ll".to_vec(), b"ls -l".to_vec());
+        assert_eq!(
+            alias_expanded(&sh, b"ll x; (ll) | $(ll)"),
+            b"ls -l x; (ls -l) | $(ls -l)"
+        );
     }
 }

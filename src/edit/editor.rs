@@ -56,8 +56,16 @@ pub enum Outcome {
     HistoryExpand(bool),
     /// `alias-expand-line` (and history first when `true`).
     AliasExpand(bool),
+    /// `M-C-e`: the line is expanded as the shell expands words.
+    ShellExpand,
     /// `M-&`, vi `&`: tilde expansion of the word.
     TildeExpand,
+    /// `dabbrev-expand`: the next word of the history that starts as
+    /// the one before the cursor, in turn.
+    Dabbrev,
+    /// `C-x s`: the word at the cursor is spelled as a file name that
+    /// exists.
+    SpellCorrect,
     /// `C-x C-r`: read the inputrc file again.
     ReReadInit,
     /// `dump-functions` (`f`), `dump-variables` (`v`), `dump-macros`
@@ -134,6 +142,9 @@ pub struct Editor {
     pub comp_kind: u8,
     /// The active region, shown highlighted (what was just pasted).
     pub region: Option<(usize, usize)>,
+    /// The numeric argument of `edit-and-execute-command` (the history
+    /// entry to edit).
+    pub edit_arg: Option<i64>,
     /// The command of a `bind -x` binding that just ran.
     pub shell_command: Vec<u8>,
     /// After `C-o`: the history entry to start the next line with.
@@ -148,6 +159,11 @@ pub struct Editor {
     /// The numeric argument: its value, and whether one was given.
     arg: Option<i64>,
     arg_neg: bool,
+    /// After `digit-argument` or `universal-argument`: plain digits (and
+    /// a first `-`) add to the argument, and `(arg: N)` is shown.
+    arg_loop: bool,
+    /// Digits were typed in that argument.
+    arg_digits: bool,
     kill_ring: Vec<Vec<u8>>,
     undo: Vec<(Vec<u8>, usize)>,
     /// Inside a vi insertion (or a vi command): changes are one undo.
@@ -169,6 +185,9 @@ pub struct Editor {
     /// Bytes recorded for a keyboard macro (`C-x (`).
     kbd_macro: Option<Vec<u8>>,
     last_kbd_macro: Vec<u8>,
+    /// `yank-last-arg` in a row: whether the first had an argument, its
+    /// value, and the direction through the history (1: older).
+    yank_arg: (bool, i64, i64),
     /// Bracketed paste: what has come since `ESC [ 200 ~`.
     paste: Option<Vec<u8>>,
     vi: vi::ViState,
@@ -185,6 +204,7 @@ impl Default for Editor {
             vi_mode: false,
             comp_kind: 0,
             region: None,
+            edit_arg: None,
             shell_command: Vec::new(),
             operate_next: None,
             last_func: "",
@@ -195,6 +215,8 @@ impl Default for Editor {
             skip_csi: false,
             arg: None,
             arg_neg: false,
+            arg_loop: false,
+            arg_digits: false,
             kill_ring: Vec::new(),
             undo: Vec::new(),
             undo_group: false,
@@ -212,6 +234,7 @@ impl Default for Editor {
             kbd_macro: None,
             last_kbd_macro: Vec::new(),
             paste: None,
+            yank_arg: (false, 1, 1),
             vi: vi::ViState::default(),
         }
     }
@@ -235,6 +258,8 @@ impl Editor {
         self.skip_csi = false;
         self.arg = None;
         self.arg_neg = false;
+        self.arg_loop = false;
+        self.arg_digits = false;
         self.undo.clear();
         self.hist_pos = hist.len();
         self.saved = None;
@@ -282,6 +307,10 @@ impl Editor {
             line.extend_from_slice(&m.text);
             let n = line.len();
             return (prompt.into(), line.into(), n);
+        }
+        if let Some(n) = self.typed_arg() {
+            let p = format!("(arg: {n}) ").into_bytes();
+            return (p.into(), self.buf.as_slice().into(), self.pos);
         }
         match &self.search {
             None if self.vars.on("show-mode-in-prompt") => {
@@ -856,7 +885,29 @@ impl Editor {
         }
     }
 
+    /// A digit of the numeric argument: after `universal-argument`
+    /// alone, it starts the number again.
+    fn arg_digit(&mut self, key: u8) {
+        let d = i64::from(key - b'0');
+        self.arg = Some(match self.arg {
+            Some(n) if self.arg_digits || !self.arg_loop => n.saturating_mul(10).saturating_add(d),
+            _ => d,
+        });
+        self.arg_digits = true;
+    }
+
+    /// The numeric argument being typed, as `(arg: N)` shows it.
+    pub fn typed_arg(&self) -> Option<i64> {
+        if !self.arg_loop {
+            return None;
+        }
+        let n = self.arg.unwrap_or(1);
+        Some(if self.arg_neg { -n } else { n })
+    }
+
     fn take_arg(&mut self) -> (i64, bool) {
+        self.arg_loop = false;
+        self.arg_digits = false;
         let explicit = self.arg.is_some();
         let mut n = self.arg.take().unwrap_or(1);
         if self.arg_neg {
@@ -1045,17 +1096,25 @@ impl Editor {
         });
     }
 
+    /// Word `n` (the last for `None`; from the end, as readline's
+    /// `history_arg_extract`, for `n` < 0) of the history entry `back`
+    /// entries before `from`.
+    fn hist_word_at(hist: &[Vec<u8>], from: usize, back: usize, n: Option<i64>) -> Option<Vec<u8>> {
+        let i = from.min(hist.len()).checked_sub(1 + back)?;
+        let mut words = super::history::split_words(&hist[i]);
+        let len = words.len() as i64;
+        let k = match n {
+            None => len - 1,
+            Some(n) if n < 0 => len + n - 1,
+            Some(n) => n,
+        };
+        (0..len).contains(&k).then(|| words.swap_remove(k as usize))
+    }
+
     /// The `n`th word (or the last, `n` < 0) of history entry `back`
     /// lines ago.
     fn hist_word(hist: &[Vec<u8>], back: usize, n: i64) -> Option<Vec<u8>> {
-        let i = hist.len().checked_sub(1 + back)?;
-        let mut words = super::history::split_words(&hist[i]);
-        if n < 0 {
-            words.pop()
-        } else {
-            let n = n as usize;
-            (n < words.len()).then(|| words.swap_remove(n))
-        }
+        Self::hist_word_at(hist, hist.len(), back, if n < 0 { None } else { Some(n) })
     }
 
     /// Calls readline function `f`, bound to a sequence ending in `key`.
@@ -1064,6 +1123,27 @@ impl Editor {
             && let Some(o) = self.search_key(f, &[key], hist)
         {
             return o;
+        }
+        if self.arg_loop {
+            // readline's digit loop: plain digits go on with the
+            // argument, a key bound to `universal-argument` after digits
+            // ends it.
+            let plain = seq.len() == 1;
+            if plain && key.is_ascii_digit() {
+                self.arg_digit(key);
+                return Outcome::Redraw;
+            }
+            if plain && key == b'-' && !self.arg_digits {
+                self.arg_neg = true;
+                return Outcome::Redraw;
+            }
+            if f == "universal-argument" && self.arg_digits {
+                self.arg_loop = false;
+                return Outcome::Redraw;
+            }
+            if f != "universal-argument" && f != "digit-argument" {
+                self.arg_loop = false;
+            }
         }
         if (self.mode == Map::ViCommand || f.starts_with("vi-") || f == "bash-vi-complete")
             && let Some(o) = self.vi_call(f, key, hist)
@@ -1301,27 +1381,42 @@ impl Editor {
                 _ => Outcome::Bell,
             },
             "yank-last-arg" | "insert-last-argument" => {
-                let (start, end, back) = match last {
-                    Some(Last::YankArg(s, e, n)) => (s, e, n + 1),
-                    _ => (self.pos, self.pos, 0),
-                };
-                let which = if explicit { count } else { -1 };
-                match Self::hist_word(hist, back, which) {
-                    Some(w) => {
-                        if back == 0 {
-                            self.push_undo();
+                // As readline: the same key again takes the place of
+                // what it inserted with the word of the entry before
+                // (after, once a negative argument turned it round),
+                // with the argument of the first.
+                let (start, skip) = match last {
+                    Some(Last::YankArg(s, e, skip)) => {
+                        self.buf.drain(s..e.min(len));
+                        self.pos = s;
+                        if count < 0 {
+                            self.yank_arg.2 = -self.yank_arg.2;
                         }
-                        self.buf.splice(start..end, w.iter().copied());
-                        self.pos = start + w.len();
-                        now = Last::YankArg(start, self.pos, back);
+                        let skip = (skip as i64 + self.yank_arg.2).max(0) as usize;
+                        (s, skip)
+                    }
+                    _ => {
+                        self.yank_arg = (explicit, count, 1);
+                        self.push_undo();
+                        (self.pos, 0)
+                    }
+                };
+                let which = self.yank_arg.0.then_some(self.yank_arg.1);
+                match Self::hist_word_at(hist, self.hist_pos, skip, which) {
+                    Some(w) => {
+                        self.insert(&w);
+                        now = Last::YankArg(start, self.pos, skip);
                         Outcome::Redraw
                     }
-                    None => Outcome::Bell,
+                    None => {
+                        now = Last::YankArg(start, start, skip);
+                        Outcome::Bell
+                    }
                 }
             }
             "yank-nth-arg" => {
                 let n = if explicit { count } else { 1 };
-                match Self::hist_word(hist, 0, n) {
+                match Self::hist_word_at(hist, self.hist_pos, 0, Some(n)) {
                     Some(w) => {
                         self.push_undo();
                         self.insert(&w);
@@ -1571,6 +1666,20 @@ impl Editor {
                     Outcome::Complete
                 }
             }
+            "dynamic-complete-history" => {
+                // The second in a row lists, changed line or not.
+                self.comp_kind = b'H';
+                now = Last::Tab;
+                if self.last_func == f {
+                    Outcome::List
+                } else {
+                    Outcome::Complete
+                }
+            }
+            "dabbrev-expand" => {
+                now = Last::Menu;
+                Outcome::Dabbrev
+            }
             "glob-expand-word" => {
                 self.comp_kind = b'x';
                 Outcome::InsertCompletions
@@ -1636,22 +1745,35 @@ impl Editor {
                 self.overwrite = if explicit { count > 0 } else { !self.overwrite };
                 Outcome::Nothing
             }
+            "digit-argument" if key == b'-' && self.arg_digits => {
+                // `-` after digits is a `-` to insert, as many times.
+                self.arg_loop = false;
+                self.last = last;
+                return self.self_insert(b"-", hist);
+            }
             "digit-argument" | "vi-arg-digit" => {
                 if key == b'-' {
                     if self.arg.is_none() {
                         self.arg_neg = !self.arg_neg;
                     }
                 } else if key.is_ascii_digit() {
-                    let d = i64::from(key - b'0');
-                    self.arg = Some(self.arg.unwrap_or(0).saturating_mul(10).saturating_add(d));
+                    self.arg_digit(key);
                 }
                 self.last = last;
+                if self.mode == Map::Emacs {
+                    self.arg_loop = true;
+                    return Outcome::Redraw;
+                }
                 return Outcome::Nothing;
             }
             "universal-argument" => {
+                if !self.arg_loop {
+                    self.arg_digits = false;
+                }
                 self.arg = Some(self.arg.unwrap_or(1).saturating_mul(4));
                 self.last = last;
-                return Outcome::Nothing;
+                self.arg_loop = true;
+                return Outcome::Redraw;
             }
             "do-lowercase-version" => {
                 let mut s = seq.to_vec();
@@ -1699,12 +1821,17 @@ impl Editor {
                 self.skip_csi = true;
                 Outcome::Nothing
             }
-            "edit-and-execute-command" => Outcome::EditExternal,
+            "edit-and-execute-command" => {
+                self.edit_arg = explicit.then_some(count);
+                Outcome::EditExternal
+            }
             "history-expand-line" => Outcome::HistoryExpand(false),
             "magic-space" => Outcome::HistoryExpand(true),
             "alias-expand-line" => Outcome::AliasExpand(false),
-            "history-and-alias-expand-line" | "shell-expand-line" => Outcome::AliasExpand(true),
+            "history-and-alias-expand-line" => Outcome::AliasExpand(true),
+            "shell-expand-line" => Outcome::ShellExpand,
             "tilde-expand" => Outcome::TildeExpand,
+            "spell-correct-word" => Outcome::SpellCorrect,
             "re-read-init-file" => Outcome::ReReadInit,
             "dump-functions" => Outcome::Dump(b'f', explicit),
             "dump-variables" => Outcome::Dump(b'v', explicit),
@@ -1774,6 +1901,20 @@ impl Editor {
         (self.pos < self.buf.len())
             .then(|| char_at(&self.buf, self.pos))
             .flatten()
+    }
+
+    /// Puts the cursor where bash does after a line is expanded
+    /// (`shell-expand-line`): at the end if it was there, else where it
+    /// was, and then past the word it is on.
+    pub fn place_after_expansion(&mut self, old: usize, at_end: bool) {
+        if at_end {
+            self.pos = self.buf.len();
+        } else if old < self.buf.len() {
+            self.pos = old;
+            if !self.buf[old].is_ascii_whitespace() {
+                self.pos = self.word_end_from(old);
+            }
+        }
     }
 
     /// The mark (`set-mark`), if set.

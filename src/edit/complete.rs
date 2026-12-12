@@ -747,6 +747,88 @@ fn read_dir_names(dir: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// bash's `spdist`: 0 for the same names, 1 for two characters
+/// swapped, 2 for one wrong, added or missing, 3 otherwise.
+fn spdist(cur: &[u8], new: &[u8]) -> u8 {
+    let n = cur.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let (cur, new) = (&cur[n..], &new[n..]);
+    if cur.is_empty() && new.is_empty() {
+        return 0;
+    }
+    if !cur.is_empty() {
+        if !new.is_empty() {
+            if cur.len() > 1
+                && new.len() > 1
+                && cur[0] == new[1]
+                && cur[1] == new[0]
+                && cur[2..] == new[2..]
+            {
+                return 1;
+            }
+            if cur[1..] == new[1..] {
+                return 2;
+            }
+        }
+        if cur[1..] == *new {
+            return 2;
+        }
+    }
+    if !new.is_empty() && *cur == new[1..] {
+        return 2;
+    }
+    3
+}
+
+/// bash's `dirspell`: `path` with each component replaced by the
+/// closest name in its directory (`spname`); `None` when one has none
+/// close enough.
+pub fn dirspell(path: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        while i < path.len() && path[i] == b'/' {
+            out.push(b'/');
+            i += 1;
+        }
+        if i >= path.len() {
+            // `.` is rarely the right thing.
+            if path.len() == 1 && out.len() == 1 && path[0] != b'.' && out[0] == b'.' {
+                return None;
+            }
+            return Some(out);
+        }
+        let e = path[i..]
+            .iter()
+            .position(|&c| c == b'/')
+            .map_or(path.len(), |p| i + p);
+        let guess = &path[i..e];
+        i = e;
+        let dir: &[u8] = if out.is_empty() { b"." } else { &out };
+        // In directory order, `.` and `..` first; a later name as close
+        // wins, as in bash.
+        let mut names = vec![b".".to_vec(), b"..".to_vec()];
+        if oscall::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+            names.extend(read_dir_names(dir));
+        }
+        let mut best: Option<Vec<u8>> = None;
+        let mut dist = 3;
+        for n in names {
+            let x = spdist(&n, guess);
+            if x <= dist && x != 3 {
+                best = Some(n);
+                dist = x;
+                if dist == 0 {
+                    break;
+                }
+            }
+        }
+        match best {
+            Some(b) if b != b"." && dist < 3 => out.extend_from_slice(&b),
+            _ => return None,
+        }
+    }
+}
+
 fn is_dir(path: &[u8]) -> bool {
     oscall::fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
@@ -1612,6 +1694,17 @@ pub fn complete_kind(sh: &mut Shell, line: &[u8], point: usize, kind: u8, comp_k
             found.noquote = true;
             found.brace = brace;
         }
+        // `dynamic-complete-history`: words of the history.
+        b'H' => {
+            let off = break_offset(raw, &word_breaks(sh));
+            let word = raw[off..].to_vec();
+            found.start = w.start + off;
+            found.raw = word.clone();
+            found.quote = None;
+            found.matches = history_words(sh, &word);
+            found.word = word;
+            found.noquote = true;
+        }
         // `glob-complete-word` (a `*` is added), `glob-expand-word` and
         // `glob-list-expansions`: the word is a pattern.
         b'g' | b'x' => {
@@ -1629,6 +1722,29 @@ pub fn complete_kind(sh: &mut Shell, line: &[u8], point: usize, kind: u8, comp_k
     }
     finish_matches(&mut found, sh, false);
     found
+}
+
+/// The words of the history list that start with `word`, newest entry
+/// first, each once (for `dabbrev-expand` and
+/// `dynamic-complete-history`).
+pub fn history_words(sh: &Shell, word: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for e in sh.edit.history.entries.iter().rev() {
+        for w in super::history::split_words(e) {
+            if w.starts_with(word) && !out.contains(&w) {
+                out.push(w);
+            }
+        }
+    }
+    out
+}
+
+/// The word `dabbrev-expand` completes: from the last word break before
+/// `point`.
+pub fn dabbrev_start(sh: &Shell, line: &[u8], point: usize) -> usize {
+    let w = words(line, point);
+    let raw = &line[w.start..point];
+    w.start + break_offset(raw, &word_breaks(sh))
 }
 
 /// Every match, quoted and separated by spaces (`insert-completions`).

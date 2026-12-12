@@ -417,3 +417,71 @@ fn exact_width_line() {
         s.out
     );
 }
+
+/// readline functions bash binds: `spell-correct-word`,
+/// `dabbrev-expand`, `dynamic-complete-history`, `vi-overstrike`,
+/// `shell-expand-line`, `history-and-alias-expand-line`,
+/// `yank-last-arg` in a row and with arguments, the digit loop of
+/// numeric arguments, `edit-and-execute-command` (what ran, as bash's
+/// history has it).
+#[test]
+fn line_functions() {
+    let d = scratch("functions");
+    files(&d);
+    let Some(s) = session(
+        &d,
+        &Opts {
+            inputrc: "\"\\C-xd\": dabbrev-expand\n\"\\C-xo\": vi-overstrike\n\
+                      \"\\C-xa\": history-and-alias-expand-line\n",
+            env: &[("VISUAL", "sed -i s/aaa/bbb/")],
+            ..Opts::default()
+        },
+        &[
+            b"ls bra.c fo.h\x18s\x01: \r",
+            b"echo alpha alphabet beta\r",
+            b": al\x18d\x18d\r",
+            b": be\x1b\t\r",
+            b": abcdef\x01\x06\x06\x06\x18o\x18o\r",
+            b"alias ll='ls -l'\r",
+            b"x=\"1  2\"\r",
+            b"ll $x \"$x\" $((1+2)) {a,b} *.c\x1b\x05\x01: \r",
+            b"ll !-2 tail\x01\x06\x06\x06\x18aZ\x01: \r",
+            b"true one two three\r",
+            b": \x1b.\x1b.\r",
+            b"true one two three\r",
+            b": \x1b2\x1b.\x1b.\r",
+            b"true one two three\r",
+            b": \x1b-1\x1b.\r",
+            b": abc\x1b12x\x1b3\x1b-\r",
+            b"echo aaa\x18\x05",
+        ],
+    ) else {
+        return;
+    };
+    assert_eq!(
+        s.history,
+        [
+            ": ls bra.c foo.h",
+            "echo alpha alphabet beta",
+            ": alphabet",
+            ": beta ",
+            ": aoodef",
+            "alias ll='ls -l'",
+            "x=\"1  2\"",
+            ": ls -l 1 2 1  2 3 {a,b} *.c",
+            ": ls -l x=\"1 Z 2\" tail",
+            "true one two three",
+            ": tail",
+            "true one two three",
+            ": ",
+            "true one two three",
+            ": two",
+            ": abcxxxxxxxxxxxx---",
+            "echo aaa",
+            "echo bbb",
+            "exit",
+        ],
+        "{}",
+        s.out
+    );
+}
