@@ -4,6 +4,7 @@
 
 use crate::shell::{Exec, Shell, lossy};
 use crate::sys;
+use crate::vars::split_subscript;
 
 mod ext;
 
@@ -229,7 +230,9 @@ enum NumErr {
 /// Parses an integer as `strtoimax(s, &end, 0)` with bash's checks:
 /// `'c` is the code of `c`; leftover text is an error (the number read
 /// so far is still used).
-fn parse_int(arg: &[u8]) -> (i128, Option<NumErr>) {
+/// Parses an integer argument: a signed one as `strtoimax`, an
+/// unsigned one as `strtoumax` (negative numbers wrap).
+fn parse_int(arg: &[u8], signed: bool) -> (i128, Option<NumErr>) {
     if let Some(rest) = arg.strip_prefix(b"'").or_else(|| arg.strip_prefix(b"\"")) {
         let c = std::str::from_utf8(rest)
             .ok()
@@ -256,25 +259,31 @@ fn parse_int(arg: &[u8]) -> (i128, Option<NumErr>) {
     } else {
         (10, s)
     };
-    let mut v: i128 = 0;
+    // The magnitude, saturated just past what 64 bits hold.
+    const CAP: i128 = u64::MAX as i128 + 1;
+    let mut mag: i128 = 0;
     let mut n = 0;
-    let mut overflow = false;
     for &c in digits {
         let Some(d) = (c as char).to_digit(radix) else {
             break;
         };
-        v = v * i128::from(radix) + i128::from(d);
-        if v > u64::MAX as i128 * 2 {
-            overflow = true;
-            v = u64::MAX as i128 * 2;
-        }
+        mag = (mag * i128::from(radix) + i128::from(d)).min(CAP);
         n += 1;
-    }
-    if neg {
-        v = -v;
     }
     let consumed = n > 0;
     let rest_ok = digits[n..].is_empty();
+    // As `strtoimax` (signed) or `strtoumax`: out of range is clamped.
+    let (v, overflow) = if signed {
+        let v = if neg { -mag } else { mag };
+        let c = v.clamp(i64::MIN as i128, i64::MAX as i128);
+        (c, c != v)
+    } else if mag == CAP {
+        (u64::MAX as i128, true)
+    } else if neg {
+        ((mag as u64).wrapping_neg() as i128, false)
+    } else {
+        (mag, false)
+    };
     let err = if !consumed || !rest_ok {
         Some(NumErr::Invalid)
     } else if overflow {
@@ -298,7 +307,7 @@ fn bad_number(a: &[u8]) -> &'static str {
 /// double`, see [`ext`]).
 fn parse_float(arg: &[u8]) -> (Ld, Option<NumErr>) {
     if arg.starts_with(b"'") || arg.starts_with(b"\"") {
-        let (v, e) = parse_int(arg);
+        let (v, e) = parse_int(arg, true);
         return (ext::from_int(v), e);
     }
     let s = arg.trim_ascii_start();
@@ -593,8 +602,15 @@ pub fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         crate::builtins::usage("printf: usage: printf [-v var] format [arguments]");
         return Ok(2);
     };
+    // `-v name` or `-v name[subscript]`.
+    let element = var
+        .as_deref()
+        .and_then(split_subscript)
+        .filter(|(b, _)| crate::parser::is_name(b))
+        .map(|(b, s)| (b.to_vec(), s.to_vec()));
     if let Some(v) = &var
         && !crate::parser::is_name(v)
+        && element.is_none()
     {
         sh.error(format!("printf: `{}': not a valid identifier", lossy(v)));
         return Ok(2);
@@ -604,7 +620,10 @@ pub fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let status = format(sh, fmt, args, &mut buf);
     match var {
         Some(v) => {
-            sh.set_var(&v, buf)?;
+            match element {
+                Some((name, sub)) => sh.assign_element(&name, &sub, buf, false)?,
+                None => sh.set_var(&v, buf)?,
+            }
             Ok(status)
         }
         None => {
@@ -659,13 +678,13 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                 }
                 i += 1;
             }
-            let next_num = |sh: &mut Shell, ai: &mut usize, st: &mut i32| -> i128 {
+            let next_num = |sh: &mut Shell, ai: &mut usize, st: &mut i32, signed: bool| -> i128 {
                 let arg = args.get(*ai);
                 *ai += 1;
                 match arg {
                     None => 0,
                     Some(a) => {
-                        let (v, e) = parse_int(a);
+                        let (v, e) = parse_int(a, signed);
                         match e {
                             Some(NumErr::Invalid) => {
                                 sh.error(format!("printf: {}: {}", lossy(a), bad_number(a)));
@@ -684,9 +703,27 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                     }
                 }
             };
+            // A `*` width or precision: an `int`; out of its range, an
+            // error, and none.
+            let star = |sh: &mut Shell, ai: &mut usize, st: &mut i32| -> Option<i128> {
+                let mut err = 0;
+                let v = next_num(sh, ai, &mut err, true);
+                if err != 0 {
+                    *st = err;
+                }
+                if (i32::MIN as i128..=i32::MAX as i128).contains(&v) {
+                    return Some(v);
+                }
+                if err == 0 {
+                    let a = args.get(*ai - 1).map_or(Default::default(), |a| lossy(a));
+                    sh.error(format!("printf: {a}: Numerical result out of range"));
+                    *st = 1;
+                }
+                None
+            };
             if fmt.get(i) == Some(&b'*') {
                 i += 1;
-                let w = next_num(sh, &mut ai, &mut status);
+                let w = star(sh, &mut ai, &mut status).unwrap_or(0);
                 if w < 0 {
                     spec.left = true;
                 }
@@ -701,7 +738,7 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                 i += 1;
                 if fmt.get(i) == Some(&b'*') {
                     i += 1;
-                    let p = next_num(sh, &mut ai, &mut status);
+                    let p = star(sh, &mut ai, &mut status).unwrap_or(-1);
                     spec.prec = (p >= 0).then_some(p.min(1 << 20) as usize);
                 } else {
                     let mut p = 0usize;
@@ -768,12 +805,13 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                 }
                 b'c' => {
                     ai += 1;
-                    let s = arg.and_then(|a| a.first()).map_or(Vec::new(), |c| vec![*c]);
+                    // An empty or missing argument is a NUL byte, as C's.
+                    let s = vec![arg.and_then(|a| a.first().copied()).unwrap_or(0)];
                     let spec = Spec { prec: None, ..spec };
                     pad_str(&spec, &s)
                 }
                 b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => {
-                    let v = next_num(sh, &mut ai, &mut status);
+                    let v = next_num(sh, &mut ai, &mut status, matches!(conv, b'd' | b'i'));
                     fmt_int(&spec, conv, v)
                 }
                 b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
@@ -806,7 +844,7 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                     let t = match arg {
                         None => -1,
                         Some(a) => {
-                            let (v, e) = parse_int(a);
+                            let (v, e) = parse_int(a, true);
                             if e.is_some() {
                                 sh.error(format!("printf: {}: {}", lossy(a), bad_number(a)));
                                 status = 1;

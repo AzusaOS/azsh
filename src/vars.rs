@@ -669,6 +669,13 @@ impl Vars {
         self.scopes.iter().any(|s| s.contains_key(name))
     }
 
+    /// The names local to the current function, unsorted.
+    pub fn locals(&self) -> Vec<Vec<u8>> {
+        self.scopes
+            .last()
+            .map_or_else(Vec::new, |s| s.keys().cloned().collect())
+    }
+
     /// Whether `name` is local to the current function.
     pub fn is_local(&self, name: &[u8]) -> bool {
         self.scopes.last().is_some_and(|s| s.contains_key(name))

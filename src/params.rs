@@ -38,6 +38,8 @@ pub struct Frame {
     pub line: usize,
     /// A `source`d file rather than a function call.
     pub sourced: bool,
+    /// `local -`: the `set -o` options to restore on return.
+    pub saved_options: Option<Vec<bool>>,
 }
 
 /// State behind the special variables.
@@ -187,6 +189,9 @@ const DYNAMIC: &[&[u8]] = &[
     b"DIRSTACK",
     b"BASH_COMMAND",
     b"BASH_SUBSHELL",
+    b"SHELLOPTS",
+    b"BASHOPTS",
+    b"BASH_ARGV0",
 ];
 
 /// The login shell of user `uid`, from `/etc/passwd`.
@@ -398,9 +403,25 @@ impl Shell {
         }
     }
 
-    /// The exported functions, as environment entries
+    /// Exported computed variables, and the exported functions as
+    /// environment entries
     /// (`BASH_FUNC_name%%=() { ... }\0`), added to `env`.
     pub fn function_environ(&self, env: &mut Vec<Vec<u8>>) {
+        // Exported computed variables (`export SHELLOPTS`): their value
+        // now.
+        for (k, v) in self.vars.iter() {
+            if !(v.dynamic && v.exported) {
+                continue;
+            }
+            if let Some(Value::Str(val)) = self.dynamic_value(k) {
+                env.retain(|e| !(e.starts_with(k) && e.get(k.len()) == Some(&b'=')));
+                let mut e = k.clone();
+                e.push(b'=');
+                e.extend_from_slice(&val);
+                e.push(0);
+                env.push(e);
+            }
+        }
         let mut names: Vec<&Vec<u8>> = self
             .specials
             .func_attrs
@@ -427,13 +448,27 @@ impl Shell {
     /// Sets the variables a shell starts with: `BASH_VERSION`, `UID`,
     /// `HOSTNAME`, `SHLVL`... and the dynamic ones.
     pub(crate) fn init_vars(&mut self) {
+        // Options from the environment (`export SHELLOPTS`) apply.
+        let env_opts: Vec<(bool, Vec<u8>)> = [(true, &b"SHELLOPTS"[..]), (false, b"BASHOPTS")]
+            .iter()
+            .filter_map(|&(o, n)| Some((o, self.vars.var(n)?.scalar()?.to_vec())))
+            .collect();
         for name in DYNAMIC {
             let v = self.vars.entry(name);
             v.dynamic = true;
-            v.integer = matches!(
-                *name,
-                b"RANDOM" | b"SRANDOM" | b"SECONDS" | b"BASHPID" | b"EPOCHSECONDS"
-            );
+            v.integer = matches!(*name, b"RANDOM" | b"SRANDOM" | b"BASHPID");
+            if matches!(*name, b"SHELLOPTS" | b"BASHOPTS") {
+                v.readonly = true;
+            }
+        }
+        for (set_o, list) in env_opts {
+            for name in list.split(|&c| c == b':') {
+                if set_o {
+                    crate::builtins::enable_option(self, name);
+                } else if let Some(o) = self.shopt.get_mut(name) {
+                    *o = true;
+                }
+            }
         }
         let arch = machine();
         let machtype = format!("{arch}-pc-linux-gnu");
@@ -496,6 +531,26 @@ impl Shell {
         );
         // Assignments to `GROUPS` are ignored until it is unset.
         self.vars.entry(b"GROUPS").dynamic = true;
+        let ppid = self.vars.entry(b"PPID");
+        ppid.integer = true;
+        ppid.readonly = true;
+        if self.vars.get(b"OPTERR").is_none() {
+            set(self, b"OPTERR", b"1");
+        }
+        self.vars.entry(b"OPTIND").integer = true;
+        if self.vars.get(b"TERM").is_none() {
+            set(self, b"TERM", b"dumb");
+        }
+        // `OLDPWD` starts unset (unless the environment names a
+        // directory), but exported.
+        let oldpwd_dir = self
+            .vars
+            .get(b"OLDPWD")
+            .is_some_and(|d| sys::open_handle(d, true).is_ok());
+        if !oldpwd_dir {
+            let _ = self.vars.unset_raw(b"OLDPWD");
+            self.vars.export(b"OLDPWD", true);
+        }
         let lvl = self
             .vars
             .get(b"SHLVL")
@@ -569,6 +624,16 @@ impl Shell {
                 list(v)
             }
             b"GROUPS" => self.vars.var(name).and_then(|v| v.value.clone()),
+            b"SHELLOPTS" => s(crate::builtins::shellopts(self)),
+            b"BASHOPTS" => {
+                let on: Vec<&str> = crate::shopt::ShoptOptions::NAMES
+                    .iter()
+                    .copied()
+                    .filter(|n| self.shopt.get(n.as_bytes()) == Some(true))
+                    .collect();
+                s(on.join(":"))
+            }
+            b"BASH_ARGV0" => Some(Value::Str(self.arg0.clone())),
             b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO" => {
                 // As bash, `FUNCNAME` exists only while a function runs.
                 if name == b"FUNCNAME" && sp.frames.iter().all(|f| f.sourced) {
@@ -629,6 +694,7 @@ impl Shell {
             source: self.specials.source.clone(),
             line: self.specials.lineno,
             sourced: false,
+            saved_options: None,
         };
         self.specials.frames.push(f);
         if let Some(src) = self.specials.func_source.get(func) {
@@ -643,6 +709,7 @@ impl Shell {
             source: std::mem::replace(&mut self.specials.source, path.to_vec()),
             line: self.specials.lineno,
             sourced: true,
+            saved_options: None,
         };
         self.specials.frames.push(f);
     }
@@ -652,6 +719,9 @@ impl Shell {
         if let Some(f) = self.specials.frames.pop() {
             self.specials.lineno = f.line;
             self.specials.source = f.source;
+            if let Some(saved) = f.saved_options {
+                crate::builtins::restore_options(self, &saved);
+            }
         }
     }
 
@@ -843,6 +913,10 @@ impl Shell {
                 }
                 // Element 0 of these: ignored.
                 b"GROUPS" | b"DIRSTACK" => return Ok(()),
+                b"BASH_ARGV0" => {
+                    self.arg0 = value;
+                    return Ok(());
+                }
                 _ => {}
             }
         }

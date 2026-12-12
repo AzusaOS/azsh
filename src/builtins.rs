@@ -320,6 +320,36 @@ pub fn set_posix(sh: &mut Shell, on: bool) {
     }
 }
 
+/// The value of every `set -o` option, for `local -`.
+pub fn save_options(sh: &Shell) -> Vec<bool> {
+    LONG_OPTIONS.iter().map(|o| (o.2)(sh)).collect()
+}
+
+/// `$SHELLOPTS`: the `set -o` options that are on, joined with `:`.
+pub fn shellopts(sh: &Shell) -> String {
+    let on: Vec<&str> = LONG_OPTIONS
+        .iter()
+        .filter(|o| (o.2)(sh))
+        .map(|o| o.0)
+        .collect();
+    on.join(":")
+}
+
+/// Turns on the `set -o` option `name`, if it is one (`$SHELLOPTS`
+/// from the environment).
+pub fn enable_option(sh: &mut Shell, name: &[u8]) {
+    set_long_option(sh, name, true);
+}
+
+/// Sets back the options [`save_options`] saved (those that changed).
+pub fn restore_options(sh: &mut Shell, saved: &[bool]) {
+    for (o, &on) in LONG_OPTIONS.iter().zip(saved) {
+        if (o.2)(sh) != on {
+            (o.3)(sh, on);
+        }
+    }
+}
+
 const LONG_OPTIONS: &[ShellOption] = &[
     (
         "allexport",

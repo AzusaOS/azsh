@@ -1,0 +1,63 @@
+declare -- a="2"
+declare -a c=([0]="1" [1]="2")
+declare -- m
+declare -i n="3"
+declare -- z="1"
+==
+declare -- a="2"
+declare -a c=([0]="1" [1]="2")
+declare -- m
+declare -i n="3"
+declare -- z="1"
+==
+declare -- a="2"
+declare -a c=([0]="1" [1]="2")
+declare -- m
+declare -i n="3"
+declare -- z="1"
+declare -- q="1"
+in: fhuB
+local -
+out: hB
+in: fhB
+out: hB
+declare -x OLDPWD
+unset
+same
+declare -x OLDPWD
+declare -i OPTIND="1"
+declare -- OPTERR="1"
+declare -- TERM="dumb"
+declare -ir PPID
+braceexpand:hashall:interactive-comments
+braceexpand:hashall:interactive-comments:nounset
+checkwinsize:cmdhist:complete_fullquote:extglob:extquote:force_fignore:globasciiranges:globskipdots:hostcomplete:interactive_comments:patsub_replacement:progcomp:promptvars:sourcepath
+varlist.sh: line 31: SHELLOPTS: readonly variable
+varlist.sh: line 32: unset: BASHOPTS: cannot unset: readonly variable
+1
+fhBc
+varlist.sh: line 36: BASHOPTS: readonly variable
+nullglob            	off
+dotglob             	off
+extglob             	off
+declare -i BASHPID
+declare -- BASH_COMMAND
+declare -a BASH_LINENO=([0]="0")
+declare -a BASH_SOURCE=([0]="varlist.sh")
+declare -- BASH_SUBSHELL
+declare -- COMP_WORDBREAKS
+declare -a DIRSTACK=()
+declare -- EPOCHREALTIME
+declare -- EPOCHSECONDS
+declare -a FUNCNAME
+declare -a GROUPS=()
+declare -- LINENO
+declare -i RANDOM
+declare -- SECONDS
+BASH_LINENO=([0]="0")
+BASH_SOURCE=([0]="varlist.sh")
+DIRSTACK=()
+GROUPS=()
+varlist.sh
+zz
+[exit 0]

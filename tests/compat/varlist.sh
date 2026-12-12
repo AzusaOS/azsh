@@ -1,0 +1,39 @@
+# Variable listings and the variables a shell starts with: local -p,
+# local -, OLDPWD, SHELLOPTS/BASHOPTS, PPID/OPTIND/OPTERR attributes,
+# computed variables in declare -p / set listings.
+f() {
+    local z=1 a=2 m
+    local -a c=(1 2)
+    local -i n=3
+    local -p
+    echo ==
+    local
+    echo ==
+    local -x
+    g
+}
+g() { local q=1; local -p; }
+f
+h() { local -; set -u -o noglob; echo "in: $-"; local -p; }
+h
+echo "out: $-"
+k() { set -f; }
+j() { local -; k; echo "in: $-"; }
+j; echo "out: $-"
+declare -p OLDPWD; echo "${OLDPWD-unset}"
+d=$PWD; cd /; [[ $OLDPWD == "$d" ]] && echo same
+declare -p OLDPWD | while read -r a b c; do echo "$a $b ${c%%=*}"; done
+declare -p OPTIND OPTERR TERM
+declare -p PPID | while read -r a b c; do echo "$a $b ${c%%=*}"; done
+echo "$SHELLOPTS"
+set -u; echo "$SHELLOPTS"; set +u
+shopt -s extglob; echo "$BASHOPTS"; shopt -u extglob
+SHELLOPTS=x; echo $?
+(unset BASHOPTS); echo $?
+export SHELLOPTS; set -o noglob
+"$BASH" -c 'echo $-'
+set +o noglob
+BASHOPTS=nullglob:dotglob "$BASH" -c 'shopt nullglob dotglob extglob'
+declare -p | while read -r a b c; do case $c in RANDOM*|SECONDS*|LINENO*|BASHPID*|EPOCH*|DIRSTACK*|GROUPS*|FUNCNAME*|BASH_SOURCE*|BASH_LINENO*|BASH_COMMAND*|BASH_SUBSHELL*|COMP_WORDBREAKS*) echo "$a $b $c";; esac; done
+set | while IFS= read -r l; do case $l in RANDOM*|SECONDS*|LINENO*|BASHPID*|DIRSTACK*|GROUPS*|BASH_SOURCE*|BASH_LINENO*) echo "$l";; esac; done
+f() { echo "$BASH_ARGV0"; BASH_ARGV0=zz; echo "$0"; }; f

@@ -173,6 +173,40 @@ pub fn set_line(sh: &Shell, name: &[u8], var: &Var) -> Option<Vec<u8>> {
     Some(line)
 }
 
+/// How a listing (`set`, `declare -p`) shows a variable.
+enum Listed {
+    Value,
+    /// A computed array, as empty.
+    EmptyArray,
+    /// A computed variable, without a value (`declare -p`) or not at all
+    /// (`set`).
+    NoValue,
+}
+
+/// bash lists its computed variables without computing them.
+fn listed_as(sh: &Shell, name: &[u8], v: &Var) -> Listed {
+    if !(v.dynamic || name == b"COMP_WORDBREAKS") {
+        return Listed::Value;
+    }
+    match name {
+        b"SHELLOPTS" | b"BASHOPTS" | b"PIPESTATUS" => Listed::Value,
+        // Real arrays in bash, empty in `-c`.
+        b"BASH_SOURCE" | b"BASH_LINENO" if sh.with_value(name, |v| v.is_some()) => Listed::Value,
+        b"DIRSTACK" | b"GROUPS" | b"BASH_SOURCE" | b"BASH_LINENO" => Listed::EmptyArray,
+        _ => Listed::NoValue,
+    }
+}
+
+/// A variable's line in the listing of `set` (and `declare` without
+/// arguments), if it has one.
+fn set_listing_line(sh: &Shell, name: &[u8], v: &Var) -> Option<Vec<u8>> {
+    match listed_as(sh, name, v) {
+        Listed::Value => set_line(sh, name, v),
+        Listed::EmptyArray => Some([name, b"=()"].concat()),
+        Listed::NoValue => None,
+    }
+}
+
 /// Every variable, sorted by name.
 fn sorted_vars(sh: &Shell) -> Vec<(Vec<u8>, Var)> {
     let mut list: Vec<_> = sh
@@ -191,7 +225,7 @@ fn sorted_vars(sh: &Shell) -> Vec<(Vec<u8>, Var)> {
 pub fn print_set(sh: &Shell) -> i32 {
     let mut buf = Vec::new();
     for (k, v) in sorted_vars(sh) {
-        if let Some(l) = set_line(sh, &k, &v) {
+        if let Some(l) = set_listing_line(sh, &k, &v) {
             buf.extend_from_slice(&l);
             buf.push(b'\n');
         }
@@ -311,6 +345,7 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
     let mut funcs = false;
     let mut func_names_only = false;
     let mut global = false;
+    let mut saved_dash = false;
     let mut i = 1;
     while let Some(arg) = a.get(i) {
         if arg == b"--" {
@@ -318,8 +353,13 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
             break;
         }
         if mode == Mode::Local && arg == b"-" {
-            // `local -`: saving the shell options is not supported; the
-            // options stay as they are.
+            // `local -`: the options are set back when the function
+            // returns.
+            saved_dash = true;
+            let saved = crate::builtins::save_options(sh);
+            if let Some(f) = sh.specials.frames.iter_mut().rev().find(|f| !f.sourced) {
+                f.saved_options.get_or_insert(saved);
+            }
             i += 1;
             continue;
         }
@@ -395,17 +435,59 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
     if args.is_empty() {
         let mut buf = Vec::new();
         let listing = print || attrs.any();
-        if mode == Mode::Local {
+        if mode == Mode::Local && saved_dash {
             return Ok(0);
+        }
+        if mode == Mode::Local {
+            // The current function's locals, as `declare -p` shows them
+            // (and `local -`), whatever the attributes asked for.
+            if sh
+                .specials
+                .frames
+                .iter()
+                .rev()
+                .find(|f| !f.sourced)
+                .is_some_and(|f| f.saved_options.is_some())
+            {
+                buf.extend_from_slice(b"local -\n");
+            }
+            let mut names = sh.vars.locals();
+            names.sort();
+            for k in names {
+                if let Some(v) = sh.vars.var(&k).cloned() {
+                    buf.extend_from_slice(&declare_line(sh, &k, &v));
+                    buf.push(b'\n');
+                }
+            }
+            return Ok(out(&buf));
         }
         for (k, v) in sorted_vars(sh) {
             if listing {
                 if !attrs.filter(&v) {
                     continue;
                 }
+                match listed_as(sh, &k, &v) {
+                    Listed::Value => {}
+                    Listed::EmptyArray => {
+                        buf.extend_from_slice(format!("declare -a {}=()\n", lossy(&k)).as_bytes());
+                        continue;
+                    }
+                    Listed::NoValue => {
+                        let plain = Var {
+                            dynamic: false,
+                            // `declare -a FUNCNAME`.
+                            value: (k == b"FUNCNAME").then(|| Value::Indexed(Default::default())),
+                            empty_decl: true,
+                            ..v.clone()
+                        };
+                        buf.extend_from_slice(&declare_line(sh, &k, &plain));
+                        buf.push(b'\n');
+                        continue;
+                    }
+                }
                 buf.extend_from_slice(&declare_line(sh, &k, &v));
                 buf.push(b'\n');
-            } else if let Some(l) = set_line(sh, &k, &v) {
+            } else if let Some(l) = set_listing_line(sh, &k, &v) {
                 buf.extend_from_slice(&l);
                 buf.push(b'\n');
             }
