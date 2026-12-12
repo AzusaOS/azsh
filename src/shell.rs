@@ -1345,7 +1345,9 @@ impl Shell {
         let Some(path) = path else {
             if let Some(applet) = applets::find(name) {
                 let saved = self.push_temp_assigns(&assigns);
-                let r = self.with_redirects(&cmd.redirects, |_| Ok(applet(&argv)));
+                let r = self.with_redirects(&cmd.redirects, |sh| {
+                    Ok(applets::run_with_env(applet, &argv, sh.environ_with(&[])))
+                });
                 self.pop_temp_assigns(saved);
                 return r;
             }
@@ -1582,7 +1584,12 @@ impl Shell {
         };
         let Some(path) = path else {
             if let Some(applet) = applets::find(name) {
-                return Err(Flow::Exit(applet(args)));
+                let env = if clear_env {
+                    Vec::new()
+                } else {
+                    self.environ_with(assigns)
+                };
+                return Err(Flow::Exit(applets::run_with_env(applet, args, env)));
             }
             self.error(format!("exec: {}: not found", lossy(name)));
             return self.exec_failed(127);

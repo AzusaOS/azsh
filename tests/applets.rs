@@ -1,0 +1,418 @@
+//! The fallback applets, run with `PATH=/nonexistent` so that azsh uses
+//! its own. Expected outputs come from GNU coreutils 9 (and GNU sed 4.10,
+//! GNU grep, findutils) with `LC_ALL=C`.
+
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static DIR: AtomicUsize = AtomicUsize::new(0);
+
+fn scratch() -> std::path::PathBuf {
+    let n = DIR.fetch_add(1, Ordering::SeqCst);
+    let d = std::env::temp_dir().join(format!(
+        "azsh-{}-{}-{n}",
+        env!("CARGO_CRATE_NAME"),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Runs `azsh -c script` in `dir` with only the applets for commands;
+/// returns (stdout, stderr, status).
+fn run_in(dir: &std::path::Path, script: &str, stdin: &str, tz: &str) -> (String, String, i32) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .args(["--system-path", "-c", script])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .env("HOME", "/home/test")
+        .env("TZ", tz)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start azsh");
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+/// `script` (with `setup` run first, its output dropped) prints `stdout`.
+fn check(setup: &str, script: &str, stdout: &str) {
+    let d = scratch();
+    if !setup.is_empty() {
+        run_in(&d, setup, "", "UTC");
+    }
+    let (o, e, _) = run_in(&d, script, "", "UTC");
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(o, stdout, "script: {script}\nstderr: {e}");
+}
+
+const SORT_INPUT: &str = "printf 'b 2\\na 10\\nc 1\\na 10\\nB 3\\n' > s.txt";
+const LINES: &str = "printf 'one\\ntwo\\nthree\\nfour\\nfive\\n' > n.txt";
+const GREP_INPUT: &str =
+    "printf 'foo bar\\nBaz qux\\nfoo\\nline4 x\\n' > g.txt; echo nothing > g2.txt";
+
+#[test]
+fn listed_and_sorted() {
+    let (o, _, _) = run_in(&scratch(), "true", "", "UTC");
+    assert_eq!(o, "");
+    let out = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .arg("--applets")
+        .output()
+        .unwrap();
+    let list = String::from_utf8(out.stdout).unwrap();
+    for name in [
+        "[", "chmod", "cut", "date", "echo", "env", "false", "find", "grep", "id", "kill",
+        "mktemp", "printf", "pwd", "readlink", "realpath", "sed", "seq", "sort", "stat", "tail",
+        "tee", "test", "tr", "true", "uname", "uniq", "which", "xargs", "yes", "clear",
+    ] {
+        assert!(list.lines().any(|l| l == name), "missing applet {name}");
+    }
+}
+
+#[test]
+fn tr() {
+    check(
+        "",
+        r#"printf 'a\tb\n' | tr '\t' ,; echo hello | tr a-y b-z; echo hello | tr -d l
+           echo heLLo | tr -s l; echo hello | tr -s 'a-z'; echo Hello | tr '[:lower:]' '[:upper:]'
+           echo hello | tr -c 'a-z' X; echo; echo hello | tr -cd l; echo; echo abc | tr abc x
+           echo a1b2 | tr -d '[:digit:]'"#,
+        "a,b\nifmmp\nheo\nheLLo\nhelo\nHELLO\nhelloX\nll\nxxx\nab\n",
+    );
+}
+
+#[test]
+fn cut() {
+    check(
+        "",
+        r#"echo a:b:c | cut -d: -f2; echo a:b:c | cut -d: -f2-; echo a:b:c | cut -d: -f1,3
+           echo abcdef | cut -c2-4; echo abcdef | cut -c-2,5-; echo 'a b' | cut -f1
+           printf 'x\ty\n' | cut -f2; echo nodelim | cut -d: -f2; echo nodelim | cut -s -d: -f2
+           echo a:b | cut -d: --complement -f1; echo a:b:c | cut -d: -f2- --output-delimiter=X"#,
+        "b\nb:c\na:c\nbcd\nabef\na b\ny\nnodelim\nb\nbXc\n",
+    );
+}
+
+#[test]
+fn sort() {
+    check(
+        SORT_INPUT,
+        "sort s.txt; echo -; sort -r s.txt; echo -; sort -u s.txt; echo -; sort -n -k2 s.txt; echo -
+         sort -k2nr s.txt; echo -; sort -f s.txt; echo -; sort -t' ' -k2 s.txt; echo -
+         sort -nu -k2 s.txt; echo -; printf '10\\n9\\n-1\\n1.5\\nx\\n\\n' | sort -n; echo -
+         printf '3\\n1\\n2' | sort",
+        "B 3\na 10\na 10\nb 2\nc 1\n-\nc 1\nb 2\na 10\na 10\nB 3\n-\nB 3\na 10\nb 2\nc 1\n-\n\
+         c 1\nb 2\nB 3\na 10\na 10\n-\na 10\na 10\nB 3\nb 2\nc 1\n-\na 10\na 10\nb 2\nB 3\nc 1\n-\n\
+         c 1\na 10\na 10\nb 2\nB 3\n-\nc 1\nb 2\nB 3\na 10\n-\n-1\n\nx\n1.5\n9\n10\n-\n1\n2\n3\n",
+    );
+}
+
+#[test]
+fn uniq() {
+    check(
+        SORT_INPUT,
+        "uniq s.txt; sort s.txt | uniq -c; sort s.txt | uniq -d; sort s.txt | uniq -u
+         printf 'a\\nA\\n' | uniq -i",
+        "b 2\na 10\nc 1\na 10\nB 3\n      1 B 3\n      2 a 10\n      1 b 2\n      1 c 1\n\
+         a 10\nB 3\nb 2\nc 1\na\n",
+    );
+}
+
+#[test]
+fn seq() {
+    check(
+        "",
+        "seq 3; seq 2 4; seq 1 2 7; seq 5 -2 1; seq -s, 3; seq -w 8 10; seq 0.5 0.5 2
+         seq -f '%03g' 3; seq 1 0",
+        "1\n2\n3\n2\n3\n4\n1\n3\n5\n7\n5\n3\n1\n1,2,3\n08\n09\n10\n0.5\n1.0\n1.5\n2.0\n\
+         001\n002\n003\n",
+    );
+}
+
+#[test]
+fn tail_tee_yes() {
+    check(
+        SORT_INPUT,
+        "tail -n 2 s.txt; tail -n +4 s.txt; tail -c 5 s.txt; tail -2 s.txt
+         printf 'a\\nb' | tail -n1; echo; tail -n 1 s.txt s.txt
+         echo x | tee a.out b.out; cat a.out b.out; yes | head -2; yes a b | head -1",
+        "a 10\nB 3\na 10\nB 3\n\nB 3\na 10\nB 3\nb\n==> s.txt <==\nB 3\n\n==> s.txt <==\nB 3\n\
+         x\nx\nx\ny\ny\na b\n",
+    );
+}
+
+#[test]
+fn sed() {
+    check(
+        LINES,
+        r#"sed 's/o/0/g' n.txt; sed -n '2p;$p' n.txt; sed '2,4d' n.txt; sed '/two/,/four/d' n.txt
+           sed 's/\(o\)\(n\)/\2\1/;s/e/[&]/g' n.txt | head -1; sed -E 's/(o)(n)/\2\1/' n.txt | head -1
+           sed -e 's/o/O/' -e 's/t/T/' n.txt | head -2; sed '3q' n.txt; sed 'y/abc/xyz/' <<< aabbcc
+           sed '1i\header' n.txt | head -2; sed '1a\after' n.txt | head -3; sed '2,3c\changed' n.txt
+           sed = n.txt | head -4; sed -n '1~2p' n.txt; sed '$!N;s/\n/ /' n.txt; sed -n 'h;n;G;p' n.txt
+           sed 's/x*/-/g' <<< abc; sed 0,/o/d n.txt | head -1; sed -n '/two/,+2p' n.txt
+           sed ':a;N;$!ba;s/\n/,/g' n.txt; sed 's/.*/\U&/' n.txt | head -1; sed -n '2{p;q}' n.txt
+           sed '/three/Q' n.txt; printf 'a\nb' | sed 's/b/c/'; echo; printf 'a\tb\\c\001\n' | sed -n l
+           cp n.txt m.txt; sed -i 's/one/ONE/' m.txt; head -1 m.txt; echo aaa | sed 's/a/b/2g'"#,
+        "0ne\ntw0\nthree\nf0ur\nfive\ntwo\nfive\none\nfive\none\nfive\nno[e]\nnoe\nOne\nTwO\n\
+         one\ntwo\nthree\nxxyyzz\nheader\none\none\nafter\ntwo\none\nchanged\nfour\nfive\n\
+         1\none\n2\ntwo\none\nthree\nfive\none two\nthree four\nfive\ntwo\none\nfour\nthree\n\
+         -a-b-c-\ntwo\ntwo\nthree\nfour\none,two,three,four,five\nONE\ntwo\none\ntwo\na\nc\n\
+         a\\tb\\\\c\\001$\nONE\nabb\n",
+    );
+}
+
+#[test]
+fn grep() {
+    check(
+        GREP_INPUT,
+        r#"grep foo g.txt; grep -i baz g.txt; grep -v foo g.txt; grep -c foo g.txt g2.txt
+           grep -n foo g.txt; grep -l foo g.txt g2.txt; grep -L foo g.txt g2.txt; grep foo g.txt g2.txt
+           grep -q foo g.txt; echo $?; grep zzz g.txt; echo $?; grep -E 'fo+|qux' g.txt
+           grep 'fo\+' g.txt; grep 'a\|q' g.txt; grep -w foo g.txt; grep -x foo g.txt
+           grep -o 'o*' g.txt; grep -F 'o b' g.txt; grep -e foo -e Baz g.txt
+           grep -s nope missing.txt; echo $?; grep -m1 foo g.txt; grep -A1 -n o g.txt
+           printf '1\n2\nm\n3\n4\n5\nm\n' | grep -C1 m; echo 'foo foobar' | grep -ow 'foo\w*'
+           echo 'a{1}b' | grep 'a{1}b'; grep '\<foo\>' g.txt; grep -r qux ."#,
+        "foo bar\nfoo\nBaz qux\nBaz qux\nline4 x\ng.txt:2\ng2.txt:0\n1:foo bar\n3:foo\ng.txt\n\
+         g2.txt\ng.txt:foo bar\ng.txt:foo\n0\n1\nfoo bar\nBaz qux\nfoo\nfoo bar\nfoo\n\
+         foo bar\nBaz qux\nfoo bar\nfoo\nfoo\noo\noo\nfoo bar\nfoo bar\nBaz qux\nfoo\n2\n\
+         foo bar\n1:foo bar\n2-Baz qux\n3:foo\n4-line4 x\n2\nm\n3\n--\n5\nm\nfoo\nfoobar\n\
+         a{1}b\nfoo bar\nfoo\n./g.txt:Baz qux\n",
+    );
+}
+
+const TREE: &str = "mkdir -p a/b d; touch x.txt a/y.txt a/b/z.c f; ln -s x.txt lnk";
+
+#[test]
+fn find() {
+    check(
+        TREE,
+        r#"find . | sort; find . -name '*.txt' | sort; find . -type d | sort
+           find . -maxdepth 1 -type f | sort; find . -mindepth 2 | sort; find . -type l
+           find . -name '*.txt' -o -name '*.c' | sort; find . ! -name '*.txt' -type f | sort
+           find . -path './a/*' | sort; find . -iname 'X*'; find . -name y.txt -exec echo got {} \;
+           find . -name 'z*' -exec echo {} +; find . -name b -prune -o -name '*.c' -print
+           find . -empty -type d; find nope; find . -bogus"#,
+        ".\n./a\n./a/b\n./a/b/z.c\n./a/y.txt\n./d\n./f\n./lnk\n./x.txt\n./a/y.txt\n./x.txt\n\
+         .\n./a\n./a/b\n./d\n./f\n./x.txt\n./a/b\n./a/b/z.c\n./a/y.txt\n./lnk\n./a/b/z.c\n\
+         ./a/y.txt\n./x.txt\n./a/b/z.c\n./f\n./a/b\n./a/b/z.c\n./a/y.txt\n./x.txt\n\
+         got ./a/y.txt\n./a/b/z.c\n./d\n",
+    );
+}
+
+#[test]
+fn xargs() {
+    check(
+        "",
+        r#"printf 'a b\nc\n' | xargs echo; printf 'a b\nc\n' | xargs -n1 echo
+           printf 'a\nb\n' | xargs -I{} echo x{}y; printf '' | xargs echo hi; printf '' | xargs -r echo hi
+           echo a b c | xargs -n 2; printf 'a\0b\0' | xargs -0 -n1 echo; echo "'a b' c" | xargs -n1
+           echo a | xargs false; echo $?; printf '1 2\n3\n' | xargs -L1 echo; printf 'a:b' | xargs -d: -n1"#,
+        "a b c\na\nb\nc\nxay\nxby\nhi\na b\nc\na\nb\na b\nc\n123\n1 2\n3\na\nb\n",
+    );
+}
+
+#[test]
+fn chmod_and_stat() {
+    check(
+        "touch f; mkdir d",
+        "chmod 640 f; stat -c '%a %A %F' f; chmod u+x,g-r f; stat -c %a f; chmod a=r f
+         stat -c %a f; umask 022; chmod +x f; stat -c %a f; chmod go= f; stat -c %a f
+         chmod u=rwx,g=u f; stat -c %a f; chmod u+s,o+t f; stat -c '%a %A' f
+         chmod -R 700 d; stat -c '%a %F %n' d; chmod 999 f; echo $?; stat -c %s nope; echo $?",
+        "640 -rw-r----- regular empty file\n700\n444\n555\n500\n770\n5770 -rwsrwx--T\n\
+         700 directory d\n1\n1\n",
+    );
+}
+
+#[test]
+fn readlink_realpath() {
+    let d = scratch();
+    let (o, _, _) = run_in(
+        &d,
+        "touch f; mkdir d; ln -s f l; ln -s nowhere dangling
+         readlink l; readlink f; echo $?; readlink -f l; readlink -f dangling; readlink -f d/../l
+         readlink -e dangling; echo $?; readlink -m nope/x/../y; realpath l d/..; realpath nope/x
+         echo $?; realpath -m nope/x; realpath -s l; stat -c %N l",
+        "",
+        "UTC",
+    );
+    let p = std::fs::canonicalize(&d).unwrap();
+    let p = p.to_str().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(
+        o,
+        format!(
+            "f\n1\n{p}/f\n{p}/nowhere\n{p}/f\n1\n{p}/nope/y\n{p}/f\n{p}\n1\n{p}/nope/x\n{p}/l\n\
+             'l' -> 'f'\n"
+        )
+    );
+}
+
+#[test]
+fn env_and_friends() {
+    check(
+        "",
+        r#"env -i A=1 B=2 env; env -u HOME -i X=y env; X=1 env | grep '^X='
+           env nonexistent_cmd; echo $?; env -i PATH=/nonexistent echo hi
+           echo -e 'a\tb'; printf '%s-%d\n' a 1 b 2; test 1 -lt 2; echo $?; [ -d / ]; echo $?
+           true; echo $?; false; echo $?; cd / && pwd"#,
+        "A=1\nB=2\nX=y\nX=1\n127\nhi\na\tb\na-1\nb-2\n0\n0\n0\n1\n/\n",
+    );
+}
+
+#[test]
+fn applet_flag_runs_builtins() {
+    let out = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .args(["--applet", "printf", "%05.1f|%s\n", "3.14159", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "003.1|x\n");
+    let st = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .args(["--applet", "[", "a", "=", "a", "]"])
+        .status()
+        .unwrap();
+    assert_eq!(st.code(), Some(0));
+}
+
+#[test]
+fn date() {
+    let d = scratch();
+    let script = "date -d @0; date -u -d @86400 +%F; date +%s -d @5
+                  date -d '2024-02-29 12:34:56' '+%A %j %U %V'; date -d @1700000000 -R
+                  date -d @1700000000 -Iseconds; date -u -d '2024-01-01T00:00:00Z' +%s
+                  date -d bogus; echo $?";
+    let (o, e, _) = run_in(&d, script, "", "UTC0");
+    assert_eq!(
+        o,
+        "Thu Jan  1 00:00:00 UTC 1970\n1970-01-02\n5\nThursday 060 08 09\n\
+         Tue, 14 Nov 2023 22:13:20 +0000\n2023-11-14T22:13:20+00:00\n1704067200\n1\n"
+    );
+    assert_eq!(e, "date: invalid date 'bogus'\n");
+    // A zone east of UTC, as a POSIX TZ string.
+    let (o, _, _) = run_in(
+        &d,
+        "date -d @0; date -d '1970-01-01 09:00' +%s; date -d @1700000000 -Iminutes",
+        "",
+        "JST-9",
+    );
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(
+        o,
+        "Thu Jan  1 09:00:00 JST 1970\n0\n2023-11-15T07:13+09:00\n"
+    );
+}
+
+/// Sets the modification time of `path` to `secs` since the epoch.
+fn set_mtime(path: &std::path::Path, secs: u64) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[test]
+fn ls() {
+    use std::os::unix::fs::MetadataExt;
+    let d = scratch();
+    for (name, size) in [("a", 1536u64), ("b", 10000), ("c", 1_048_577)] {
+        let f = std::fs::File::create(d.join(name)).unwrap();
+        f.set_len(size).unwrap();
+    }
+    std::fs::create_dir(d.join("dir")).unwrap();
+    std::os::unix::fs::symlink("a", d.join("l")).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Recent (10 days ago), older than six months, in the future.
+    set_mtime(&d.join("a"), now - 10 * 86400);
+    set_mtime(&d.join("b"), 1_577_934_240); // 2020-01-02 03:04 UTC
+    set_mtime(&d.join("c"), 1_893_456_000); // 2030-01-01 00:00 UTC
+    let meta = std::fs::metadata(d.join("a")).unwrap();
+    let (uid, gid) = (meta.uid(), meta.gid());
+    let (o, e, _) = run_in(
+        &d,
+        "ls; ls -C; ls -x; ls -F; ls -p; ls -r; ls -S a b c l; ls -t a b c; ls -1 --color=never; ls -d dir; ls b c nope",
+        "",
+        "UTC",
+    );
+    assert_eq!(
+        o,
+        "a\nb\nc\ndir\nl\na  b  c  dir  l\na  b  c  dir  l\na\nb\nc\ndir/\nl@\na\nb\nc\ndir/\nl\n\
+         l\ndir\nc\nb\na\nc\nb\na\nl\nc\na\nb\na\nb\nc\ndir\nl\ndir\nb\nc\n"
+    );
+    assert_eq!(e, "ls: cannot access 'nope': No such file or directory\n");
+    let (o, _, _) = run_in(
+        &d,
+        "ls -ln b c; ls -lnh c; ls -lno --full-time b",
+        "",
+        "UTC",
+    );
+    assert_eq!(
+        o,
+        format!(
+            "-rw-r--r-- 1 {uid} {gid}   10000 Jan  2  2020 b\n\
+             -rw-r--r-- 1 {uid} {gid} 1048577 Jan  1  2030 c\n\
+             -rw-r--r-- 1 {uid} {gid} 1.1M Jan  1  2030 c\n\
+             -rw-r--r-- 1 {uid} 10000 2020-01-02 03:04:00.000000000 +0000 b\n"
+        )
+    );
+    // Local time: the date column follows TZ.
+    let (o, _, _) = run_in(&d, "ls -ln b", "", "JST-9");
+    assert_eq!(
+        o,
+        format!("-rw-r--r-- 1 {uid} {gid} 10000 Jan  2  2020 b\n")
+    );
+    let (o, _, _) = run_in(
+        &d,
+        "ls -l l | cut -c1-10; ls -l l | sed 's/.* l ->/l ->/'",
+        "",
+        "UTC",
+    );
+    assert_eq!(o, "lrwxrwxrwx\nl -> a\n");
+    // A recent file shows the time of day.
+    let (o, _, _) = run_in(&d, "ls -ln a | cut -d' ' -f6-", "", "UTC");
+    let (want, _, _) = run_in(
+        &d,
+        &format!("date -d @{} '+%b %e %H:%M'", now - 10 * 86400),
+        "",
+        "UTC",
+    );
+    assert_eq!(o, format!("{} a\n", want.trim_end()));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn ls_columns_use_tabs() {
+    let d = scratch();
+    for i in 1..=25 {
+        let long = if i % 3 == 0 { "_long_name" } else { "" };
+        std::fs::File::create(d.join(format!("file_{i}{long}"))).unwrap();
+    }
+    let (o, _, _) = run_in(
+        &d,
+        "ls -C | head -2; ls -x | head -2; COLUMNS=40 ls -C | head -1",
+        "",
+        "UTC",
+    );
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(
+        o,
+        "file_1\t\t   file_16\t      file_22\t\t file_6_long_name\n\
+         file_10\t\t   file_17\t      file_23\t\t file_7\n\
+         file_1\t file_10\t    file_11  file_12_long_name\tfile_13\n\
+         file_14  file_15_long_name  file_16  file_17\t\tfile_18_long_name\n\
+         file_1\t\t   file_21_long_name\n"
+    );
+}

@@ -545,11 +545,19 @@ impl Regex {
     /// whole match, then of each group (`None` for a group that did not
     /// take part).
     pub fn captures(&self, text: &[u8]) -> Option<Vec<Option<(usize, usize)>>> {
+        self.captures_at(text, 0)
+    }
+
+    /// [`Regex::captures`], for a match starting at byte `start` or
+    /// later; what comes before still counts for `^`, `\b` and `\<`
+    /// (for `sed s///g`, `grep -o`).
+    pub fn captures_at(&self, text: &[u8], start: usize) -> Option<Vec<Option<(usize, usize)>>> {
         let (chars, offs) = decode(text);
+        let first = offs.iter().position(|&o| o >= start).unwrap_or(chars.len());
         let slots = if self.backrefs {
-            self.backtrack(&chars)?
+            self.backtrack(&chars, first)?
         } else {
-            let (s, e) = self.span(&chars)?;
+            let (s, e) = self.span(&chars, first)?;
             self.groups_of(&chars, s, e)?
         };
         Some(
@@ -627,7 +635,7 @@ impl Regex {
     }
 
     /// The leftmost-longest match: its start and end (in characters).
-    fn span(&self, text: &[u32]) -> Option<(usize, usize)> {
+    fn span(&self, text: &[u32], start: usize) -> Option<(usize, usize)> {
         let n = text.len();
         let mut seen = vec![0usize; self.insts.len()];
         let mut generation = 1;
@@ -635,7 +643,7 @@ impl Regex {
         let mut nlist: Vec<(usize, usize)> = Vec::new();
         let mut best: Option<(usize, usize)> = None;
         let nosave = |_: &mut usize, _: usize, _: usize| {};
-        let mut pos = 0;
+        let mut pos = start;
         loop {
             if best.is_none() {
                 // A new attempt starting here, after all earlier ones.
@@ -719,9 +727,9 @@ impl Regex {
     /// Leftmost-longest by backtracking, for back-references: the slots
     /// of the first path giving the longest match at the first start
     /// that has one.
-    fn backtrack(&self, text: &[u32]) -> Option<Vec<usize>> {
+    fn backtrack(&self, text: &[u32], start: usize) -> Option<Vec<usize>> {
         let mut steps = 0usize;
-        for s in 0..=text.len() {
+        for s in start..=text.len() {
             let mut best: Option<Vec<usize>> = None;
             let slots = vec![UNSET; 2 * self.groups + 2];
             let regs = vec![UNSET; self.loops];
