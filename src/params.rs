@@ -782,7 +782,15 @@ impl Shell {
     /// Performs an assignment. Returns how `set -x` shows it
     /// (`name=value`, `a[1]=x`, `a=(x y)`).
     pub fn run_assignment(&mut self, a: &Assign) -> Result<Vec<u8>, Flow> {
-        use crate::shell::quote_for_trace as q;
+        use crate::shell::quote_for_trace;
+        // An empty value shows as `name=`.
+        let q = |v: &[u8]| {
+            if v.is_empty() {
+                Vec::new()
+            } else {
+                quote_for_trace(v)
+            }
+        };
         let mut shown = a.name.clone();
         match (&a.value, &a.index) {
             (AssignValue::Scalar(w), None) => {
@@ -812,7 +820,7 @@ impl Shell {
                         shown.extend_from_slice(k);
                         shown.extend_from_slice(if *app { b"]+=" } else { b"]=" });
                     }
-                    shown.extend_from_slice(&q(v));
+                    shown.extend_from_slice(&quote_for_trace(v));
                 }
                 shown.push(b')');
                 self.assign_array(&a.name, items, a.append)?;
