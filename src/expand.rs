@@ -252,6 +252,7 @@ impl Shell {
                             p,
                             WordPart::Param(_)
                                 | WordPart::CmdSub(_)
+                                | WordPart::FunSub(..)
                                 | WordPart::Arith(_)
                                 | WordPart::OldArith(_)
                         )

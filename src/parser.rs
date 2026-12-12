@@ -511,6 +511,10 @@ impl<'a> Parser<'a> {
     /// word: plain characters up to an operator or a blank.
     fn peek_bare(&self) -> &'a [u8] {
         let rest = &self.src[self.pos..];
+        // The `}` of `${ list; }` ends it whatever follows (`${ :; }BB`).
+        if self.funsub > 0 && rest.first() == Some(&b'}') {
+            return &rest[..1];
+        }
         let end = rest
             .iter()
             .position(|&b| is_meta(b) || matches!(b, b'"' | b'\'' | b'\\' | b'$' | b'`'))

@@ -984,6 +984,12 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 /// `let expr...`
 pub fn let_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    // `let -- expr`
+    let a = if a.get(1).is_some_and(|x| x == b"--") {
+        &a[1..]
+    } else {
+        a
+    };
     if a.len() < 2 {
         sh.error("let: expression expected");
         return Ok(1);
