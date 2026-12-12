@@ -251,3 +251,17 @@ fn applets_change_files() {
     );
     assert_eq!(out(&script), "f\n2\n");
 }
+
+#[test]
+fn posix_option() {
+    // `--posix` turns POSIX mode on, and sets POSIXLY_CORRECT.
+    let (o, _, _) = run_with(
+        &[
+            "--posix",
+            "-c",
+            "shopt -oq posix && echo on; echo $POSIXLY_CORRECT",
+        ],
+        "",
+    );
+    assert_eq!(o, "on\ny\n");
+}

@@ -309,6 +309,17 @@ fn shift(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 /// A `set -o` option: name, flag letter (or 0), how to read and set it.
 type ShellOption = (&'static str, u8, fn(&Shell) -> bool, fn(&mut Shell, bool));
 
+/// `set -o posix`: also sets `POSIXLY_CORRECT` (`set +o posix` unsets
+/// it), as bash does.
+pub fn set_posix(sh: &mut Shell, on: bool) {
+    sh.opts.posix = on;
+    if on {
+        let _ = sh.vars.set(b"POSIXLY_CORRECT", b"y".to_vec());
+    } else {
+        let _ = sh.vars.unset(b"POSIXLY_CORRECT");
+    }
+}
+
 const LONG_OPTIONS: &[ShellOption] = &[
     (
         "allexport",
@@ -444,7 +455,7 @@ const LONG_OPTIONS: &[ShellOption] = &[
         |s| s.opts.pipefail,
         |s, on| s.opts.pipefail = on,
     ),
-    ("posix", 0, |s| s.opts.posix, |s, on| s.opts.posix = on),
+    ("posix", 0, |s| s.opts.posix, set_posix),
     (
         "privileged",
         b'p',

@@ -250,6 +250,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         sh.set_default_prompts();
     }
     sh.shopt.login_shell = startup.login;
+    if startup.posix {
+        builtins::set_posix(&mut sh, true);
+    }
     for o in set_opts {
         if !start_option(&mut sh, o) {
             return 2;

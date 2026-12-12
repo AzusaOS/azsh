@@ -16,4 +16,6 @@ u=rwx,g=r,o=r
 startup.sh: line 12: umask: `q': invalid symbolic mode character
 startup.sh: line 12: umask: -x: invalid option
 umask: usage: umask [-p] [-S] [mode]
-[exit 2]
+POSIXLY_CORRECT=y
+unset
+[exit 0]

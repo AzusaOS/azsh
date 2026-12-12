@@ -10,3 +10,5 @@ echo "BASH_SUBSHELL=$BASH_SUBSHELL $(echo "in subst: $BASH_SUBSHELL")"
 umask 022; umask; umask -S; umask -p
 umask u=rwx,g=rx,o=; umask; umask g-x,o+r; umask -S; umask a=,u=rw; umask
 umask u=q; umask -x
+# set -o posix sets POSIXLY_CORRECT
+set -o posix; echo "POSIXLY_CORRECT=$POSIXLY_CORRECT"; set +o posix; echo "${POSIXLY_CORRECT-unset}"
