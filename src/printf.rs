@@ -5,6 +5,10 @@
 use crate::shell::{Exec, Shell, lossy};
 use crate::sys;
 
+mod ext;
+
+use ext::Ld;
+
 /// Appends `c` (a code point) as UTF-8.
 fn push_char(out: &mut Vec<u8>, c: u32) {
     match char::from_u32(c) {
@@ -270,7 +274,7 @@ fn parse_int(arg: &[u8]) -> (i128, Option<NumErr>) {
         v = -v;
     }
     let consumed = n > 0;
-    let rest_ok = digits[n..].iter().all(|c| c.is_ascii_whitespace());
+    let rest_ok = digits[n..].is_empty();
     let err = if !consumed || !rest_ok {
         Some(NumErr::Invalid)
     } else if overflow {
@@ -281,107 +285,28 @@ fn parse_int(arg: &[u8]) -> (i128, Option<NumErr>) {
     (v, err)
 }
 
-/// Parses a floating-point argument, like `strtold`.
-fn parse_float(arg: &[u8]) -> (f64, Option<NumErr>) {
+/// What bash says of a number it could not read (`sh_invalidnum`).
+fn bad_number(a: &[u8]) -> &'static str {
+    match a {
+        [b'0', d, ..] if d.is_ascii_digit() => "invalid octal number",
+        [b'0', b'x', ..] => "invalid hex number",
+        _ => "invalid number",
+    }
+}
+
+/// Parses a floating-point argument, like `strtold` (an x87 `long
+/// double`, see [`ext`]).
+fn parse_float(arg: &[u8]) -> (Ld, Option<NumErr>) {
     if arg.starts_with(b"'") || arg.starts_with(b"\"") {
         let (v, e) = parse_int(arg);
-        return (v as f64, e);
+        return (ext::from_int(v), e);
     }
-    let s = std::str::from_utf8(arg.trim_ascii_start()).unwrap_or("");
-    let (neg, body) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    let lower = body.to_ascii_lowercase();
-    let (v, used) = if lower.starts_with("0x") {
-        // Hexadecimal: mantissa digits, optional `.`, optional `p` exponent.
-        let b = body.as_bytes();
-        let mut i = 2;
-        let mut m = 0f64;
-        let mut scale = 0i32;
-        let mut seen = false;
-        let mut dot = false;
-        while i < b.len() {
-            match (b[i] as char).to_digit(16) {
-                Some(d) => {
-                    m = m * 16.0 + f64::from(d);
-                    if dot {
-                        scale -= 4;
-                    }
-                    seen = true;
-                }
-                None if b[i] == b'.' && !dot => dot = true,
-                None => break,
-            }
-            i += 1;
-        }
-        if i < b.len() && (b[i] == b'p' || b[i] == b'P') {
-            let mut j = i + 1;
-            let mut eneg = false;
-            if j < b.len() && (b[j] == b'-' || b[j] == b'+') {
-                eneg = b[j] == b'-';
-                j += 1;
-            }
-            let st = j;
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > st {
-                let e: i32 = body[st..j].parse().unwrap_or(0);
-                scale += if eneg { -e } else { e };
-                i = j;
-            }
-        }
-        if seen {
-            (m * 2f64.powi(scale), i)
-        } else {
-            (0.0, 1)
-        }
-    } else if lower.starts_with("infinity") {
-        (f64::INFINITY, 8)
-    } else if lower.starts_with("inf") {
-        (f64::INFINITY, 3)
-    } else if lower.starts_with("nan") {
-        (f64::NAN, 3)
-    } else {
-        // The longest prefix that is a decimal number.
-        let b = body.as_bytes();
-        let mut i = 0;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        let mant_end = i;
-        if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-            let mut j = i + 1;
-            if j < b.len() && (b[j] == b'-' || b[j] == b'+') {
-                j += 1;
-            }
-            let st = j;
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > st {
-                i = j;
-            }
-        }
-        match body[..i].parse::<f64>() {
-            Ok(v) if mant_end > 0 && body[..mant_end] != *"." => (v, i),
-            _ => (0.0, 0),
-        }
-    };
-    let v = if neg { -v } else { v };
-    let rest = &body[used.min(body.len())..];
-    if used == 0 || !rest.trim().is_empty() {
+    let s = arg.trim_ascii_start();
+    let (v, used, range) = ext::parse(s);
+    if used == 0 || used < s.len() {
         return (v, Some(NumErr::Invalid));
     }
-    (v, None)
+    (v, range.then_some(NumErr::Range))
 }
 
 // ---- conversions ------------------------------------------------------------
@@ -482,14 +407,7 @@ fn fmt_int(spec: &Spec, conv: u8, v: i128) -> Vec<u8> {
     pad_num(spec, sign, prefix, &body, spec.prec.is_none())
 }
 
-/// `%e`-style digits of `v` (not negative): mantissa and exponent.
-fn exp_parts(v: f64, prec: usize) -> (String, i32) {
-    let s = format!("{v:.prec$e}");
-    let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
-    (m.to_string(), e.parse().unwrap_or(0))
-}
-
-fn exp_suffix(e: i32, upper: bool) -> String {
+fn exp_suffix(e: i64, upper: bool) -> String {
     format!(
         "{}{}{:02}",
         if upper { 'E' } else { 'e' },
@@ -500,24 +418,11 @@ fn exp_suffix(e: i32, upper: bool) -> String {
 
 /// `%a` as glibc prints a `long double` on x86 (as bash does): the
 /// first hex digit holds four bits of the 64-bit mantissa.
-fn hex_float(v: f64, prec: Option<usize>, upper: bool) -> String {
-    let (mut mant, mut exp): (u64, i32) = if v == 0.0 {
-        (0, 0)
-    } else {
-        let bits = v.to_bits();
-        let e = ((bits >> 52) & 0x7ff) as i32;
-        let f = bits & ((1 << 52) - 1);
-        if e == 0 {
-            // Subnormal: normalize.
-            let shift = f.leading_zeros() - 11;
-            ((f << shift) << 11, -1022 - shift as i32)
-        } else {
-            ((1 << 63) | (f << 11), e - 1023)
-        }
-    };
-    if v != 0.0 {
-        exp -= 3;
-    }
+/// `m * 2^e` is the value (`e` the exponent of the mantissa's lowest
+/// bit); subnormals keep their leading zero digits, as glibc prints them.
+fn hex_float(m: u64, e: i32, prec: Option<usize>, upper: bool) -> String {
+    let mut mant = m;
+    let mut exp = if m == 0 { 0 } else { e + 60 };
     let lead = mant >> 60;
     mant <<= 4;
     let mut frac: Vec<u8> = (0..15)
@@ -578,10 +483,9 @@ fn hex_float(v: f64, prec: Option<usize>, upper: bool) -> String {
     if upper { s.to_uppercase() } else { s }
 }
 
-fn fmt_float(spec: &Spec, conv: u8, v: f64) -> Vec<u8> {
+fn fmt_float(spec: &Spec, conv: u8, v: Ld) -> Vec<u8> {
     let upper = conv.is_ascii_uppercase();
-    let neg = v.is_sign_negative() && !v.is_nan();
-    let a = v.abs();
+    let neg = v.is_neg();
     let sign = if neg {
         "-"
     } else if spec.plus {
@@ -591,41 +495,44 @@ fn fmt_float(spec: &Spec, conv: u8, v: f64) -> Vec<u8> {
     } else {
         ""
     };
-    if !a.is_finite() {
-        let t = if a.is_nan() { "nan" } else { "inf" };
+    let Ld::Finite { m, e, .. } = v else {
+        let t = if matches!(v, Ld::Nan(_)) {
+            "nan"
+        } else {
+            "inf"
+        };
         let t = if upper {
             t.to_uppercase()
         } else {
             t.to_string()
         };
         return pad_num(spec, sign, "", &t, false);
-    }
+    };
     let prec = spec.prec.unwrap_or(6);
     let body = match conv.to_ascii_lowercase() {
         b'f' => {
-            let mut s = format!("{a:.prec$}");
+            let mut s = ext::fixed(m, e, prec);
             if spec.alt && prec == 0 {
                 s.push('.');
             }
             s
         }
         b'e' => {
-            let (mut m, e) = exp_parts(a, prec);
+            let (mut d, x) = ext::scientific(m, e, prec);
             if spec.alt && prec == 0 {
-                m.push('.');
+                d.push('.');
             }
-            m + &exp_suffix(e, upper)
+            d + &exp_suffix(x, upper)
         }
         b'g' => {
             let p = if prec == 0 { 1 } else { prec };
-            let (_, x) = exp_parts(a, p - 1);
-            let mut s = if x < -4 || x >= p as i32 {
-                let (m, e) = exp_parts(a, p - 1);
-                let m = if spec.alt { m } else { trim_zeros(&m) };
-                m + &exp_suffix(e, upper)
+            let (d, x) = ext::scientific(m, e, p - 1);
+            let mut s = if x < -4 || x >= p as i64 {
+                let d = if spec.alt { d } else { trim_zeros(&d) };
+                d + &exp_suffix(x, upper)
             } else {
-                let fp = (p as i32 - 1 - x).max(0) as usize;
-                let f = format!("{a:.fp$}");
+                let fp = (p as i64 - 1 - x).max(0) as usize;
+                let f = ext::fixed(m, e, fp);
                 if spec.alt { f } else { trim_zeros(&f) }
             };
             if spec.alt && !s.contains('.') {
@@ -637,7 +544,7 @@ fn fmt_float(spec: &Spec, conv: u8, v: f64) -> Vec<u8> {
             s
         }
         _ => {
-            let s = hex_float(a, spec.prec, upper);
+            let s = hex_float(m, e, spec.prec, upper);
             return pad_num(spec, sign, &s[..2], &s[2..], true);
         }
     };
@@ -761,7 +668,7 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                         let (v, e) = parse_int(a);
                         match e {
                             Some(NumErr::Invalid) => {
-                                sh.error(format!("printf: {}: invalid number", lossy(a)));
+                                sh.error(format!("printf: {}: {}", lossy(a), bad_number(a)));
                                 *st = 1;
                             }
                             Some(NumErr::Range) => {
@@ -872,12 +779,22 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                 b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
                     ai += 1;
                     let v = match arg {
-                        None => 0.0,
+                        None => ext::from_f64(0.0),
                         Some(a) => {
                             let (v, e) = parse_float(a);
-                            if e.is_some() {
-                                sh.error(format!("printf: {}: invalid number", lossy(a)));
-                                status = 1;
+                            match e {
+                                Some(NumErr::Invalid) => {
+                                    sh.error(format!("printf: {}: {}", lossy(a), bad_number(a)));
+                                    status = 1;
+                                }
+                                Some(NumErr::Range) => {
+                                    sh.error(format!(
+                                        "printf: {}: Numerical result out of range",
+                                        lossy(a)
+                                    ));
+                                    status = 1;
+                                }
+                                None => {}
                             }
                             v
                         }
@@ -891,7 +808,7 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                         Some(a) => {
                             let (v, e) = parse_int(a);
                             if e.is_some() {
-                                sh.error(format!("printf: {}: invalid number", lossy(a)));
+                                sh.error(format!("printf: {}: {}", lossy(a), bad_number(a)));
                                 status = 1;
                             }
                             v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
@@ -953,7 +870,7 @@ mod tests {
         } else {
             s.width = rest.parse().unwrap_or(0);
         }
-        String::from_utf8(fmt_float(&s, conv, v)).unwrap()
+        String::from_utf8(fmt_float(&s, conv, ext::from_f64(v))).unwrap()
     }
 
     #[test]

@@ -274,3 +274,68 @@ s2 [4 0] [./s2.sh m2.sh] []
 "
     );
 }
+
+/// `azsh -c script`: (stdout, stderr, status).
+fn run_c(script: &str) -> (String, String, i32) {
+    run_in(&[], &["-c", script], "")
+}
+
+#[test]
+fn printf_long_double() {
+    let (o, _, s) = run_c(
+        r#"printf '%.20f|%.40g|%.25f\n' 0.1 0.1 1.1; printf '%e|%g|%a\n' 1e400 1e400 1e400
+           printf '%a|%A|%a|%Lf\n' 1 3.75 0.1 1.5; printf '%.30f\n' 1e-10
+           printf '%f\n' 123456789012345678901234567890; printf '%.0f %.0f %.3e\n' 2.5 3.5 9.9995
+           printf '%a|%e|%f\n' 0x1p-16445 0x1p-16445 0x1p-16445; printf '%.3a\n' 0xf.fffffffffffffffp+16380
+           printf '%a %a\n' 0x1.8p-16400 0x1p-16382; printf '%.15e|%a\n' 3.141592653589793238462643 3.141592653589793238462643
+           printf '%f|%f|%f|%f\n' inf -nan -0 .5; printf '%#g|%.10g|%G|%.3g\n' 1 1.2345678901234567890 1e-300 9999
+           printf '%.0e %#.0e %#.0f %.0g %#.0g\n' 5 5 5 5 5; printf '%f %e %g\n' "'a" 12 0x10"#,
+    );
+    assert_eq!(
+        o,
+        "0.10000000000000000000|0.1000000000000000000013552527156068805425|1.1000000000000000000216840
+1.000000e+400|1e+400|0xd.a763fc8cb9ff9e6p+1325
+0x8p-3|0XFP-2|0xc.ccccccccccccccdp-7|1.500000
+0.000000000100000000000000000002
+123456789012345678899921813504.000000
+2 4 1.000e+01
+0x0.000000000000001p-16385|3.645200e-4951|0.000000
+0x1.000p+16384
+0x0.0003p-16385 0x8p-16385
+3.141592653589793e+00|0xc.90fdaa22168c235p-2
+inf|-nan|-0.000000|0.500000
+1.00000|1.23456789|1E-300|1e+04
+5e+00 5.e+00 5. 5 5.
+97.000000 1.200000e+01 16
+"
+    );
+    assert_eq!(s, 0);
+    let (o, e, s) =
+        run_c("printf '%f|' 1e400 | cut -c1-20; printf '%f|%g|%f\\n' 1e5000 1e-4950 1e-5000");
+    assert_eq!(o, "10000000000000000000\ninf|1.09356e-4950|0.000000\n");
+    assert_eq!(e.lines().count(), 3, "{e}");
+    assert!(e.contains("printf: 1e5000: Numerical result out of range"));
+    assert_eq!(s, 1);
+}
+
+#[test]
+fn printf_number_errors() {
+    let (o, e, s) = run_c("printf '%d|' '1 ' ' 2' 0x1g 08 0X1g; printf '%f|' 0xg '1.5 '; echo");
+    assert_eq!(o, "1|2|1|0|1|0.000000|1.500000|\n");
+    let msgs: Vec<&str> = e
+        .lines()
+        .map(|l| l.split_once("printf: ").unwrap().1)
+        .collect();
+    assert_eq!(
+        msgs,
+        [
+            "1 : invalid number",
+            "0x1g: invalid hex number",
+            "08: invalid octal number",
+            "0X1g: invalid number",
+            "0xg: invalid hex number",
+            "1.5 : invalid number",
+        ]
+    );
+    assert_eq!(s, 0);
+}
