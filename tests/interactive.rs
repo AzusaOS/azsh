@@ -238,8 +238,9 @@ fn prompt_expansion() {
         &["-i", "--norc"],
         "PS1='[\\u|$((1+2))|\\$|\\!] '\necho\n",
     );
-    // The prompt is written to standard error.
-    assert!(e.contains("[|3|$|2] "), "{e}");
+    // The prompt is written to standard error (`\u` is the user's name
+    // from the password file).
+    assert!(e.contains("|3|$|2] ") || e.contains("|3|#|2] "), "{e}");
 }
 
 #[test]

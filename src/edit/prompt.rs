@@ -99,15 +99,7 @@ pub fn decode(sh: &Shell, raw: &[u8]) -> Vec<u8> {
                 };
                 protect(v.as_bytes(), &mut out)
             }
-            b'u' => {
-                let u = sh
-                    .vars
-                    .get(b"USER")
-                    .or_else(|| sh.vars.get(b"LOGNAME"))
-                    .unwrap_or_default()
-                    .to_vec();
-                protect(&u, &mut out)
-            }
+            b'u' => protect(&user_name(sh), &mut out),
             b'h' | b'H' => {
                 let host = hostname();
                 let shown = if e == b'h' {
@@ -166,6 +158,28 @@ pub fn decode(sh: &Shell, raw: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The name of the effective user, from `/etc/passwd` (as bash's `\u`),
+/// or `$USER`.
+fn user_name(sh: &Shell) -> Vec<u8> {
+    let uid = oscall::process::linux::effective_user_id().to_string();
+    let passwd = std::fs::read("/etc/passwd").unwrap_or_default();
+    passwd
+        .split(|&b| b == b'\n')
+        .find_map(|line| {
+            let mut f = line.split(|&b| b == b':');
+            let name = f.next()?;
+            let _ = f.next();
+            (f.next()? == uid.as_bytes()).then(|| name.to_vec())
+        })
+        .or_else(|| {
+            sh.vars
+                .get(b"USER")
+                .or_else(|| sh.vars.get(b"LOGNAME"))
+                .map(<[u8]>::to_vec)
+        })
+        .unwrap_or_default()
 }
 
 fn is_root() -> bool {

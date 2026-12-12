@@ -1817,4 +1817,46 @@ mod tests {
             "complete -o nospace -d -A signal -W 'a b' -F _f cmd"
         );
     }
+
+    #[test]
+    fn word_breaks() {
+        let b = b"><=;|&(:";
+        assert_eq!(break_offset(b"--file=fo", b), 7);
+        assert_eq!(break_offset(b"host:dir/x", b), 5);
+        assert_eq!(break_offset(b"'a:b", b), 0);
+        assert_eq!(break_offset(b"a\\:b", b), 0);
+        assert_eq!(break_offset(b"plain", b), 0);
+        let (w, i) = split_breaks(&v(&["cmd", "--opt=val"]), 1, 9, b);
+        assert_eq!((w, i), (v(&["cmd", "--opt", "=", "val"]), 3));
+        let (w, i) = split_breaks(&v(&["cmd", "--opt="]), 1, 6, b);
+        assert_eq!((w, i), (v(&["cmd", "--opt", "=", ""]), 3));
+        let (w, i) = split_breaks(&v(&["scp", "h:'a b'", ""]), 2, 0, b);
+        assert_eq!((w, i), (v(&["scp", "h", ":", "'a b'", ""]), 4));
+    }
+
+    #[test]
+    fn ignore_case_prefix() {
+        let f = Found {
+            word: b"rea".to_vec(),
+            raw: b"rea".to_vec(),
+            matches: v(&["README", "Readme.txt"]),
+            ignore_case: true,
+            ..Found::default()
+        };
+        assert_eq!(insertion(&f), Some(b"README".to_vec()));
+        let f = Found {
+            ignore_case: false,
+            ..f
+        };
+        assert_eq!(insertion(&f), None);
+        let f = Found {
+            word: b"di".to_vec(),
+            raw: b"di".to_vec(),
+            matches: v(&["dir/"]),
+            filenames: true,
+            nomark_dirs: true,
+            ..Found::default()
+        };
+        assert_eq!(insertion(&f), Some(b"dir".to_vec()));
+    }
 }

@@ -14,12 +14,16 @@ pub struct History {
     /// Entries before this index are already in the history file (for
     /// `history -a`).
     pub saved: usize,
-    /// When each entry was added (seconds since the epoch; 0: unknown),
-    /// as long as `entries`.
+    /// When each entry was added (seconds since the epoch; 0: unknown;
+    /// negative: read then from a file that had no time for it), as long
+    /// as `entries`.
     pub times: Vec<i64>,
     /// How many entries of the history file this shell has seen (for
     /// `history -n`).
     pub file_lines: usize,
+    /// Entries not saved yet were dropped (`HISTSIZE`): saving rewrites
+    /// the file rather than appending.
+    pub stifled: bool,
 }
 
 impl Default for History {
@@ -30,6 +34,7 @@ impl Default for History {
             saved: 0,
             times: Vec::new(),
             file_lines: 0,
+            stifled: false,
         }
     }
 }
@@ -171,9 +176,10 @@ impl History {
         e
     }
 
-    /// When entry `i` was added (0: unknown).
+    /// When entry `i` was added (or read, for one that came from a file
+    /// without a time); 0: unknown.
     pub fn time(&self, i: usize) -> i64 {
-        self.times.get(i).copied().unwrap_or(0)
+        self.times.get(i).copied().unwrap_or(0).abs()
     }
 
     /// Keeps the newest `n` entries.
@@ -184,6 +190,9 @@ impl History {
             self.entries.drain(..drop);
             self.times.drain(..drop);
             self.base += drop;
+            if drop > self.saved {
+                self.stifled = true;
+            }
             self.saved = self.saved.saturating_sub(drop);
         }
     }
@@ -223,8 +232,9 @@ impl History {
                     e.pop();
                 }
                 if !e.is_empty() {
-                    // An entry without a time gets the time it is read.
-                    h.push(e, if *t == 0 { now } else { *t });
+                    // An entry without a time shows the time it is read,
+                    // and is written back without one.
+                    h.push(e, if *t == 0 { -now } else { *t });
                     count += 1;
                 }
                 *t = 0;
@@ -264,8 +274,8 @@ impl History {
     pub fn serialize(&self, from: usize, stamps: bool) -> Vec<u8> {
         let mut out = Vec::new();
         for (i, e) in self.entries.iter().enumerate().skip(from) {
-            if stamps {
-                let t = self.time(i);
+            let t = self.times.get(i).copied().unwrap_or(0);
+            if stamps && t >= 0 {
                 let t = if t == 0 { crate::tz::now() } else { t };
                 out.extend_from_slice(format!("#{t}\n").as_bytes());
             }
@@ -593,6 +603,14 @@ impl Exp<'_> {
     /// Modifiers (`:h`, `:s/a/b/`...) applied to `text`.
     fn modifiers(&mut self, mut text: Vec<u8>) -> Result<Vec<u8>, String> {
         while self.peek() == Some(b':') {
+            let start = self.i;
+            let failed = |x: &Self| {
+                let end = x.i.min(x.line.len());
+                let t = x.line[start..end]
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&x.line[start..end]);
+                format!("{}: substitution failed", lossy(t))
+            };
             let Some(&m) = self.line.get(self.i + 1) else {
                 break;
             };
@@ -644,7 +662,7 @@ impl Exp<'_> {
                     self.i += skip;
                     let (old, new) = if m == b's' {
                         let Some(d) = self.peek() else {
-                            return Err("substitution failed".into());
+                            return Err(failed(self));
                         };
                         self.i += 1;
                         let mut old = self.delimited(d);
@@ -674,12 +692,12 @@ impl Exp<'_> {
                     } else {
                         match &self.st.subst {
                             Some(s) => s.clone(),
-                            None => return Err("substitution failed".into()),
+                            None => return Err(failed(self)),
                         }
                     };
                     self.st.subst = Some((old.clone(), new.clone()));
                     if old.is_empty() || !contains(&text, &old) {
-                        return Err("substitution failed".into());
+                        return Err(failed(self));
                     }
                     text = replace(&text, &old, &new, global);
                     continue;
@@ -781,7 +799,8 @@ pub fn expand(
             old
         };
         if old.is_empty() || !contains(&prev, &old) {
-            return Err("substitution failed".into());
+            let t = line[..x.i].strip_suffix(b"\n").unwrap_or(&line[..x.i]);
+            return Err(format!(":s{}: substitution failed", lossy(t)));
         }
         x.st.subst = Some((old.clone(), new.clone()));
         let mut text = replace(&prev, &old, &new, false);
@@ -961,7 +980,14 @@ mod tests {
         assert_eq!(exp("!!:s/a/b/", H).unwrap(), "cbt a.txt");
         assert_eq!(exp("!!:gs/a/b/", H).unwrap(), "cbt b.txt");
         assert_eq!(exp("!!:s/a/[&]/", H).unwrap(), "c[a]t a.txt");
-        assert_eq!(exp("!!:s/zz/y/", H).unwrap_err(), "substitution failed");
+        assert_eq!(
+            exp("!!:s/zz/y/", H).unwrap_err(),
+            ":s/zz/y/: substitution failed"
+        );
+        assert_eq!(
+            exp("!!:gs/zz/y/:p", H).unwrap_err(),
+            ":gs/zz/y/: substitution failed"
+        );
         assert_eq!(exp("!!:q", H).unwrap(), "'cat a.txt'");
         assert_eq!(exp("!!:x", H).unwrap(), "'cat' 'a.txt'");
         assert_eq!(exp("!!:s/a/b", H).unwrap(), "cbt a.txt");
@@ -971,7 +997,10 @@ mod tests {
     fn quick_substitution() {
         assert_eq!(exp("^cat^less", H).unwrap(), "less a.txt");
         assert_eq!(exp("^a.txt^b.txt^", H).unwrap(), "cat b.txt");
-        assert_eq!(exp("^nope^x", H).unwrap_err(), "substitution failed");
+        assert_eq!(
+            exp("^nope^x", H).unwrap_err(),
+            ":s^nope^x: substitution failed"
+        );
         assert_eq!(exp("^cat^less\n", H).unwrap(), "less a.txt\n");
         assert_eq!(exp("!!:s/cat/less\n", H).unwrap(), "less a.txt\n");
     }
@@ -1014,10 +1043,10 @@ mod tests {
         assert_eq!(hl.read(b"#1700000000\nls\necho hi\n\n", false), 2);
         assert_eq!(hl.entries, h(&["ls", "echo hi"]));
         assert_eq!(hl.times[0], 1_700_000_000);
-        assert!(hl.times[1] > 1_700_000_000);
+        assert!(hl.time(1) > 1_700_000_000);
         assert_eq!(hl.saved, 2);
         assert_eq!(hl.serialize(1, false), b"echo hi\n");
-        assert!(hl.serialize(0, true).starts_with(b"#1700000000\nls\n#"));
+        assert_eq!(hl.serialize(0, true), b"#1700000000\nls\necho hi\n");
         // `lithist`: the lines between two times are one entry.
         let mut hl = History::default();
         hl.read(b"#1\nfor i in 1\ndo :\ndone\n#2\nls\n", true);

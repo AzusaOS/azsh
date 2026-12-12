@@ -270,13 +270,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             edit::start(&mut sh);
         }
     }
-    if !startup.interactive
-        && !startup.posix
-        && !sh.opts.posix
-        && let Some(n) = edit::run_bash_env(&mut sh)
-    {
-        return sh.finish(n);
-    }
+    // A non-interactive shell (not POSIX) sources `$BASH_ENV` first, once
+    // `$0` and the arguments are set.
+    let bash_env = !startup.interactive && !startup.posix && !sh.opts.posix;
 
     if use_c {
         if rest.is_empty() {
@@ -319,6 +315,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         };
         sh.specials.source = script.clone();
         sh.arg0 = script;
+        if bash_env && let Some(n) = edit::run_bash_env(&mut sh) {
+            return sh.finish(n);
+        }
         let status = match sh.run_text(&src, shell::TextKind::Script, 1) {
             Ok(s) => s,
             Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
@@ -329,6 +328,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         return sh.finish(status);
     } else {
         sh.positional = rest;
+    }
+    if bash_env && let Some(n) = edit::run_bash_env(&mut sh) {
+        return sh.finish(n);
     }
 
     if let Some(cmd) = command {

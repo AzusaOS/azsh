@@ -129,7 +129,6 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     for (k, e) in extra.entries.into_iter().enumerate().skip(skip) {
                         h.push(e, extra.times.get(k).copied().unwrap_or(0));
                     }
-                    h.saved = h.entries.len();
                     if f == b'n' {
                         h.file_lines = n;
                     } else {
@@ -831,6 +830,9 @@ fn dump_variables(sh: &Shell, t: &Target, inputrc: bool) -> String {
         line(k, if *v { "on" } else { "off" });
     }
     for (k, v) in &ed.vars.strings {
+        if *k == "isearch-terminators" && v.is_empty() {
+            continue;
+        }
         let v = match *k {
             "editing-mode" => {
                 if ed.vi_mode {

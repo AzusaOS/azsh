@@ -880,7 +880,7 @@ impl Shell {
 
     /// Prompt expansion for `${v@P}`: as `PS1` is expanded.
     pub fn prompt_expand(&mut self, raw: &[u8]) -> Vec<u8> {
-        crate::edit::prompt::expand(self, raw)
+        crate::edit::display::strip_markers(&crate::edit::prompt::expand(self, raw))
     }
 
     fn unset_error(&self, name: &[u8]) -> Flow {

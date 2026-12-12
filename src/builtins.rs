@@ -1444,7 +1444,16 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         match crate::edit::read_line_edited(sh, fd, &p, &initial) {
             Ok(l) => edited = Some(l.unwrap_or_default().into()),
             Err(n) => {
-                crate::trap::set_pending(sys::sig::SIGINT);
+                // Ctrl-C: the trap runs; the rest of an interactive line
+                // is dropped, a script gets the signal.
+                let trapped = crate::edit::sigint_trap(sh)?;
+                sh.status = n;
+                if sh.opts.interactive && !sh.is_child {
+                    return Err(Flow::Error(n));
+                }
+                if !trapped {
+                    crate::trap::set_pending(sys::sig::SIGINT);
+                }
                 return Ok(n);
             }
         }

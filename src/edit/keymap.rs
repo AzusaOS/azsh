@@ -194,6 +194,15 @@ pub fn function(name: &[u8]) -> Option<&'static str> {
         .copied()
 }
 
+/// The other name of a function that has two (as readline lists them).
+fn same_function(f: &str) -> Option<&'static str> {
+    match f {
+        "insert-last-argument" => Some("yank-last-arg"),
+        "yank-last-arg" => Some("insert-last-argument"),
+        _ => None,
+    }
+}
+
 /// What a key sequence does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Binding {
@@ -282,11 +291,13 @@ impl Keymap {
         self.map.remove(seq).is_some()
     }
 
-    /// The sequences bound to function `f`, in listing order.
+    /// The sequences bound to function `f` (or a name of the same
+    /// function), in listing order.
     pub fn keys_of(&self, f: &str) -> Vec<Vec<u8>> {
+        let same = same_function(f);
         self.map
             .iter()
-            .filter(|(_, b)| matches!(b, Binding::Func(g) if *g == f))
+            .filter(|(_, b)| matches!(b, Binding::Func(g) if *g == f || Some(*g) == same))
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -367,10 +378,10 @@ const ARROWS: &[(&str, &str)] = &[
     ("\\e[5~", "history-search-backward"),
     ("\\e[6~", "history-search-forward"),
     ("\\e[2~", "overwrite-mode"),
-    ("\\e[200~", "bracketed-paste-begin"),
 ];
 
 const EMACS: &[(&str, &str)] = &[
+    ("\\e[200~", "bracketed-paste-begin"),
     ("\\C-g", "abort"),
     ("\\C-x\\C-g", "abort"),
     ("\\e\\C-g", "abort"),
@@ -475,6 +486,22 @@ const EMACS: &[(&str, &str)] = &[
 ];
 
 const VI_INSERT: &[(&str, &str)] = &[
+    ("\\e[200~", "bracketed-paste-begin"),
+    ("\\C-a", "self-insert"),
+    ("\\C-b", "self-insert"),
+    ("\\C-c", "self-insert"),
+    ("\\C-e", "self-insert"),
+    ("\\C-f", "self-insert"),
+    ("\\C-g", "self-insert"),
+    ("\\C-k", "self-insert"),
+    ("\\C-l", "self-insert"),
+    ("\\C-o", "self-insert"),
+    ("\\C-q", "self-insert"),
+    ("\\C-x", "self-insert"),
+    ("\\C-z", "self-insert"),
+    ("\\C-\\\\", "self-insert"),
+    ("\\C-]", "self-insert"),
+    ("\\C-^", "self-insert"),
     ("\\C-j", "accept-line"),
     ("\\C-m", "accept-line"),
     ("\\C-h", "backward-delete-char"),

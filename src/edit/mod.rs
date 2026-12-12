@@ -139,12 +139,15 @@ pub fn defaults(sh: &mut Shell) {
     }
 }
 
-/// After the startup files: `HISTFILESIZE` defaults to `HISTSIZE`, and
-/// the history file is read.
+/// After the startup files: the inputrc file is read, `HISTFILESIZE`
+/// defaults to `HISTSIZE`, and the history file is read.
 pub fn start(sh: &mut Shell) {
     if sh.vars.get(b"HISTFILESIZE").is_none() {
         let v = sh.vars.get(b"HISTSIZE").unwrap_or(b"500").to_vec();
         let _ = sh.vars.set(b"HISTFILESIZE", v);
+    }
+    if sh.edit.editing {
+        load_inputrc(sh, false);
     }
     if !sh.edit.history_on {
         return;
@@ -191,6 +194,7 @@ pub fn write_history(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
     let data = sh.edit.history.serialize(0, stamps(sh));
     std::fs::write(os(file), data)?;
     sh.edit.history.saved = sh.edit.history.entries.len();
+    sh.edit.history.stifled = false;
     sh.edit.history.file_lines = sh.edit.history.entries.len();
     truncate_file(sh, file)
 }
@@ -210,14 +214,20 @@ pub fn truncate_file(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Saves the history when the shell ends: appended to the file with
-/// `shopt -s histappend`, else written over it.
+/// Saves the history when the shell ends, as bash does: the lines of
+/// this session are appended to the file, unless some of them were
+/// dropped from the list (`HISTSIZE`) and `histappend` is off: then the
+/// list is written over the file.
 pub fn save(sh: &mut Shell) {
     if !sh.edit.history_on {
         return;
     }
+    let h = &sh.edit.history;
+    if h.saved >= h.entries.len() && !h.stifled {
+        return;
+    }
     if let Some(f) = hist_file(sh) {
-        let _ = if sh.shopt.histappend {
+        let _ = if sh.shopt.histappend || !sh.edit.history.stifled {
             append_history(sh, &f)
         } else {
             write_history(sh, &f)
@@ -355,14 +365,34 @@ pub fn read_input(sh: &mut Shell, fd: i32, buf: &mut Vec<u8>) -> Read {
 
 /// After Ctrl-C at the prompt: a `SIGINT` trap runs.
 fn interrupted(sh: &mut Shell) -> Read {
-    let sig = sys::sig::SIGINT;
-    if sh.traps.command(sig).is_some_and(|c| !c.is_empty()) {
-        crate::trap::set_pending(sig);
-        if let Err(Flow::Exit(n)) = sh.run_pending_traps() {
-            return Read::Exit(n);
-        }
+    match sigint_trap(sh) {
+        Err(Flow::Exit(n)) => Read::Exit(n),
+        _ => Read::Discard,
     }
-    Read::Discard
+}
+
+/// Whether `SIGINT` has a trap that runs a command.
+fn sigint_trapped(sh: &Shell) -> bool {
+    sh.traps
+        .command(sys::sig::SIGINT)
+        .is_some_and(|c| !c.is_empty())
+}
+
+/// Ctrl-C ended a line being edited (at the prompt or for `read -e`):
+/// the `SIGINT` trap runs, if there is one. Returns whether there was;
+/// `Err` when it ran `exit`.
+pub fn sigint_trap(sh: &mut Shell) -> Result<bool, Flow> {
+    let Some(cmd) = sh
+        .traps
+        .command(sys::sig::SIGINT)
+        .filter(|c| !c.is_empty())
+        .map(<[u8]>::to_vec)
+    else {
+        return Ok(false);
+    };
+    sh.run_trap(&cmd)?;
+    let _ = sys::write_all(2, b"\n");
+    Ok(true)
 }
 
 /// `IGNOREEOF`: whether this end of file is ignored.
@@ -436,10 +466,28 @@ impl Screen {
 
     /// Draws the line with the cursor at its end, and moves below it.
     fn leave(&mut self, ed: &Editor, prompt: &[u8], extra: &[u8]) {
+        let mut end = extra.to_vec();
+        end.extend_from_slice(b"\r\n");
+        self.leave_with(ed, prompt, &end);
+    }
+
+    /// Erases the prompt and line, leaving the cursor where the prompt
+    /// started.
+    fn erase(&mut self) {
+        let mut out = b"\r".to_vec();
+        if self.row > 0 {
+            out.extend_from_slice(format!("\x1b[{}A", self.row).as_bytes());
+        }
+        out.extend_from_slice(b"\x1b[J");
+        let _ = sys::write_all(self.fd_out, &out);
+        self.row = 0;
+    }
+
+    /// Draws the line with the cursor at its end, then `end`.
+    fn leave_with(&mut self, ed: &Editor, prompt: &[u8], end: &[u8]) {
         let d = display::draw(prompt, &ed.buf, ed.buf.len(), self.width, self.row);
         let mut out = d.out;
-        out.extend_from_slice(extra);
-        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(end);
         let _ = sys::write_all(self.fd_out, &out);
         self.row = 0;
     }
@@ -548,7 +596,13 @@ fn edit_line(
                 break Read::Eof;
             }
             Outcome::Interrupt => {
-                scr.leave(&sh.edit.editor, prompt, b"^C");
+                // A trap's output goes over the line, as in bash.
+                let end: &[u8] = if sigint_trapped(sh) {
+                    b"^C\r"
+                } else {
+                    b"^C\r\n"
+                };
+                scr.leave_with(&sh.edit.editor, prompt, end);
                 sh.status = 130;
                 sh.edit.interrupted = true;
                 break Read::Discard;
@@ -633,7 +687,7 @@ fn edit_line(
                 scr.draw(&sh.edit.editor, prompt);
             }
             Outcome::Shell => {
-                scr.leave(&sh.edit.editor, prompt, b"");
+                scr.erase();
                 drop(raw.take());
                 run_bound_command(sh);
                 raw = terminal::RawMode::enter(fd).ok();
