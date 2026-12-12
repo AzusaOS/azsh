@@ -672,7 +672,11 @@ impl Shell {
         let num = |sh: &mut Shell, w: &Word| -> Result<i64, Flow> {
             let text = sh.expand_string(w)?;
             sh.arith(&text).map_err(|e| {
-                sh.error(format!("{}: {e}", lossy(text.trim_ascii_start())));
+                sh.error(format!(
+                    "{}: {}: {e}",
+                    lossy(&t.name),
+                    lossy(text.trim_ascii_start())
+                ));
                 sh.discard(false)
             })
         };
@@ -753,7 +757,7 @@ impl Shell {
                     Some(l) if l < 0 => {
                         let e = n + l;
                         if e < start {
-                            return Err(neg_len(self, e - start));
+                            return Err(neg_len(self, l));
                         }
                         e
                     }

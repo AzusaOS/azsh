@@ -286,6 +286,10 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 fn shift(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let n = num_arg(sh, "shift", a.get(1), 1)?;
     if n < 0 || n as usize > sh.positional.len() {
+        // Bash says so when the count is negative, or in POSIX mode.
+        if n < 0 || sh.opts.posix {
+            sh.error(format!("shift: {n}: shift count out of range"));
+        }
         return Ok(1);
     }
     sh.positional.drain(..n as usize);
