@@ -700,6 +700,15 @@ fn posix_special_funcdef() {
 }
 
 #[test]
+fn nounset_names() {
+    check(
+        "set -u; a=(1); declare -A m; echo ${a[5]}; echo no\necho ${m[k]}; echo no\necho ${y:1}; echo no\necho ${y/a/b}; echo no",
+        "NAME: line 1: a[5]: unbound variable\n",
+        (127, 1),
+    );
+}
+
+#[test]
 fn underscore() {
     check(
         "echo a >/dev/null; x=1; echo \"[$_]\"; echo d > /dev/null; f(){ :; }; echo \"[$_]\"; echo e >/dev/null; [[ 1 ]]; echo \"[$_]\"; echo f g >/dev/null; < /dev/null; echo \"[$_]\"",

@@ -553,7 +553,9 @@ impl Shell {
             | ParamOp::Bad(_) => val,
             ParamOp::Length => {
                 let n = match &val {
-                    PVal::One(None) if self.opts.nounset => return Err(self.unset_error(name)),
+                    PVal::One(None) if self.opts.nounset => {
+                        return Err(self.unset_error(&target_text(&t)));
+                    }
                     PVal::One(v) => v
                         .as_ref()
                         .map_or(0, |v| String::from_utf8_lossy(v).chars().count()),
@@ -612,7 +614,7 @@ impl Shell {
             }
             ParamOp::TrimPrefix(longest, w) | ParamOp::TrimSuffix(longest, w) => {
                 if matches!(val, PVal::One(None)) && self.opts.nounset {
-                    return Err(self.unset_error(name));
+                    return Err(self.unset_error(&target_text(&t)));
                 }
                 let pat = self.expand_pattern(w)?;
                 let prefix = matches!(p.op, ParamOp::TrimPrefix(..));
@@ -620,7 +622,7 @@ impl Shell {
             }
             ParamOp::Replace(mode, pw, rw) => {
                 if matches!(val, PVal::One(None)) && self.opts.nounset {
-                    return Err(self.unset_error(name));
+                    return Err(self.unset_error(&target_text(&t)));
                 }
                 let pat = self.expand_pattern(pw)?;
                 let rep = match rw {
@@ -631,7 +633,7 @@ impl Shell {
             }
             ParamOp::Case(op, all, w) => {
                 if matches!(val, PVal::One(None)) && self.opts.nounset {
-                    return Err(self.unset_error(name));
+                    return Err(self.unset_error(&target_text(&t)));
                 }
                 let pat = self.expand_pattern(w)?;
                 map_pval(val, |v| case_map(v, *op, *all, &pat))
@@ -643,7 +645,7 @@ impl Shell {
         };
 
         if !set && self.opts.nounset && !is_list {
-            return Err(self.unset_error(name));
+            return Err(self.unset_error(&target_text(&t)));
         }
         self.emit_pval(f, val, ctx, in_dq);
         Ok(())
@@ -745,7 +747,7 @@ impl Shell {
                 };
                 let Some(v) = v else {
                     if self.opts.nounset {
-                        return Err(self.unset_error(name));
+                        return Err(self.unset_error(&target_text(t)));
                     }
                     return Ok(PVal::One(None));
                 };
