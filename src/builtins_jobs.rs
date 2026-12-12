@@ -481,6 +481,10 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         i += 1;
     }
     if let Some(v) = &pvar {
+        if !crate::parser::is_name(v) {
+            sh.error(format!("wait: `{}': not a valid identifier", lossy(v)));
+            return Ok(1);
+        }
         let _ = sh.vars.unset(v);
     }
     if let Some(st) = wait_inherited(sh, any, &a[i..], pvar.as_deref()) {
@@ -581,8 +585,14 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     let shown = pid.unwrap_or_else(|| job.procs.last().map_or(0, |p| p.pid));
                     sh.set_var(v, shown.to_string())?;
                 }
-                if sh.jobs.get(id).is_some_and(|j| j.state() == JobState::Done) {
-                    sh.jobs.remove(id);
+                if sh.jobs.get(id).is_some_and(|j| j.state() == JobState::Done)
+                    && let Some(job) = sh.jobs.remove(id)
+                    && let Some(p) = job.procs.last()
+                {
+                    sh.jobs.waited.push(p.pid);
+                    if sh.jobs.waited.len() > 4096 {
+                        sh.jobs.waited.remove(0);
+                    }
                 }
             }
         }
@@ -653,12 +663,22 @@ fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]
             .and_then(|s| s.parse::<u32>().ok());
         match pid.and_then(|p| sh.jobs.find_pid(p)) {
             Some(id) => ids.push(id),
-            // Already waited for: nothing to say.
-            None if pid.is_some_and(|p| sh.jobs.saved.iter().any(|&(q, _)| q == p)) => {}
-            None => sh.error(format!(
-                "wait: `{}': not a pid or valid job spec",
-                lossy(arg)
-            )),
+            None => {
+                // Already waited for: its status, at once.
+                if let Some(p) = pid
+                    && !sh.jobs.waited.contains(&p)
+                    && let Some(&(_, st)) = sh.jobs.saved.iter().rev().find(|&&(q, _)| q == p)
+                {
+                    if let Some(v) = pvar {
+                        sh.set_var(v, p.to_string())?;
+                    }
+                    return Ok(st);
+                }
+                sh.error(format!(
+                    "wait: `{}': not a pid or valid job spec",
+                    lossy(arg)
+                ));
+            }
         }
     }
     if !args.is_empty() && ids.is_empty() {

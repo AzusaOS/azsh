@@ -199,6 +199,9 @@ pub struct JobTable {
     /// Statuses of background processes reaped and forgotten, for
     /// `wait PID` (bash keeps the last `CHILD_MAX`).
     pub saved: std::collections::VecDeque<(u32, i32)>,
+    /// Processes `wait` waited for while they ran: `wait -n` no longer
+    /// finds them (`wait` still does), as in bash.
+    pub waited: Vec<u32>,
 }
 
 /// How many statuses of forgotten background processes are kept (bash's
@@ -1312,13 +1315,8 @@ impl Shell {
                 hits.first().copied()
             }
         };
-        found.ok_or_else(|| {
-            if matches!(rest, "" | "+" | "%" | "-") {
-                "current: no such job".to_string()
-            } else {
-                format!("{}: no such job", lossy(spec))
-            }
-        })
+        // (`fg`, `bg` and `disown` without one say `current`.)
+        found.ok_or_else(|| format!("{}: no such job", lossy(spec)))
     }
 
     /// Puts job `id` in the foreground (`fg`): continues it if stopped

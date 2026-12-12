@@ -1,0 +1,29 @@
+n=3 v=b
+n=142 v=a
+n=127 v=[unset]
+waitn.sh: line 7: wait: -p: option requires an argument
+wait: usage: wait [-fn] [-p var] [id ...]
+-p: 2
+waitn.sh: line 8: wait: `1v': not a valid identifier
+-p 1v: 1
+c=4
+again=4
+plain=4
+f=0
+f=5
+waitn.sh: line 13: wait: `99999999': not a pid or valid job spec
+bad=127
+waitn.sh: line 14: wait: warning: abc: job specification requires leading `%'
+waitn.sh: line 14: wait: `abc': not a pid or valid job spec
+abc=127
+waitn.sh: line 15: jobs: %+: no such job
+waitn.sh: line 15: jobs: %%: no such job
+waitn.sh: line 15: jobs: %-: no such job
+waitn.sh: line 15: jobs: %: no such job
+waitn.sh: line 15: kill: %+: no such job
+waitn.sh: line 15: wait: %-: no such job
+waitn.sh: line 15: disown: %+: no such job
+waitn.sh: line 16: disown: current: no such job
+waitn.sh: line 16: disown: current: no such job
+disown: 1
+[exit 0]
