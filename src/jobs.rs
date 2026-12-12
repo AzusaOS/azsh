@@ -972,7 +972,7 @@ impl Shell {
 
     /// Whether job changes are reported (an interactive shell with job
     /// control); otherwise only `jobs` and `wait` show them.
-    fn reports_jobs(&self) -> bool {
+    pub(crate) fn reports_jobs(&self) -> bool {
         self.opts.interactive && !self.is_child && self.job_control()
     }
 
@@ -987,6 +987,19 @@ impl Shell {
             self.record_status(pid, st);
         }
         self.notify_jobs();
+    }
+
+    /// Shows again the jobs in `job_notes` (stopped jobs `kill`
+    /// signalled), in the state they were last seen in.
+    pub fn show_job_notes(&mut self) {
+        let mut note = String::new();
+        for id in std::mem::take(&mut self.job_notes) {
+            if self.jobs.get(id).is_some() {
+                note.push('\n');
+                note.push_str(&self.format_job(id, false));
+            }
+        }
+        let _ = sys::write_all(2, note.as_bytes());
     }
 
     /// Prints and forgets the jobs whose state changed, as bash does

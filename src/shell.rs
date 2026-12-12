@@ -184,6 +184,9 @@ pub struct Shell {
     /// This process is a command substitution: `wait` takes the
     /// parent's jobs for its own, as in bash (see `builtins_jobs::wait`).
     pub(crate) in_comsub: bool,
+    /// Stopped jobs `kill` signalled: shown again once the command is
+    /// done (its redirections undone), as bash does.
+    pub(crate) job_notes: Vec<usize>,
     /// The line each function's definition starts on.
     pub(crate) func_lines: HashMap<Vec<u8>, usize>,
     /// `$BASH_SUBSHELL`: how many subshells deep this process is.
@@ -279,6 +282,7 @@ impl Shell {
             bash_command: String::new(),
             jobs_inherited: false,
             in_comsub: false,
+            job_notes: Vec::new(),
             func_lines: HashMap::new(),
             subshell_level: 0,
             subshell_pending: false,
@@ -659,6 +663,9 @@ impl Shell {
             }
             let mark = self.procsubs.len();
             let r = self.run_and_or(&item.and_or);
+            if !self.job_notes.is_empty() {
+                self.show_job_notes();
+            }
             if self.procsubs.len() > mark {
                 self.close_procsubs(mark);
             }
@@ -775,6 +782,8 @@ impl Shell {
                         sys::close(fd);
                     }
                 }
+                // An asynchronous command has no jobs of the parent's.
+                self.forget_inherited_jobs();
                 // A lone command replaces the subshell, as in bash.
                 if lone {
                     self.debug_done = debug_done;
@@ -992,6 +1001,9 @@ impl Shell {
                     if !run {
                         // Skipped by the `DEBUG` trap (`extdebug`).
                         self.exit_child(0)
+                    }
+                    if !fg {
+                        self.forget_inherited_jobs();
                     }
                     self.debug_done = simple;
                     // An asynchronous pipeline counts at once, as in bash.

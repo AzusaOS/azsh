@@ -946,3 +946,52 @@ fn huponexit_and_disown() {
     // Disowned (and disown -h) jobs are not hung up; the others are.
     assert_eq!(states, (true, false, true));
 }
+
+#[test]
+fn kill_stopped_job() {
+    let Some(mut t) = pty::Term::start() else {
+        eprintln!("no pseudo-terminal: skipped");
+        return;
+    };
+    t.send("sleep 50\n");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    t.send("\x1a");
+    assert!(t.expect("Stopped"), "{}", t.seen);
+    // As bash: a stopped job signalled is shown again once the command
+    // is done (on the shell's own standard error), still stopped.
+    line(&mut t, "kill -STOP %1 2>/dev/null; echo after");
+    assert!(
+        t.expect("\n[1]+  Stopped                    sleep 50\nafter\n"),
+        "{}",
+        t.seen
+    );
+    // Continued, it is a background job.
+    line(&mut t, "kill -CONT %1; jobs");
+    assert!(
+        t.expect("[1]+  Running                    sleep 50 &\n"),
+        "{}",
+        t.seen
+    );
+    line(&mut t, "kill -STOP %1");
+    line(&mut t, "jobs %1");
+    assert!(
+        t.expect("[1]+  Stopped                    sleep 50\n"),
+        "{}",
+        t.seen
+    );
+    // `wait` does not wait for a stopped job: it warns.
+    line(&mut t, "wait %1; echo st=$?");
+    assert!(
+        t.expect("warning: wait_for_job: job 1 is stopped\nst=147\n"),
+        "{}",
+        t.seen
+    );
+    line(&mut t, "wait; echo st=$?");
+    assert!(t.expect("wait: warning: job 1["), "{}", t.seen);
+    assert!(t.expect("] stopped\nst=0\n"), "{}", t.seen);
+    // In a pipeline, the parent's jobs cannot be killed.
+    line(&mut t, "kill %1 | cat");
+    assert!(t.expect("kill: %1: no such job\n"), "{}", t.seen);
+    line(&mut t, "kill -9 %1");
+    t.send("exit\n");
+}

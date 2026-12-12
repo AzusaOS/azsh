@@ -482,8 +482,22 @@ pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
     if args.is_empty() {
         // Every running job, and children that are not jobs (process
-        // substitutions); stopped jobs are not waited for.
-        let r = sh.wait_until(true, |sh| {
+        // substitutions); stopped jobs are not waited for (with job
+        // control, as bash, which says so).
+        let mut stopped = false;
+        if untraced {
+            for j in &sh.jobs.jobs {
+                if matches!(j.state(), JobState::Stopped(_)) {
+                    sh.error(format!(
+                        "wait: warning: job {}[{}] stopped",
+                        j.id,
+                        j.leader()
+                    ));
+                    stopped = true;
+                }
+            }
+        }
+        let r = sh.wait_until(!stopped, |sh| {
             sh.jobs.jobs.iter().all(|j| j.state() != JobState::Running)
         });
         sh.forget_done();
@@ -525,6 +539,14 @@ pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 }
             }
         };
+        if untraced
+            && pid.is_none()
+            && let Some(JobState::Stopped(s)) = sh.jobs.get(id).map(|j| j.state())
+        {
+            sh.error(format!("warning: wait_for_job: job {id} is stopped"));
+            status = 128 + s;
+            continue;
+        }
         match sh.wait_job(id, untraced) {
             Waited::Interrupted(n) => return Ok(n),
             Waited::Status(st) => {
@@ -738,10 +760,19 @@ pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     sh.update_jobs();
     let mut status = 0;
+    // Stopped jobs signalled: shown again, as bash does.
+    let mut renotify: Vec<usize> = Vec::new();
     for arg in args {
         let text = String::from_utf8_lossy(arg).into_owned();
         if text.starts_with('%') {
-            let Some(id) = sh.find_job("kill", arg) else {
+            // In a pipeline, the parent's jobs are listed, not killed.
+            let inherited = sh.jobs_inherited && !sh.in_comsub;
+            let Some(id) = (if inherited {
+                sh.error(format!("kill: {text}: no such job"));
+                None
+            } else {
+                sh.find_job("kill", arg)
+            }) else {
                 status = 1;
                 continue;
             };
@@ -752,6 +783,20 @@ pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 status = 1;
             } else if stopped && (signal == sig::SIGTERM || signal == sig::SIGHUP) {
                 let _ = job.signal(sig::SIGCONT);
+            }
+            if stopped && signal == sig::SIGCONT {
+                // Continued: a running background job now (without waiting
+                // to hear it from the system, as bash).
+                if let Some(j) = sh.jobs.get_mut(id) {
+                    j.background = true;
+                    for p in &mut j.procs {
+                        if matches!(p.state, ProcState::Stopped(_)) {
+                            p.state = ProcState::Running;
+                        }
+                    }
+                }
+            } else if stopped && !renotify.contains(&id) {
+                renotify.push(id);
             }
             continue;
         }
@@ -771,6 +816,9 @@ pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             sh.error(format!("kill: ({pid}) - {}", sys::strerror(e)));
             status = 1;
         }
+    }
+    if sh.reports_jobs() {
+        sh.job_notes.extend(renotify);
     }
     Ok(status)
 }
