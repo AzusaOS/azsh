@@ -34,6 +34,7 @@ impl Shell {
             }
             Ok(None) => {
                 self.enter_child();
+                self.trace_level += 1;
                 // Other substitutions' ends are not for this one: keeping
                 // them would hold their pipes open.
                 for (fd, _) in self.procsubs.drain(..) {

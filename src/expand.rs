@@ -913,6 +913,7 @@ impl Shell {
             }
             Ok(None) => {
                 self.enter_child();
+                self.trace_level += 1;
                 sys::close(r);
                 let _ = sys::dup2(w, 1);
                 sys::close(w);

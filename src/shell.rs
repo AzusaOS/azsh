@@ -190,6 +190,10 @@ pub struct Shell {
     /// Command substitutions run so far: an assignment-only command's
     /// status is that of the last one it ran, if any.
     pub(crate) substs_run: u64,
+    /// `eval`, `.` and command or process substitutions this command
+    /// runs in: `set -x` repeats the first character of `PS4` as many
+    /// more times.
+    pub(crate) trace_level: usize,
 }
 
 /// Bytes of a value, for messages.
@@ -263,6 +267,7 @@ impl Shell {
             edit: crate::edit::EditState::default(),
             specials: Default::default(),
             substs_run: 0,
+            trace_level: 0,
             misc: Default::default(),
             debug_done: false,
             bash_command: String::new(),
@@ -1089,6 +1094,11 @@ impl Shell {
                 let mut status = 0;
                 self.loop_depth += 1;
                 let mut r = Ok(0);
+                let head = if self.opts.xtrace {
+                    loop_head(b"for", var, words.as_deref())
+                } else {
+                    Vec::new()
+                };
                 for item in items {
                     self.set_lineno(*line);
                     match self.before_command(|b| {
@@ -1102,6 +1112,7 @@ impl Shell {
                             break;
                         }
                     }
+                    self.trace_text(&head);
                     if let Err(f) = self.set_var(var, item) {
                         // A read-only variable: POSIX mode ends the shell.
                         r = Err(match f {
@@ -1136,6 +1147,10 @@ impl Shell {
                 self.set_lineno(*line);
                 if !self.before_command(|b| b.push_str(&crate::print::case_head(word)))? {
                     return Ok(0);
+                }
+                if self.opts.xtrace {
+                    let head = format!("case {} in", crate::print::word(word));
+                    self.trace_text(head.as_bytes());
                 }
                 let subject = self.expand_string(word)?;
                 let mut i = 0;
@@ -1185,6 +1200,12 @@ impl Shell {
                     return Ok(0);
                 }
                 let text = self.expand_string(expr)?;
+                if self.opts.xtrace {
+                    let mut t = b"(( ".to_vec();
+                    t.extend_from_slice(&text);
+                    t.extend_from_slice(b" ))");
+                    self.trace_text(&t);
+                }
                 match self.arith(&text) {
                     Ok(v) => Ok((v == 0) as i32),
                     Err(e) => {
@@ -1211,6 +1232,9 @@ impl Shell {
                     Some(ws) => self.expand_words(ws)?,
                     None => self.positional.clone(),
                 };
+                if self.opts.xtrace {
+                    self.trace_text(&loop_head(b"select", var, words.as_deref()));
+                }
                 let head = crate::print::for_head("select", var, words.as_deref());
                 self.run_select(var, &items, body, (&head, *line))
             }
@@ -1256,7 +1280,14 @@ impl Shell {
         }
         let text = self.expand_string(w)?;
         if text.trim_ascii().is_empty() {
+            self.trace_text(b"(( 1 ))");
             return Ok(1);
+        }
+        if self.opts.xtrace {
+            let mut t = b"(( ".to_vec();
+            t.extend_from_slice(text.trim_ascii_start());
+            t.extend_from_slice(b" ))");
+            self.trace_text(&t);
         }
         self.arith(&text).map_err(|e| {
             self.error(format!("((: {}: {e}", lossy(text.trim_ascii_start())));
@@ -1622,8 +1653,39 @@ impl Shell {
         Ok(kept)
     }
 
-    fn trace(&self, assigns: &[(Vec<u8>, Vec<u8>)], argv: &[Vec<u8>]) {
-        let mut line = self.vars.get(b"PS4").unwrap_or(b"+ ").to_vec();
+    /// `PS4` expanded, its first character repeated for each level of
+    /// `eval`, `.` or substitution, as `set -x` prints it.
+    pub(crate) fn ps4(&mut self) -> Vec<u8> {
+        if self.vars.get(b"PS4").is_none() {
+            return Vec::new();
+        }
+        // Expanding PS4 is not traced itself.
+        let xtrace = std::mem::replace(&mut self.opts.xtrace, false);
+        let mut p = self.prompt(b"PS4");
+        p.retain(|&c| c != 1 && c != 2);
+        self.opts.xtrace = xtrace;
+        if let Some(&c) = p.first() {
+            for _ in 0..self.trace_level {
+                p.insert(0, c);
+            }
+        }
+        p
+    }
+
+    /// Under `set -x`, writes `PS4` and `text` (a compound command's
+    /// head: `for i in ...`, `(( ... ))`, `[[ ... ]]`).
+    pub(crate) fn trace_text(&mut self, text: &[u8]) {
+        if !self.opts.xtrace {
+            return;
+        }
+        let mut line = self.ps4();
+        line.extend_from_slice(text);
+        line.push(b'\n');
+        let _ = sys::write_all(2, &line);
+    }
+
+    fn trace(&mut self, assigns: &[(Vec<u8>, Vec<u8>)], argv: &[Vec<u8>]) {
+        let mut line = self.ps4();
         for (k, v) in assigns {
             line.extend_from_slice(k);
             line.push(b'=');
@@ -1645,6 +1707,12 @@ impl Shell {
         // `$?` still reads the previous status until one runs.
         let substs = self.substs_run;
         for a in &cmd.assigns {
+            // `PS4` as it was before the assignment (`PS4=...` itself).
+            let ps4 = if self.opts.xtrace {
+                self.ps4()
+            } else {
+                Vec::new()
+            };
             let shown = match self.run_assignment(a) {
                 Ok(v) => v,
                 // A failed assignment (read-only variable...) abandons
@@ -1653,7 +1721,7 @@ impl Shell {
                 Err(f) => return Err(f),
             };
             if self.opts.xtrace {
-                let mut line = self.vars.get(b"PS4").unwrap_or(b"+ ").to_vec();
+                let mut line = ps4;
                 line.extend_from_slice(&shown);
                 line.push(b'\n');
                 let _ = sys::write_all(2, &line);
@@ -2126,6 +2194,7 @@ impl Shell {
         let old_pos = args.map(|a| std::mem::replace(&mut self.positional, a));
         self.push_source_frame(path);
         self.source_depth += 1;
+        self.trace_level += 1;
         let old_input = self.specials.input_name.take();
         let r = self.run_source(&src);
         self.specials.input_name = old_input;
@@ -2141,6 +2210,7 @@ impl Shell {
             (r, _) => r,
         };
         self.source_depth -= 1;
+        self.trace_level -= 1;
         self.pop_frame();
         if pushed {
             self.pop_bash_argv();
@@ -2269,12 +2339,33 @@ fn read_line(fd: i32, buf: &mut Vec<u8>) -> bool {
     }
 }
 
+/// `for name in words` as `set -x` shows it: the words as written.
+fn loop_head(kw: &[u8], var: &[u8], words: Option<&[Word]>) -> Vec<u8> {
+    let mut t = kw.to_vec();
+    t.push(b' ');
+    t.extend_from_slice(var);
+    t.extend_from_slice(b" in");
+    match words {
+        Some(ws) => {
+            for w in ws {
+                t.push(b' ');
+                t.extend_from_slice(crate::print::word(w).as_bytes());
+            }
+        }
+        None => t.extend_from_slice(b" \"$@\""),
+    }
+    t
+}
+
 pub(crate) fn quote_for_trace(s: &[u8]) -> Vec<u8> {
     if !s.is_empty()
         && s.iter()
             .all(|&c| c.is_ascii_alphanumeric() || b"-_./=:,+@%".contains(&c))
     {
         return s.to_vec();
+    }
+    if s.iter().any(|&c| c < b' ' || c == 0x7f) {
+        return crate::params::ansi_c_quote(s);
     }
     let mut out = vec![b'\''];
     for &c in s {

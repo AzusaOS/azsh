@@ -250,7 +250,10 @@ fn continue_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 fn eval(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let src = a[1..].join(&b' ');
     let line = sh.specials.lineno;
-    sh.run_source_as(&src, b"eval", line)
+    sh.trace_level += 1;
+    let r = sh.run_source_as(&src, b"eval", line);
+    sh.trace_level -= 1;
+    r
 }
 
 fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {

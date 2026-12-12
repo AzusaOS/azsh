@@ -1,0 +1,37 @@
++ x=5
++ y=(a b)
++ echo 5 'it'\''s' $'tab\there' ''
+5 it's tab	here 
++ f arg
++ echo 'in f'
++ for i in "$@"
++ :
++ for i in "$@"
++ :
++ for i in a "b c"
++ :
++ for i in a "b c"
++ :
++ (( i = 0 ))
++ (( i < 1 ))
++ :
++ (( i++ ))
++ (( i < 1 ))
++ ((  5 + 1  ))
++ [[ 5 == 5 ]]
++ [[ -n a b ]]
++ [[ -z '' ]]
++ [[ a b == a* ]]
++ [[ x = \* ]]
++ [[ a =~ ^a$ ]]
++ case "$x y" in
++++ echo nested
+++ echo sub nested
++ v='sub nested'
++ eval 'echo evaluated >/dev/null'
+++ echo evaluated
++ PS4='+${LINENO}: '
++18: echo with-lineno
+with-lineno
++19: set +x
+[exit 0]

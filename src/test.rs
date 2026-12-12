@@ -377,6 +377,7 @@ impl C<'_> {
                         return Ok(false);
                     }
                     let a = sh.expand_string(arg)?;
+                    trace_cond(sh, &[&op, &a]);
                     return Ok(unary_shell(sh, &op, &a).unwrap_or(false));
                 }
                 // Binary operator?
@@ -395,6 +396,7 @@ impl C<'_> {
                     return match op.as_slice() {
                         b"==" | b"=" | b"!=" => {
                             let pat = sh.expand_pattern(rhs)?;
+                            trace_cond(sh, &[&lhs, &op, &pat]);
                             // [[ ]] always has extended patterns.
                             let opts = glob::MatchOpts {
                                 extglob: true,
@@ -404,11 +406,18 @@ impl C<'_> {
                             let m = glob::matches_with(&pat, &lhs, opts);
                             Ok(if op == b"!=" { !m } else { m })
                         }
-                        b"=~" => regex_match(sh, &lhs, rhs),
+                        b"=~" => {
+                            if sh.opts.xtrace {
+                                let r = sh.expand_string(rhs)?;
+                                trace_cond(sh, &[&lhs, &op, &r]);
+                            }
+                            regex_match(sh, &lhs, rhs)
+                        }
                         // Operands of the integer comparisons are
                         // arithmetic expressions in `[[ ]]`.
                         b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
                             let r = sh.expand_string(rhs)?;
+                            trace_cond(sh, &[&lhs, &op, &r]);
                             let num = |sh: &mut Shell, t: &[u8]| {
                                 sh.arith(t).map_err(|e| {
                                     sh.error(format!("[[: {}: {e}", lossy(t)));
@@ -427,6 +436,7 @@ impl C<'_> {
                         }
                         _ => {
                             let r = sh.expand_string(rhs)?;
+                            trace_cond(sh, &[&lhs, &op, &r]);
                             binary(&lhs, &op, &r).map_err(|e| syntax(sh, &e))
                         }
                     };
@@ -434,7 +444,9 @@ impl C<'_> {
                 if !eval {
                     return Ok(false);
                 }
-                Ok(!sh.expand_string(w)?.is_empty())
+                let v = sh.expand_string(w)?;
+                trace_cond(sh, &[b"-n", &v]);
+                Ok(!v.is_empty())
             }
             _ => Err(syntax(sh, "expression expected")),
         }
@@ -495,6 +507,21 @@ fn regex_match(sh: &mut Shell, lhs: &[u8], rhs: &Word) -> Result<bool, Flow> {
 }
 
 /// Runs a `[[ ]]` expression.
+/// Under `set -x`, one test of `[[ ]]` as bash shows it: `[[ a == b ]]`,
+/// an empty operand as `''`.
+fn trace_cond(sh: &mut Shell, parts: &[&[u8]]) {
+    if !sh.opts.xtrace {
+        return;
+    }
+    let mut t = b"[[".to_vec();
+    for p in parts {
+        t.push(b' ');
+        t.extend_from_slice(if p.is_empty() { b"''" } else { p });
+    }
+    t.extend_from_slice(b" ]]");
+    sh.trace_text(&t);
+}
+
 pub fn cond(sh: &mut Shell, toks: &[CondToken]) -> Exec {
     let mut c = C { toks, i: 0 };
     let v = match c.or(sh, true) {
