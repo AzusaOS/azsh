@@ -1,0 +1,13 @@
+1
+printf_order.sh: line 3: printf: x: invalid number
+0
+2
+printf_order.sh: line 4: printf: b: invalid number
+a 0
+printf_order.sh: line 4: printf: d: invalid number
+c 0
+printf_order.sh: line 5: printf: x: invalid number
+1|2|0|3|
+printf_order.sh: line 6: printf: write error: Bad file descriptor
+[1]
+[exit 0]

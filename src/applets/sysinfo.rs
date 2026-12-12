@@ -11,6 +11,7 @@ use crate::sys;
 /// printf`...).
 fn builtin(argv: &[Vec<u8>], f: Builtin) -> i32 {
     let mut sh = Shell::new(argv[0].clone(), true);
+    sh.bare_errors = true;
     for e in environ() {
         if let Some(i) = e.iter().position(|&b| b == b'=') {
             let _ = sh.vars.set(&e[..i], &e[i + 1..]);
@@ -53,43 +54,65 @@ pub fn false_(_: &[Vec<u8>]) -> i32 {
     1
 }
 
-/// `env [-i] [-u NAME] [-0] [NAME=VALUE]... [COMMAND [ARG]...]`
+/// `env [-i] [-0] [-u NAME]... [-C DIR] [-S STRING] [NAME=VALUE]... [COMMAND [ARG]...]`
 pub fn env(argv: &[Vec<u8>]) -> i32 {
+    use super::HasArg::{No, Yes};
+    const LONG: &[super::LongOpt] = &[
+        ("ignore-environment", b'i', No),
+        ("null", b'0', No),
+        ("unset", b'u', Yes),
+        ("chdir", b'C', Yes),
+        ("split-string", b'S', Yes),
+        ("debug", b'v', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, mut ops)) = super::getopt("env", argv, "i0u:C:S:v", LONG, true) else {
+        return 125;
+    };
+    // A lone `-` is `-i`.
+    let dash_i = ops.first().is_some_and(|o| o == b"-");
+    if dash_i {
+        ops.remove(0);
+    }
     let mut env = environ();
     let mut nul = false;
-    let mut i = 1;
-    while let Some(a) = argv.get(i) {
-        match a.as_slice() {
-            b"-i" | b"-" | b"--ignore-environment" => env.clear(),
-            b"-0" | b"--null" => nul = true,
-            b"-u" | b"--unset" => {
-                i += 1;
-                let Some(n) = argv.get(i) else {
-                    err("env", "option requires an argument -- 'u'");
-                    return 125;
-                };
-                env.retain(|e| !(e.starts_with(n) && e.get(n.len()) == Some(&b'=')));
-            }
-            b"--" => {
-                i += 1;
-                break;
-            }
-            o if o.starts_with(b"-u") => {
-                let n = &o[2..];
-                env.retain(|e| !(e.starts_with(n) && e.get(n.len()) == Some(&b'=')));
-            }
-            o if o.starts_with(b"-") && o.len() > 1 => {
-                err(
-                    "env",
-                    format!("invalid option -- '{}'", String::from_utf8_lossy(&o[1..2])),
-                );
-                return 125;
-            }
-            _ => break,
-        }
-        i += 1;
+    let mut dir = None;
+    let mut split: Vec<Vec<u8>> = Vec::new();
+    if dash_i {
+        env.clear();
     }
-    while let Some(a) = argv.get(i) {
+    for (c, v) in &opts {
+        let v = v.clone().unwrap_or_default();
+        match c {
+            b'h' => {
+                return super::help("env", "[OPTION]... [-] [NAME=VALUE]... [COMMAND [ARG]...]");
+            }
+            b'V' => return super::version("env"),
+            b'i' => env.clear(),
+            b'0' => nul = true,
+            b'u' => {
+                if v.is_empty() || v.contains(&b'=') {
+                    err(
+                        "env",
+                        format!("cannot unset {}: Invalid argument", super::quote(&v)),
+                    );
+                    return 125;
+                }
+                env.retain(|e| !(e.starts_with(&v) && e.get(v.len()) == Some(&b'=')));
+            }
+            b'C' => dir = Some(v),
+            b'S' => split.extend(
+                v.split(|b| b.is_ascii_whitespace())
+                    .filter(|w| !w.is_empty())
+                    .map(<[u8]>::to_vec),
+            ),
+            _ => {}
+        }
+    }
+    let mut ops: Vec<Vec<u8>> = split.into_iter().chain(ops).collect();
+    let mut i = 0;
+    while let Some(a) = ops.get(i) {
         let Some(eq) = a.iter().position(|&b| b == b'=') else {
             break;
         };
@@ -98,7 +121,13 @@ pub fn env(argv: &[Vec<u8>]) -> i32 {
         env.push(a.clone());
         i += 1;
     }
-    if i >= argv.len() {
+    let cmd = ops.split_off(i);
+    if cmd.is_empty() {
+        if dir.is_some() {
+            err("env", "must specify command with --chdir (-C)");
+            super::usage_hint("env");
+            return 125;
+        }
         let mut out = Vec::new();
         for e in &env {
             out.extend_from_slice(e);
@@ -106,7 +135,31 @@ pub fn env(argv: &[Vec<u8>]) -> i32 {
         }
         return i32::from(sys::write_all(1, &out).is_err());
     }
-    spawn("env", &argv[i..], &env)
+    if nul {
+        err("env", "cannot specify --null (-0) with command");
+        super::usage_hint("env");
+        return 125;
+    }
+    if let Some(d) = dir {
+        let old = sys::getcwd().ok();
+        if let Err(e) = sys::chdir(&d) {
+            err(
+                "env",
+                format!(
+                    "cannot change directory to {}: {}",
+                    super::qf(&d),
+                    sys::strerror(e)
+                ),
+            );
+            return 125;
+        }
+        let r = spawn("env", &cmd, &env);
+        if let Some(o) = old {
+            let _ = sys::chdir(&o);
+        }
+        return r;
+    }
+    spawn("env", &cmd, &env)
 }
 
 /// `pwd [-L|-P]`

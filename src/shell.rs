@@ -144,6 +144,9 @@ pub struct Shell {
     pub pipestatus: Vec<i32>,
     /// The terminal, with job control; -1 without.
     pub tty_fd: i32,
+    /// Error messages without the `name: line N: ` prefix (a builtin run
+    /// as a fallback applet, which reports as the utility would).
+    pub bare_errors: bool,
     /// The process group of the shell, with job control.
     pub shell_pgid: u32,
     /// The process group the shell started in, given the terminal back
@@ -279,6 +282,7 @@ impl Shell {
             traps: crate::trap::Traps::new(),
             pipestatus: vec![0],
             tty_fd: -1,
+            bare_errors: false,
             shell_pgid: pid,
             orig_pgid: 0,
             shell_tmodes: None,
@@ -328,6 +332,9 @@ impl Shell {
 
     /// What error messages start with: `name: line N: `, or `name: `.
     pub fn error_prefix(&self) -> Vec<u8> {
+        if self.bare_errors {
+            return Vec::new();
+        }
         let mut p = self.error_name().to_vec();
         let line = self.specials.lineno;
         // Bash says `line 0` too, before any command.

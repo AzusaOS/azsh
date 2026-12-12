@@ -128,41 +128,71 @@ fn getenv(name: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Where command `name` is: itself when it has a `/`, else found in
-/// `$PATH` (`@/` entries through apkg).
+/// `$PATH` (`@/` entries through apkg). With `PATH` unset, `@/bin:@/sbin`
+/// and then the system's `/bin:/usr/bin` (what `execvp` would use) are
+/// searched.
 fn which_path(name: &[u8]) -> Option<Vec<u8>> {
+    which_in(name, getenv(b"PATH"))
+}
+
+/// [`which_path`] with `path` as `PATH`.
+fn which_in(name: &[u8], path: Option<Vec<u8>>) -> Option<Vec<u8>> {
     if name.contains(&b'/') {
-        return sys::is_executable(name).then(|| name.to_vec());
+        return oscall::fs::metadata(name).is_ok().then(|| name.to_vec());
     }
-    let path = getenv(b"PATH").unwrap_or_else(|| crate::path::DEFAULT_PATH.to_vec());
-    crate::path::Resolver::new(getenv(b"HOME")).search(name, &path)
+    let mut resolver = crate::path::Resolver::new(getenv(b"HOME"));
+    match path {
+        Some(path) => resolver.search(name, &path),
+        None => resolver
+            .search(name, crate::path::DEFAULT_PATH)
+            .or_else(|| resolver.search(name, b"/bin:/usr/bin")),
+    }
+}
+
+/// For a command found nowhere: `sh` (and `bash`) are azsh itself.
+fn self_as_shell(name: &[u8]) -> Option<Vec<u8>> {
+    if name != b"sh" && name != b"bash" {
+        return None;
+    }
+    let exe = oscall::fs::read_link_vec("/proc/self/exe").ok()?;
+    sys::is_executable(&exe).then_some(exe)
 }
 
 /// Runs a command with `env` and waits for it: a program from `$PATH`,
 /// else an applet. Returns its status (127: not found, 126: not
 /// executable).
 fn spawn(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>]) -> i32 {
-    let Some(path) = which_path(&argv[0]) else {
-        if let Some(applet) = find(&argv[0]) {
-            return run_with_env(applet, argv, env.to_vec());
-        }
+    let path = env
+        .iter()
+        .find_map(|e| e.strip_prefix(b"PATH=").map(<[u8]>::to_vec));
+    let found = which_in(&argv[0], path);
+    if found.is_none()
+        && let Some(applet) = find(&argv[0])
+    {
+        return run_with_env(applet, argv, env.to_vec());
+    }
+    let Some(path) = found.or_else(|| self_as_shell(&argv[0])) else {
         err(
             who,
             format!(
-                "'{}': {}",
-                String::from_utf8_lossy(&argv[0]),
+                "{}: {}",
+                quote(&argv[0]),
                 sys::strerror(sys::Error::from_raw_os_error(2))
             ),
         );
         return 127;
     };
-    let envz: Vec<Vec<u8>> = env
-        .iter()
-        .map(|e| {
-            let mut e = e.clone();
-            e.push(0);
-            e
-        })
-        .collect();
+    let nul = |v: &[Vec<u8>]| -> Vec<Vec<u8>> {
+        v.iter()
+            .map(|e| {
+                let mut e = e.clone();
+                e.push(0);
+                e
+            })
+            .collect()
+    };
+    let envz = nul(env);
+    let argvz = nul(argv);
     match sys::fork() {
         Ok(None) => {
             for s in [
@@ -175,15 +205,8 @@ fn spawn(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>]) -> i32 {
             ] {
                 sys::default_signal(s);
             }
-            let e = sys::execve(&path, argv, &envz);
-            err(
-                who,
-                format!(
-                    "'{}': {}",
-                    String::from_utf8_lossy(&argv[0]),
-                    sys::strerror(e)
-                ),
-            );
+            let e = sys::execve(&path, &argvz, &envz);
+            err(who, format!("{}: {}", quote(&argv[0]), sys::strerror(e)));
             sys::exit(if e.raw_os_error() == 2 { 127 } else { 126 })
         }
         Ok(Some(pid)) => loop {

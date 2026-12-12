@@ -460,3 +460,12 @@ fn file_ops_gnu_messages() {
         "chmod: cannot access 'nonex': No such file or directory\nchmod: missing operand after '644'\nTry 'chmod --help' for more information.\nmode of 'f' changed from 0644 (rw-r--r--) to 0600 (rw-------)\nmode of 'f' changed from 0600 (rw-------) to 0644 (rw-r--r--)\ndrwx------\ndrwx------\n444\nchmod: invalid mode: '999'\nTry 'chmod --help' for more information.\n1\n",
     );
 }
+
+#[test]
+fn env_options_and_lookup() {
+    check(
+        "",
+        "(env -i A=1 B=2; env - A=1; env -u; env -i C=3 -u C; env -0 -i A=1 | tr \"\\0\" \"#\"; echo; env -C / pwd; env -i nosuch; echo $?; touch ne; env ./ne; echo $?; env -i sh -c \"echo ok \\$#\" x y) 2>&1",
+        "A=1\nB=2\nA=1\nenv: option requires an argument -- 'u'\nTry 'env --help' for more information.\nenv: '-u': No such file or directory\nA=1#\n/\nenv: 'nosuch': No such file or directory\n127\nenv: './ne': Permission denied\n126\nok 1\n",
+    );
+}
