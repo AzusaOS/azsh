@@ -246,6 +246,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     sh.opts.interactive = startup.interactive;
     sh.specials.interactive_shell = startup.interactive;
     sh.shopt.expand_aliases = sh.opts.interactive;
+    if sh.opts.interactive {
+        sh.set_default_prompts();
+    }
     sh.shopt.login_shell = startup.login;
     for o in set_opts {
         if !start_option(&mut sh, o) {

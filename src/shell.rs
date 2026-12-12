@@ -214,16 +214,12 @@ impl Shell {
         }
         for (k, v) in [
             (&b"IFS"[..], &b" \t\n"[..]),
-            (b"PS2", b"> "),
             (b"PS4", b"+ "),
             (b"OPTIND", b"1"),
         ] {
             if vars.get(k).is_none() {
                 let _ = vars.set(k, v);
             }
-        }
-        if vars.get(b"PS1").is_none() {
-            let _ = vars.set(b"PS1", &b"\\w \\$ "[..]);
         }
         if let Ok(cwd) = sys::getcwd() {
             let _ = vars.set(b"PWD", cwd);
@@ -360,6 +356,16 @@ impl Shell {
         self.vars
             .get(b"IFS")
             .map_or_else(|| b" \t\n".to_vec(), <[u8]>::to_vec)
+    }
+
+    /// Gives `PS1` and `PS2` their defaults when unset. Only an
+    /// interactive shell has them: scripts test `$PS1` to tell.
+    pub fn set_default_prompts(&mut self) {
+        for (k, v) in [(&b"PS1"[..], &b"\\w \\$ "[..]), (b"PS2", b"> ")] {
+            if self.vars.get(k).is_none() {
+                let _ = self.vars.set(k, v);
+            }
+        }
     }
 
     // ---- running source text -------------------------------------------------

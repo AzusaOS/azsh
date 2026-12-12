@@ -1,0 +1,7 @@
+PS1 unset: not interactive
+PS2=unset PS4=+ 
+not interactive ($- has no i)
+not a login shell
+hashall on
+IFS=$' \t\n' OPTIND=1
+[exit 0]
