@@ -619,6 +619,11 @@ impl Shell {
 
     fn run_list(&mut self, prog: &Program) -> Exec {
         for item in prog {
+            // `set -n` takes effect at once (`set -n; echo hi` runs no
+            // echo); interactive shells ignore it.
+            if self.opts.noexec && !self.specials.interactive_shell {
+                return Ok(self.status);
+            }
             self.run_pending_traps()?;
             if self.opts.notify {
                 self.notify_now();
