@@ -661,6 +661,10 @@ impl Printer {
                 self.raw(if *at { "@}" } else { "*}" });
                 return;
             }
+            ParamOp::Bad(text) => {
+                self.raw(&String::from_utf8_lossy(text));
+                return;
+            }
             ParamOp::Keys => {
                 self.raw("${!");
                 self.raw(&name);

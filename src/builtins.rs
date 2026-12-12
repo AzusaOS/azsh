@@ -211,7 +211,7 @@ fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 fn return_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.func_depth == 0 && sh.source_depth == 0 {
         sh.error("return: can only `return' from a function or sourced script");
-        return Ok(1);
+        return Ok(2);
     }
     let status = sh.status;
     let n = num_arg(sh, "return", a.get(1), status as i64)?;

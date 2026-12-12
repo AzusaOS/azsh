@@ -85,7 +85,8 @@ fn parameter_expansion() {
     assert_eq!(out("w=1; echo ${w:+alt} [${none:+alt}]"), "alt []\n");
     let (_, e, s) = run("echo ${q:?missing}; echo no");
     assert!(e.contains("q: missing"));
-    assert_eq!(s, 1);
+    // As bash: such an error ends a `-c` shell with 127.
+    assert_eq!(s, 127);
 }
 
 #[test]

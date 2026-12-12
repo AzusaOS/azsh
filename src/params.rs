@@ -419,8 +419,9 @@ impl Shell {
         match self.arith(text) {
             Ok(v) => Ok(v),
             Err(e) => {
-                self.error(format!("{}: {e}", lossy(text.trim_ascii())));
-                Err(Flow::Error(1))
+                self.error(format!("{}: {e}", lossy(text.trim_ascii_start())));
+                // As bash: this one also abandons an `eval` or `-c` text.
+                Err(self.discard(true))
             }
         }
     }
@@ -463,8 +464,8 @@ impl Shell {
             let mut v = match self.arith(&value) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.error(format!("{}: {e}", lossy(value.trim_ascii())));
-                    return Err(Flow::Error(1));
+                    self.error(format!("{}: {e}", lossy(value.trim_ascii_start())));
+                    return Err(self.discard(true));
                 }
             };
             if let Some(c) = cur {

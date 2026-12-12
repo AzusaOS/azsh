@@ -127,6 +127,9 @@ pub enum ParamOp {
     Names(bool),
     /// `${!name[@]}`, `${!name[*]}`: the keys of an array
     Keys,
+    /// A `${...}` that is not a valid expansion: its whole text. As in
+    /// bash, it is an error when expanded, not when parsed.
+    Bad(Vec<u8>),
 }
 
 /// An assignment: `name=value`, `name[sub]=value`, `name+=value`,

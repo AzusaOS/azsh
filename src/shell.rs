@@ -50,6 +50,9 @@ pub enum TextKind {
 /// What running something gives: a status, or a change of flow.
 pub type Exec = Result<i32, Flow>;
 
+/// A variable name and a value.
+type NameValue = (Vec<u8>, Vec<u8>);
+
 /// `set -o` options.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
@@ -293,19 +296,17 @@ impl Shell {
     }
 
     /// Abandons the command line being run (see [`Flow::Discard`]).
-    pub fn discard(&mut self, hard: bool) -> Flow {
-        self.status = 1;
+    pub fn discard(&self, hard: bool) -> Flow {
         Flow::Discard(hard)
     }
 
     /// An error that ends a non-interactive shell (`${x?}`, `set -u`):
     /// with status 1, or 127 running `-c` as bash; an interactive shell
     /// only abandons the command line.
-    pub fn fatal(&mut self) -> Flow {
+    pub fn fatal(&self) -> Flow {
         if self.specials.interactive_shell {
             return self.discard(false);
         }
-        self.status = 1;
         Flow::Exit(if self.misc.command_string && !self.is_child {
             127
         } else {
@@ -316,7 +317,7 @@ impl Shell {
     /// An error that abandons the command line, or in POSIX mode ends a
     /// non-interactive shell (an assignment to a read-only variable, an
     /// arithmetic error in `$((...))`).
-    pub fn discard_posix_fatal(&mut self) -> Flow {
+    pub fn discard_posix_fatal(&self) -> Flow {
         if self.opts.posix {
             self.fatal()
         } else {
@@ -389,7 +390,11 @@ impl Shell {
                 Err(e) => {
                     self.syntax_error_in(&e, &parser);
                     self.status = 2;
-                    if kind == TextKind::Nested || self.opts.interactive {
+                    // In POSIX mode, one in `eval` or `.` ends a
+                    // non-interactive shell too.
+                    let ends_shell = kind != TextKind::Nested
+                        || (self.opts.posix && !self.specials.interactive_shell);
+                    if !ends_shell || self.opts.interactive {
                         return Ok(2);
                     }
                     return Err(Flow::Exit(2));
@@ -575,6 +580,9 @@ impl Shell {
             if self.procsubs.len() > mark {
                 self.close_procsubs(mark);
             }
+            if let Err(Flow::Discard(_)) = r {
+                self.status = 1;
+            }
             let (status, errexit_applies) = r?;
             self.status = status;
             self.run_pending_traps()?;
@@ -679,6 +687,7 @@ impl Shell {
                 let status = match self.run_and_or(ao) {
                     Ok((s, _)) => s,
                     Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
+                    Err(Flow::Discard(_)) => 1,
                     Err(_) => self.status,
                 };
                 self.exit_child(status)
@@ -863,6 +872,7 @@ impl Shell {
         match r {
             Ok(s) => s,
             Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
+            Err(Flow::Discard(_)) => 1,
             Err(_) => self.status,
         }
     }
@@ -872,7 +882,7 @@ impl Shell {
     /// Runs one command.
     pub fn run_command(&mut self, cmd: &Command) -> Exec {
         match cmd {
-            Command::Simple(s) => self.run_simple(s, false),
+            Command::Simple(s) => self.run_simple(s, false).or_else(flow_status),
             Command::FuncDef(name, body) => {
                 self.funcs.insert(name.clone(), body.clone());
                 Ok(0)
@@ -884,7 +894,7 @@ impl Shell {
                 };
                 let r = self.run_compound(c);
                 self.restore_redirects(saved);
-                r
+                r.or_else(flow_status)
             }
         }
     }
@@ -907,6 +917,7 @@ impl Shell {
                     let status = match self.run_program(p) {
                         Ok(s) => s,
                         Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
+                        Err(Flow::Discard(_)) => 1,
                         Err(_) => self.status,
                     };
                     self.exit_child(status)
@@ -976,7 +987,11 @@ impl Shell {
                 let mut r = Ok(0);
                 for item in items {
                     if let Err(f) = self.set_var(var, item) {
-                        r = Err(f);
+                        // A read-only variable: POSIX mode ends the shell.
+                        r = Err(match f {
+                            Flow::Error(_) if self.opts.posix => self.fatal(),
+                            f => f,
+                        });
                         break;
                     }
                     match self.run_program(body) {
@@ -1086,7 +1101,7 @@ impl Shell {
             return Ok(1);
         }
         self.arith(&text).map_err(|e| {
-            self.error(format!("((: {}: {e}", lossy(text.trim_ascii())));
+            self.error(format!("((: {}: {e}", lossy(text.trim_ascii_start())));
             Flow::Error(1)
         })
     }
@@ -1247,6 +1262,8 @@ impl Shell {
             self.trace(&assigns, &argv);
         }
         let name = argv[0].as_slice();
+        let special = name == b"exec" || builtins::special_enabled(self, name).is_some();
+        let assigns = self.drop_readonly_assigns(assigns, special)?;
 
         if name == b"exec" {
             return self.run_exec(cmd, &assigns, &argv[1..]);
@@ -1255,6 +1272,9 @@ impl Shell {
             // Assignments before a special builtin stay.
             for (k, v) in &assigns {
                 self.set_var(k, v.clone())?;
+            }
+            if self.opts.posix && !self.specials.interactive_shell {
+                return self.run_special_posix(b, cmd, &argv);
             }
             return self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
         }
@@ -1320,6 +1340,62 @@ impl Shell {
         }
     }
 
+    /// Runs a special builtin in a non-interactive POSIX-mode shell,
+    /// where a redirection or usage error ends the shell, as in bash.
+    fn run_special_posix(
+        &mut self,
+        b: builtins::Builtin,
+        cmd: &SimpleCommand,
+        argv: &[Vec<u8>],
+    ) -> Exec {
+        let saved = match self.apply_redirects(&cmd.redirects, true) {
+            Ok(s) => s,
+            Err(Flow::Error(n)) => return Err(Flow::Exit(n)),
+            Err(f) => return Err(f),
+        };
+        let r = b(self, argv);
+        self.restore_redirects(saved);
+        match r {
+            // A usage error (not the status of what `eval` or `.` ran).
+            Ok(2) if !matches!(argv[0].as_slice(), b"eval" | b"." | b"source") => {
+                Err(Flow::Exit(2))
+            }
+            Err(Flow::Error(n)) => Err(Flow::Exit(n)),
+            r => r,
+        }
+    }
+
+    /// Reports the assignments before a command that are to read-only
+    /// variables, and leaves them out: the command runs all the same, as
+    /// in bash. In POSIX mode, the command line is abandoned instead (the
+    /// shell ends before a special builtin).
+    fn drop_readonly_assigns(
+        &self,
+        mut assigns: Vec<NameValue>,
+        special: bool,
+    ) -> Result<Vec<NameValue>, Flow> {
+        let mut err = false;
+        assigns.retain(|(k, _)| {
+            let ro = self
+                .vars
+                .var(self.vars.resolve(k))
+                .is_some_and(|v| v.readonly);
+            if ro {
+                self.error(format!("{}: readonly variable", lossy(k)));
+                err = true;
+            }
+            !ro
+        });
+        if err && self.opts.posix {
+            return Err(if special {
+                self.fatal()
+            } else {
+                self.discard(false)
+            });
+        }
+        Ok(assigns)
+    }
+
     fn trace(&self, assigns: &[(Vec<u8>, Vec<u8>)], argv: &[Vec<u8>]) {
         let mut line = self.vars.get(b"PS4").unwrap_or(b"+ ").to_vec();
         for (k, v) in assigns {
@@ -1344,7 +1420,10 @@ impl Shell {
         for a in &cmd.assigns {
             let shown = match self.run_assignment(a) {
                 Ok(v) => v,
-                Err(f) => return flow_status(f),
+                // A failed assignment (read-only variable...) abandons
+                // the command line.
+                Err(Flow::Error(_)) => return Err(self.discard_posix_fatal()),
+                Err(f) => return Err(f),
             };
             if self.opts.xtrace {
                 let mut line = self.vars.get(b"PS4").unwrap_or(b"+ ").to_vec();
@@ -1602,6 +1681,9 @@ impl Shell {
             Err(e) => {
                 let e = sys::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0));
                 self.error(format!("{}: {}", lossy(path), sys::strerror(e)));
+                if self.opts.posix && !self.specials.interactive_shell {
+                    return Err(Flow::Exit(1));
+                }
                 return Ok(1);
             }
         };

@@ -47,6 +47,7 @@ impl Shell {
                 let status = match self.run_program(prog) {
                     Ok(s) => s,
                     Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
+                    Err(Flow::Discard(_)) => 1,
                     Err(_) => self.status,
                 };
                 self.exit_child(status)

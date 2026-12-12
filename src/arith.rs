@@ -52,7 +52,7 @@ fn eval_depth(expr: &[u8], env: &mut dyn Env, depth: usize) -> Result<i64, Strin
     p.ws();
     if p.i < p.s.len() {
         return Err(format!(
-            "syntax error in expression (error token is \"{}\")",
+            "arithmetic syntax error in expression (error token is \"{}\")",
             String::from_utf8_lossy(&p.s[p.i..])
         ));
     }
@@ -137,6 +137,7 @@ impl P<'_, '_> {
                 if self.s[self.i..].starts_with(op)
                     && !(op == b"=" && self.s[self.i..].starts_with(b"=="))
                 {
+                    self.last_op = self.i;
                     self.i += op.len();
                     let rhs = self.assign()?;
                     let v = if op == b"=" {
@@ -215,11 +216,14 @@ impl P<'_, '_> {
                     if skip_rhs {
                         self.skip += 1;
                     }
+                    self.ws();
+                    let at = self.i;
                     let rhs = self.binary(level + 1)?;
                     if skip_rhs {
                         self.skip -= 1;
                     }
-                    lhs = binop(op, lhs, rhs, self.skip > 0)?;
+                    lhs =
+                        binop(op, lhs, rhs, self.skip > 0).map_err(|e| self.token_error(e, at))?;
                     continue 'outer;
                 }
             }
@@ -230,10 +234,20 @@ impl P<'_, '_> {
     fn power(&mut self) -> Result<i64, String> {
         let base = self.unary()?;
         if self.eat(b"**") {
+            self.ws();
+            let at = self.i;
             let exp = self.power()?;
-            return binop(b"**", base, exp, self.skip > 0);
+            return binop(b"**", base, exp, self.skip > 0).map_err(|e| self.token_error(e, at));
         }
         Ok(base)
+    }
+
+    /// `msg (error token is "...")`, the token starting at `at`.
+    fn token_error(&self, msg: String, at: usize) -> String {
+        format!(
+            "{msg} (error token is \"{}\")",
+            String::from_utf8_lossy(&self.s[at.min(self.s.len())..])
+        )
     }
 
     fn unary(&mut self) -> Result<i64, String> {
@@ -336,7 +350,7 @@ impl P<'_, '_> {
         self.ws();
         let Some(&c) = self.s.get(self.i) else {
             return Err(format!(
-                "syntax error: operand expected (error token is \"{}\")",
+                "arithmetic syntax error: operand expected (error token is \"{}\")",
                 String::from_utf8_lossy(&self.s[self.last_op.min(self.s.len())..])
             ));
         };
@@ -358,7 +372,7 @@ impl P<'_, '_> {
         let tok = &self.s[start..self.i];
         if tok.is_empty() {
             return Err(format!(
-                "syntax error: operand expected (error token is \"{}\")",
+                "arithmetic syntax error: operand expected (error token is \"{}\")",
                 String::from_utf8_lossy(&self.s[start..])
             ));
         }

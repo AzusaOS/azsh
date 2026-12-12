@@ -310,6 +310,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         let status = match sh.run_text(&src, shell::TextKind::Script, 1) {
             Ok(s) => s,
             Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
+            Err(Flow::Discard(_)) => 1,
             Err(_) => sh.status,
         };
         return sh.finish(status);
@@ -322,6 +323,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         let status = match sh.run_text(&cmd, shell::TextKind::CommandString, 1) {
             Ok(s) => s,
             Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
+            Err(Flow::Discard(_)) => 1,
             Err(_) => sh.status,
         };
         return sh.finish(status);

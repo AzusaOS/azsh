@@ -1582,8 +1582,12 @@ impl<'a> Parser<'a> {
                 Ok(Some(WordPart::CmdSub(prog)))
             }
             b'{' => {
+                let start = self.pos - 1;
                 self.pos += 1;
-                self.parse_braced_param().map(Some)
+                match self.parse_braced_param() {
+                    Err(e) if e.msg == "bad substitution" => self.bad_substitution(start, e),
+                    r => r.map(Some),
+                }
             }
             b'[' => {
                 // `$[expr]`: the old form of `$((expr))`.
@@ -1647,6 +1651,27 @@ impl<'a> Parser<'a> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// A `${...}` starting at `start` that is not a valid expansion: up
+    /// to its closing `}`, kept as text to report when expanded, as bash
+    /// does. `e` when there is no closing `}`.
+    fn bad_substitution(&mut self, start: usize, e: ParseError) -> R<Option<WordPart>> {
+        self.pos = start + 2;
+        match self.parse_word(Mode::Brace) {
+            Err(e) if e.incomplete => return Err(e),
+            Err(_) => return Err(e),
+            Ok(_) if self.at_eof() => return self.eof_err("matching `}'"),
+            Ok(_) => {}
+        }
+        if !self.eat(b"}") {
+            return Err(e);
+        }
+        let text = self.src[start..self.pos].to_vec();
+        Ok(Some(WordPart::Param(Box::new(Param::new(
+            Vec::new(),
+            ParamOp::Bad(text),
+        )))))
     }
 
     fn parse_braced_param(&mut self) -> R<WordPart> {

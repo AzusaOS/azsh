@@ -303,8 +303,8 @@ impl Shell {
                     match self.arith(&text) {
                         Ok(v) => self.emit(f, v.to_string().as_bytes(), ctx, in_dq),
                         Err(e) => {
-                            self.error(format!("{}: {e}", lossy(text.trim_ascii())));
-                            return Err(self.expansion_failure());
+                            self.error(format!("{}: {e}", lossy(text.trim_ascii_start())));
+                            return Err(self.discard_posix_fatal());
                         }
                     }
                 }
@@ -326,14 +326,6 @@ impl Shell {
             if s.is_empty() {
                 f.used = true;
             }
-        }
-    }
-
-    fn expansion_failure(&self) -> Flow {
-        if self.opts.interactive {
-            Flow::Error(1)
-        } else {
-            Flow::Exit(1)
         }
     }
 
@@ -381,7 +373,7 @@ impl Shell {
         };
         let Some(r) = r.filter(|r| !r.is_empty()) else {
             self.error(format!("{}: invalid indirect expansion", lossy(&p.name)));
-            return Err(self.expansion_failure());
+            return Err(self.discard(false));
         };
         if let Some((base, sub)) = crate::vars::split_subscript(&r)
             && is_name(base)
@@ -403,7 +395,7 @@ impl Shell {
             });
         }
         self.error(format!("{}: invalid variable name", lossy(&r)));
-        Err(self.expansion_failure())
+        Err(self.discard(false))
     }
 
     /// One element of an array: by key, or by arithmetic index.
@@ -417,8 +409,8 @@ impl Shell {
         let i = match self.arith(sub) {
             Ok(i) => i,
             Err(e) => {
-                self.error(format!("{}: {e}", lossy(sub.trim_ascii())));
-                return Err(self.expansion_failure());
+                self.error(format!("{}: {e}", lossy(sub.trim_ascii_start())));
+                return Err(self.discard(true));
             }
         };
         if i < 0 {
@@ -513,6 +505,10 @@ impl Shell {
                 self.emit_list(f, &names, !at, ctx, in_dq);
                 return Ok(());
             }
+            ParamOp::Bad(text) => {
+                self.error(format!("{}: bad substitution", lossy(text)));
+                return Err(self.discard_posix_fatal());
+            }
             ParamOp::Keys => {
                 let keys = self.var_keys(&p.name);
                 let star = p.index == Some(Subscript::Star);
@@ -539,7 +535,11 @@ impl Shell {
         };
 
         let val = match &p.op {
-            ParamOp::Plain | ParamOp::Names(_) | ParamOp::Keys | ParamOp::Substring(..) => val,
+            ParamOp::Plain
+            | ParamOp::Names(_)
+            | ParamOp::Keys
+            | ParamOp::Substring(..)
+            | ParamOp::Bad(_) => val,
             ParamOp::Length => {
                 let n = match &val {
                     PVal::One(None) if self.opts.nounset => return Err(self.unset_error(name)),
@@ -568,7 +568,7 @@ impl Shell {
                                         "${}: cannot assign in this way",
                                         lossy(name)
                                     ));
-                                    return Err(self.expansion_failure());
+                                    return Err(self.discard(false));
                                 }
                             }
                             // The value as stored (attributes applied).
@@ -584,7 +584,7 @@ impl Shell {
                                 lossy(&msg).into_owned()
                             };
                             self.error(format!("{}: {msg}", lossy(&target_text(&t))));
-                            return Err(self.expansion_failure());
+                            return Err(self.fatal());
                         }
                     }
                 }
@@ -664,8 +664,8 @@ impl Shell {
         let num = |sh: &mut Shell, w: &Word| -> Result<i64, Flow> {
             let text = sh.expand_string(w)?;
             sh.arith(&text).map_err(|e| {
-                sh.error(format!("{}: {e}", lossy(text.trim_ascii())));
-                sh.expansion_failure()
+                sh.error(format!("{}: {e}", lossy(text.trim_ascii_start())));
+                sh.discard(false)
             })
         };
         let off = num(self, off)?;
@@ -676,7 +676,7 @@ impl Shell {
         let name = t.name.as_slice();
         let neg_len = |sh: &Shell, l: i64| {
             sh.error(format!("{l}: substring expression < 0"));
-            sh.expansion_failure()
+            sh.discard(false)
         };
         let list = |items: Vec<Vec<u8>>, start: i64| -> Result<Vec<Vec<u8>>, i64> {
             let n = items.len() as i64;
@@ -928,7 +928,7 @@ impl Shell {
 
     fn unset_error(&self, name: &[u8]) -> Flow {
         self.error(format!("{}: unbound variable", lossy(name)));
-        self.expansion_failure()
+        self.fatal()
     }
 
     /// Runs `prog` in a subshell and returns its output, without trailing
@@ -956,6 +956,7 @@ impl Shell {
                 let status = match self.run_program(prog) {
                     Ok(s) => s,
                     Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
+                    Err(Flow::Discard(_)) => 1,
                     Err(_) => self.status,
                 };
                 self.exit_child(status)
@@ -1012,7 +1013,7 @@ impl Shell {
             out.extend(matches);
         } else if self.shopt.failglob {
             self.error(format!("no match: {}", lossy(&text)));
-            return Err(self.expansion_failure());
+            return Err(self.discard(false));
         } else if !self.shopt.nullglob {
             out.push(text);
         }
