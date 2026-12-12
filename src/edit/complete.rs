@@ -428,11 +428,11 @@ const KEYWORDS: &[&str] = &[
 ];
 
 /// Words after which a command name comes.
+/// Whether a word before the cursor's makes it a command name: `{`
+/// only, as bash (whose command position is after `;|&{(` and
+/// assignments; not after other keywords).
 fn starts_command(w: &[u8]) -> bool {
-    matches!(
-        w,
-        b"!" | b"{" | b"if" | b"then" | b"else" | b"elif" | b"do" | b"while" | b"until" | b"time"
-    )
+    w == b"{"
 }
 
 fn is_assignment(w: &[u8]) -> bool {
@@ -583,14 +583,18 @@ pub fn words(line: &[u8], point: usize) -> Words {
     // keyword before a command, or part of a redirection.
     let mut cmd = None;
     let mut k = 0;
+    let mut after_redir = false;
     while k < words.len() {
         let w = &words[k];
         if is_redir_op(w) {
             k += 2;
+            after_redir = true;
             continue;
         }
         if k == cword {
-            cmd = Some(k);
+            // After a redirection, bash does not complete a command
+            // name.
+            cmd = (!after_redir).then_some(k);
             break;
         }
         if is_assignment(w) || starts_command(w) {
@@ -1056,6 +1060,15 @@ fn apkg_commands(sh: &mut Shell, dir: &[u8], word: &[u8]) -> Vec<Vec<u8>> {
 /// Command names starting with `word`: functions, builtins, keywords,
 /// applets, then `PATH` (asking apkg for `@/` entries).
 pub fn commands(sh: &mut Shell, word: &[u8]) -> Vec<Vec<u8>> {
+    commands_from(sh, word, &mut apkg_commands)
+}
+
+/// What lists the commands of an `@/` directory of `PATH` (its name
+/// without `@/`) that start with a word.
+type ApkgLister<'a> = &'a mut dyn FnMut(&mut Shell, &[u8], &[u8]) -> Vec<Vec<u8>>;
+
+/// [`commands`], with `apkg` listing the `@/` directories.
+fn commands_from(sh: &mut Shell, word: &[u8], apkg: ApkgLister) -> Vec<Vec<u8>> {
     if word.contains(&b'/') {
         return files(sh, word, FileKind::Exec);
     }
@@ -1094,7 +1107,7 @@ pub fn commands(sh: &mut Shell, word: &[u8]) -> Vec<Vec<u8>> {
         .to_vec();
     for dir in path.split(|&b| b == b':') {
         if let Some(sub) = dir.strip_prefix(b"@/") {
-            out.extend(apkg_commands(sh, sub, word));
+            out.extend(apkg(sh, sub, word));
             continue;
         }
         for name in read_dir_names(dir) {
@@ -2081,7 +2094,9 @@ mod tests {
         assert_eq!(w.cmd, Some(1));
         assert_eq!(w.cword, 1);
         let w = ws("if gr");
-        assert_eq!(w.cmd, Some(1));
+        assert_eq!(w.cmd, Some(0));
+        let w = ws(">f gr");
+        assert_eq!(w.cmd, None);
         let w = ws("cat <fi");
         assert_eq!(w.words, v(&["cat", "<", "fi"]));
         assert!(w.redirect);
@@ -2171,6 +2186,55 @@ mod tests {
         assert_eq!(printable_part(b"src/edit/"), b"edit/");
         assert_eq!(printable_part(b"edit/"), b"edit/");
         assert_eq!(printable_part(b"plain"), b"plain");
+    }
+
+    /// Command names: aliases, functions, builtins, keywords (bash's
+    /// order for `compgen -c`), then `PATH` in its order, `@/bin`
+    /// asked to apkg where it stands; Tab sorts them and keeps each once.
+    #[test]
+    fn command_names_with_apkg() {
+        let dir = std::env::temp_dir().join(format!("azsh-cmdnames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["wq-local", "wq-both"] {
+            let p = dir.join(f);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.join("wq-notexec"), "").unwrap();
+        let mut sh = Shell::new(b"azsh".to_vec(), true);
+        let mut path = dir.to_str().unwrap().as_bytes().to_vec();
+        path.extend_from_slice(b":@/bin");
+        let _ = sh.vars.set(b"PATH", path);
+        sh.misc.aliases.insert(b"wq-alias".to_vec(), b"x".to_vec());
+        sh.misc.aliases.insert(b"wq-both".to_vec(), b"x".to_vec());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut fake = |_: &mut Shell, d: &[u8], w: &[u8]| {
+            asked.borrow_mut().push((d.to_vec(), w.to_vec()));
+            ["wq-pkg", "wq-both"]
+                .iter()
+                .map(|s| s.as_bytes().to_vec())
+                .filter(|n| n.starts_with(w))
+                .collect()
+        };
+        let got = commands_from(&mut sh, b"wq-", &mut fake);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(*asked.borrow(), [(b"bin".to_vec(), b"wq-".to_vec())]);
+        let mut local: Vec<_> = got[2..4].to_vec();
+        local.sort();
+        assert_eq!(&got[..2], &v(&["wq-alias", "wq-both"])[..]);
+        assert_eq!(local, v(&["wq-both", "wq-local"]));
+        assert_eq!(&got[4..], &v(&["wq-pkg", "wq-both"])[..]);
+        let mut found = Found {
+            matches: got,
+            ..Found::default()
+        };
+        finish_matches(&mut found, &sh, false);
+        assert_eq!(
+            found.matches,
+            v(&["wq-alias", "wq-both", "wq-local", "wq-pkg"])
+        );
     }
 
     #[test]
