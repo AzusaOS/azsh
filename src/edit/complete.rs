@@ -847,17 +847,21 @@ fn ignore_case(sh: &Shell) -> bool {
 }
 
 /// Whether `name` starts with `prefix` (case aside with `ci`).
-fn starts(name: &[u8], prefix: &[u8], ci: bool) -> bool {
-    if ci {
-        name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix)
-    } else {
-        name.starts_with(prefix)
+/// With `map` (`completion-map-case`), `-` and `_` are alike too.
+fn starts_mapped(name: &[u8], prefix: &[u8], ci: bool, map: bool) -> bool {
+    if !ci {
+        return name.starts_with(prefix);
     }
+    name.len() >= prefix.len()
+        && name.iter().zip(prefix).all(|(a, b)| {
+            a.eq_ignore_ascii_case(b) || (map && b"-_".contains(a) && b"-_".contains(b))
+        })
 }
 
 /// File names starting with `word`, as typed (`~/` and `$HOME/` are kept).
 fn files(sh: &Shell, word: &[u8], kind: FileKind) -> Vec<Vec<u8>> {
     let ci = ignore_case(sh);
+    let map = ci && sh.edit.editor.vars.on("completion-map-case");
     let (dir, base) = match word.iter().rposition(|&c| c == b'/') {
         Some(p) => (&word[..=p], &word[p + 1..]),
         None => (&word[..0], word),
@@ -874,7 +878,9 @@ fn files(sh: &Shell, word: &[u8], kind: FileKind) -> Vec<Vec<u8>> {
         // As readline: `.` and `..` only for a word that starts with a
         // dot; other hidden files also for an empty one
         // (`match-hidden-files`).
-        if !starts(&name, base, ci) || ((name == b"." || name == b"..") && base.is_empty()) {
+        if !starts_mapped(&name, base, ci, map)
+            || ((name == b"." || name == b"..") && base.is_empty())
+        {
             continue;
         }
         if name.starts_with(b".") && base.is_empty() && !hidden {
@@ -1892,6 +1898,24 @@ pub fn common_prefix_ci(items: &[Vec<u8>], ci: bool) -> Vec<u8> {
     first[..n].to_vec()
 }
 
+/// The common prefix of the matches readline inserts: with
+/// `completion-ignore-case`, its length is found case aside, and its
+/// letters are those of the first match that starts as typed (up to
+/// that length), else of the first match.
+pub fn lcd(found: &Found) -> Vec<u8> {
+    if !found.ignore_case {
+        return common_prefix(&found.matches);
+    }
+    let low = common_prefix_ci(&found.matches, true).len();
+    let lx = found.word.len().min(low);
+    let from = found
+        .matches
+        .iter()
+        .find(|m| m.len() >= lx && m[..lx] == found.word[..lx])
+        .unwrap_or(&found.matches[0]);
+    from[..low.min(from.len())].to_vec()
+}
+
 /// The text to put in place of `found.start..point`: `None` when there is
 /// nothing to add.
 pub fn insertion(found: &Found) -> Option<Vec<u8>> {
@@ -1902,13 +1926,16 @@ pub fn insertion(found: &Found) -> Option<Vec<u8>> {
     let text = if unique {
         found.matches[0].clone()
     } else {
-        common_prefix_ci(&found.matches, found.ignore_case)
+        lcd(found)
     };
     // Several matches: the common prefix replaces the word only when it
-    // is longer (or, case aside, different).
+    // is longer; case aside, when it is different (even shorter).
     if !unique
-        && (text.len() < found.word.len()
-            || (text.len() == found.word.len() && (!found.ignore_case || text == found.word)))
+        && (if found.ignore_case {
+            text == found.word
+        } else {
+            text.len() <= found.word.len()
+        })
     {
         return None;
     }

@@ -485,3 +485,49 @@ fn line_functions() {
         s.out
     );
 }
+
+/// `skip-completed-text`, `completion-ignore-case` with
+/// `completion-map-case`, `menu-complete-display-prefix`.
+#[test]
+fn completion_variables() {
+    let d = scratch("compvars");
+    std::fs::create_dir(d.join("w")).unwrap();
+    for f in ["foo.c", "foo.h", "bar.c", "Foo_bar.txt", "foo-baz.txt"] {
+        std::fs::write(d.join("w").join(f), "").unwrap();
+    }
+    let Some(s) = session(
+        &d,
+        &Opts {
+            inputrc: "set skip-completed-text on\nset completion-ignore-case on\n\
+                      set completion-map-case on\nset menu-complete-display-prefix on\n\
+                      \"\\C-n\": menu-complete\n",
+            ..Opts::default()
+        },
+        &[
+            b": b.c\x02\x02\t\r",
+            b": ba x\x02\x02\t\r",
+            b": FOO-\t\r",
+            b": foo_\t\r",
+            b": foo.\x0e\r",
+            b": foo.\x0e\x0e\r",
+            b": FOO.\t\r",
+        ],
+    ) else {
+        return;
+    };
+    assert_eq!(
+        s.history,
+        [
+            ": bar.c.c",
+            ": bar.c x",
+            ": Foo",
+            ": foo",
+            ": foo.",
+            ": foo.c ",
+            ": foo.",
+            "exit"
+        ],
+        "{}",
+        s.out
+    );
+}

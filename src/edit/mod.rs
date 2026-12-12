@@ -714,7 +714,7 @@ fn edit_line(
                     (ed.buf.clone(), ed.pos, ed.comp_kind)
                 };
                 let found = complete::complete_kind(sh, &buf, pos, b'\t', kind);
-                let vars = &sh.edit.editor.vars;
+                let vars = sh.edit.editor.vars.clone();
                 let show_all = vars.on("show-all-if-ambiguous");
                 let show_unmodified = vars.on("show-all-if-unmodified");
                 let vi = sh.edit.editor.mode != keymap::Map::Emacs;
@@ -725,7 +725,37 @@ fn edit_line(
                 if let Some(text) = complete::insertion(&found)
                     && text[..] != buf[found.start..pos]
                 {
-                    sh.edit.editor.replace(found.start, pos, &text);
+                    if vars.on("skip-completed-text") && pos < buf.len() {
+                        // What follows the cursor and matches the
+                        // completion is not typed again; the space and
+                        // closing quote after a single match are left
+                        // out.
+                        let mut core = text.clone();
+                        if found.matches.len() == 1 {
+                            if core.ends_with(b" ") {
+                                core.pop();
+                            }
+                            if let Some(q) = found.quote
+                                && core.len() > 1
+                                && core.ends_with(&[q])
+                            {
+                                core.pop();
+                            }
+                        }
+                        let mut s = found.start;
+                        let mut r = &core[..];
+                        while s < buf.len() && !r.is_empty() && buf[s] == r[0] {
+                            s += 1;
+                            r = &r[1..];
+                        }
+                        let ed = &mut sh.edit.editor;
+                        if s < pos || !r.is_empty() {
+                            ed.replace(s, pos.max(s), r);
+                        }
+                        ed.pos = s + r.len();
+                    } else {
+                        sh.edit.editor.replace(found.start, pos, &text);
+                    }
                     changed = true;
                 }
                 if found.matches.is_empty() {
@@ -1226,6 +1256,10 @@ fn menu_complete(sh: &mut Shell, back: bool) -> bool {
                 complete::insertion(&one).unwrap_or_default()
             })
             .collect();
+        // `menu-complete-display-prefix`: the common prefix comes
+        // first.
+        let prefix = (sh.edit.editor.vars.on("menu-complete-display-prefix") && items.len() > 1)
+            .then(|| complete::insertion(&found).unwrap_or_else(|| buf[found.start..pos].to_vec()));
         sh.edit.menu = Some(Menu {
             start: found.start,
             end: pos,
@@ -1233,6 +1267,15 @@ fn menu_complete(sh: &mut Shell, back: bool) -> bool {
             idx: None,
             orig: buf[found.start..pos].to_vec(),
         });
+        if let Some(p) = prefix {
+            let ed = &mut sh.edit.editor;
+            ed.replace(found.start, pos, &p);
+            if let Some(m) = sh.edit.menu.as_mut() {
+                m.end = found.start + p.len();
+            }
+            sh.edit.editor.menu_completed();
+            return true;
+        }
     }
     let Some(m) = sh.edit.menu.as_mut() else {
         return false;
@@ -1411,7 +1454,7 @@ fn list(sh: &Shell, fd: i32, found: &complete::Found, width: usize) {
             return;
         }
     }
-    let lcd = complete::common_prefix(&found.matches);
+    let lcd = complete::lcd(found);
     let lcd = if found.filenames {
         complete::printable_part(&lcd).to_vec()
     } else {
