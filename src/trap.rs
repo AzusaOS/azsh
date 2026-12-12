@@ -1,7 +1,7 @@
 //! Signals and traps.
 //!
 //! A trapped signal is caught by a handler that only records it in an
-//! atomic set ([`PENDING`]); the shell runs the trap's command between two
+//! atomic set (`PENDING`); the shell runs the trap's command between two
 //! commands ([`Shell::run_pending_traps`]). The handler is installed
 //! without `SA_RESTART`, so that the `wait` builtin, blocked in `wait4`,
 //! is interrupted by a trapped signal and returns 128 plus its number.
