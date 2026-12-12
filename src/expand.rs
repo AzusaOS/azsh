@@ -279,6 +279,8 @@ impl Shell {
                         self.vars.get(b"PWD").map(<[u8]>::to_vec)
                     } else if user == b"-" {
                         self.vars.get(b"OLDPWD").map(<[u8]>::to_vec)
+                    } else if let Some(d) = crate::builtins_misc::stack_tilde(self, user) {
+                        d
                     } else {
                         home_of(user)
                     };

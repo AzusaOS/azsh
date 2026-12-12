@@ -550,6 +550,10 @@ impl Shell {
                 v.readonly = true;
             }
         }
+        // The hash table and the aliases, as arrays.
+        for name in [&b"BASH_CMDS"[..], b"BASH_ALIASES"] {
+            let _ = self.vars.set_value(name, Value::Assoc(Default::default()));
+        }
         for (set_o, list) in env_opts {
             for name in list.split(|&c| c == b':') {
                 if set_o {
@@ -1099,6 +1103,11 @@ impl Shell {
         if self.is_assoc(name) {
             if sub.is_empty() {
                 return Err(self.var_error(&resolved, VarError::BadSubscript, sub));
+            }
+            if matches!(&resolved[..], b"BASH_CMDS" | b"BASH_ALIASES")
+                && !crate::builtins::table_assign(self, &resolved, sub, &value, append)
+            {
+                return Ok(());
             }
             let cur = if append {
                 Some(self.vars.get_key(name, sub).unwrap_or_default().to_vec())

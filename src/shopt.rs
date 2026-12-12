@@ -236,6 +236,8 @@ pub fn shopt(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 } else {
                     match sh.shopt.get_mut(n) {
                         Some(_) if n == b"extdebug" => sh.set_extdebug(set),
+                        // Read-only: they tell how the shell started.
+                        Some(_) if n == b"login_shell" || n == b"restricted_shell" => {}
                         Some(f) => *f = set,
                         None => {
                             sh.error(format!("shopt: {}: invalid shell option name", lossy(n)));

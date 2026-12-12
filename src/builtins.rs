@@ -475,6 +475,10 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         usage_line();
         return Ok(2);
     };
+    if sh.opts.restricted && (file.contains(&b'/') || search.is_some()) {
+        sh.error(format!("{name}: {}: restricted", lossy(file)));
+        return Ok(1);
+    }
     let path = if file.contains(&b'/') || (search.is_none() && !sh.shopt.sourcepath) {
         file.clone()
     } else {
@@ -784,6 +788,15 @@ const LONG_OPTIONS: &[ShellOption] = &[
     ),
 ];
 
+/// Makes the shell restricted (`set -r`): the variables it may not
+/// change become read-only.
+pub fn set_restricted(sh: &mut Shell) {
+    sh.opts.restricted = true;
+    for v in [&b"PATH"[..], b"SHELL", b"ENV", b"BASH_ENV", b"HISTFILE"] {
+        sh.vars.set_readonly(v);
+    }
+}
+
 /// The value of `$-`.
 pub fn dash_flags(sh: &Shell) -> Vec<u8> {
     let mut s = Vec::new();
@@ -798,6 +811,9 @@ pub fn dash_flags(sh: &Shell) -> Vec<u8> {
         };
         if on {
             s.push(*c);
+        }
+        if *c == b'p' && sh.opts.restricted {
+            s.push(b'r');
         }
     }
     if sh.misc.command_string {
@@ -885,6 +901,19 @@ fn set(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             break;
         }
         for (k, &c) in arg[1..].iter().enumerate() {
+            // `-r` is not a `set -o` option: it can only be turned on.
+            if c == b'r' {
+                if on {
+                    set_restricted(sh);
+                } else if sh.opts.restricted {
+                    sh.error("set: +r: invalid option");
+                    crate::builtins::usage(
+                        "set: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]",
+                    );
+                    return Ok(1);
+                }
+                continue;
+            }
             if c == b'o' {
                 // `-o name` (the name is the next argument), or a listing.
                 if k + 2 != arg.len() {
@@ -976,6 +1005,10 @@ pub(crate) fn change_dir_as(
     physical: bool,
     print: bool,
 ) -> Exec {
+    if sh.opts.restricted {
+        sh.error(format!("{who}: restricted"));
+        return Ok(1);
+    }
     let new_pwd = if physical {
         if let Err(e) = sys::chdir(dir) {
             sh.error(format!("{who}: {}: {}", lossy(dir), sys::strerror(e)));
@@ -1007,6 +1040,10 @@ pub(crate) fn change_dir_as(
 }
 
 fn cd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    if sh.opts.restricted {
+        sh.error("cd: restricted");
+        return Ok(1);
+    }
     let mut physical = sh.opts.physical;
     let mut i = 1;
     while let Some(arg) = a.get(i) {
@@ -1402,6 +1439,48 @@ fn type_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     Ok(status)
 }
 
+/// Whether `name` (no `/`) is an executable file in `$PATH`: what a
+/// restricted shell asks of the commands `hash -p` and `BASH_CMDS` name.
+pub(crate) fn restricted_findable(sh: &mut Shell, name: &[u8]) -> bool {
+    let p = sh
+        .vars
+        .get(b"PATH")
+        .unwrap_or(crate::path::DEFAULT_PATH)
+        .to_vec();
+    sh.resolver.search(name, &p).is_some()
+}
+
+/// `BASH_CMDS[name]=path` and `BASH_ALIASES[name]=value`: change the
+/// hash table or the aliases as well. `false` when refused (a restricted
+/// shell's path with `/`, or one not in `$PATH`), not to be stored.
+pub(crate) fn table_assign(
+    sh: &mut Shell,
+    var: &[u8],
+    key: &[u8],
+    value: &[u8],
+    append: bool,
+) -> bool {
+    if append {
+        return true;
+    }
+    if var == b"BASH_ALIASES" {
+        sh.misc.aliases.insert(key.to_vec(), value.to_vec());
+        return true;
+    }
+    if sh.opts.restricted {
+        if value.contains(&b'/') {
+            sh.error(format!("{}: restricted", lossy(value)));
+            return false;
+        }
+        if !restricted_findable(sh, value) {
+            sh.error(format!("{}: not found", lossy(value)));
+            return false;
+        }
+    }
+    sh.resolver.insert(key, value);
+    true
+}
+
 fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if !sh.opts.hashall {
         sh.error("hash: hashing disabled");
@@ -1454,6 +1533,16 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         i += 1;
     }
     let names = &a[i..];
+    if let Some(p) = path.as_deref().filter(|_| sh.opts.restricted) {
+        if p.contains(&b'/') {
+            sh.error(format!("hash: {}: restricted", lossy(p)));
+            return Ok(1);
+        }
+        if !restricted_findable(sh, p) {
+            sh.error(format!("hash: {}: not found", lossy(p)));
+            return Ok(1);
+        }
+    }
     if forget {
         sh.resolver.clear();
     }
@@ -2035,6 +2124,10 @@ fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let args = &a[i..];
     if args.is_empty() {
         return Ok(0);
+    }
+    if default_path && sh.opts.restricted {
+        sh.error("command: -p: restricted");
+        return Ok(1);
     }
     const STD_PATH: &[u8] = b"/bin:/usr/bin:/sbin:/usr/sbin";
     let saved_path = if default_path {

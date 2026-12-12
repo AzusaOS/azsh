@@ -364,6 +364,24 @@ fn stack_index(arg: &[u8], len: usize) -> Option<Result<usize, ()>> {
     Some(Ok(if from_left { n } else { len - 1 - n }))
 }
 
+/// `~N`, `~+N` and `~-N`: entry `N` of the directory stack, `None`
+/// when `user` is not of that form, `Some(None)` when it is out of range.
+pub fn stack_tilde(sh: &Shell, user: &[u8]) -> Option<Option<Vec<u8>>> {
+    let arg = match user.first() {
+        Some(b'+' | b'-') => user.to_vec(),
+        Some(c) if c.is_ascii_digit() => [b"+", user].concat(),
+        _ => return None,
+    };
+    if arg.len() < 2 || !arg[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let stack = full_stack(sh);
+    match stack_index(&arg, stack.len()) {
+        Some(Ok(i)) => Some(Some(stack[i].clone())),
+        _ => Some(None),
+    }
+}
+
 fn print_stack(sh: &Shell, long: bool, per_line: bool, numbered: bool) -> i32 {
     let mut buf = Vec::new();
     for (i, d) in full_stack(sh).iter().enumerate() {
@@ -452,7 +470,12 @@ pub fn dirs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     if let Some(i) = which {
         let d = &full_stack(sh)[i];
-        let mut shown = if long { d.clone() } else { home_tilde(sh, d) };
+        let mut shown = if numbered {
+            format!("{i:2}  ").into_bytes()
+        } else {
+            Vec::new()
+        };
+        shown.extend(if long { d.clone() } else { home_tilde(sh, d) });
         shown.push(b'\n');
         return Ok(out(&shown));
     }
@@ -855,23 +878,33 @@ pub fn help(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 pub fn enable(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let (mut all, mut disable, mut special_only) = (false, false, false);
     let mut names = Vec::new();
-    for arg in &a[1..] {
+    const USAGE: &str = "enable: usage: enable [-a] [-dnps] [-f filename] [name ...]";
+    let mut args = a[1..].iter();
+    while let Some(arg) = args.next() {
         if arg.len() > 1 && arg[0] == b'-' && names.is_empty() {
-            for &c in &arg[1..] {
+            for (k, &c) in arg.iter().enumerate().skip(1) {
                 match c {
                     b'a' => all = true,
                     b'n' => disable = true,
                     b'p' => {}
                     b's' => special_only = true,
-                    b'f' | b'd' => {
+                    // As a bash built without loadable builtins.
+                    b'f' => {
+                        if k + 1 == arg.len() && args.next().is_none() {
+                            sh.error("enable: -f: option requires an argument");
+                            crate::builtins::usage(USAGE);
+                            return Ok(2);
+                        }
                         sh.error("enable: dynamic loading not available");
-                        return Ok(1);
+                        return Ok(2);
+                    }
+                    b'd' => {
+                        crate::builtins::usage(USAGE);
+                        return Ok(2);
                     }
                     _ => {
                         sh.error(format!("enable: -{}: invalid option", c as char));
-                        crate::builtins::usage(
-                            "enable: usage: enable [-a] [-dnps] [-f filename] [name ...]",
-                        );
+                        crate::builtins::usage(USAGE);
                         return Ok(2);
                     }
                 }
@@ -909,6 +942,9 @@ pub fn enable(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         if disable {
             sh.misc.disabled.insert(n);
+        } else if sh.opts.restricted {
+            sh.error("enable: restricted");
+            status = 1;
         } else {
             sh.misc.disabled.remove(&n);
         }

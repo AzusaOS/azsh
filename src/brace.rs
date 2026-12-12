@@ -104,7 +104,7 @@ fn tilde(w: &mut Word) {
         return;
     }
     let user = &s[1..end];
-    if !(user.is_empty() || crate::parser::is_name(user)) {
+    if !crate::parser::is_tilde_user(user) {
         return;
     }
     let user = user.to_vec();

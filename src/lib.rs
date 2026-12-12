@@ -112,6 +112,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     let mut keep_path = false;
     let mut no_editing = false;
     let mut set_opts: Vec<StartOpt> = Vec::new();
+    // Started as `rbash`, or with `-r`: restricted once the startup
+    // files are read.
+    let mut restricted = applets_base(&arg0) == b"rbash";
     let mut startup = edit::Startup {
         login: arg0.starts_with(b"-"),
         // Started as `sh`: POSIX startup files.
@@ -199,6 +202,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                         b'i' if on => force_interactive = true,
                         b'l' if on => startup.login = true,
                         b'l' => {}
+                        b'r' if on => restricted = true,
                         b'e' | b'u' | b'x' | b'f' | b'C' | b'n' | b'v' | b'a' | b'b' | b'h'
                         | b'k' | b'm' | b'p' | b't' | b'B' | b'E' | b'H' | b'P' | b'T' => {
                             set_opts.push(StartOpt::Set(vec![c], on, false))
@@ -263,6 +267,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         sh.set_default_prompts();
     }
     sh.shopt.login_shell = startup.login;
+    sh.shopt.restricted_shell = restricted;
     if startup.posix {
         builtins::set_posix(&mut sh, true);
     } else if sh.vars.get(b"POSIXLY_CORRECT").is_some() {
@@ -274,7 +279,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             return 2;
         }
     }
-    sh.import_functions();
+    if !restricted {
+        sh.import_functions();
+    }
     if sh.opts.interactive {
         // Job control is on by default in an interactive shell (`+m` on
         // the command line turns it off). Set up before the startup files,
@@ -366,6 +373,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         if bash_env && let Some(n) = edit::run_bash_env(&mut sh) {
             return sh.finish(n);
         }
+        if restricted {
+            builtins::set_restricted(&mut sh);
+        }
         let status = match sh.run_text(&src, shell::TextKind::Script, 1) {
             Ok(s) => s,
             Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
@@ -378,6 +388,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     }
     if bash_env && let Some(n) = edit::run_bash_env(&mut sh) {
         return sh.finish(n);
+    }
+    if restricted {
+        builtins::set_restricted(&mut sh);
     }
 
     if let Some(cmd) = command {

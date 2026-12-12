@@ -1,0 +1,78 @@
+flags before: hB
+flags after: hrB
+restricted_shell    	off
+declare -rx PATH
+declare -r SHELL
+declare -r ENV
+declare -r BASH_ENV
+declare -r HISTFILE
+restricted.sh: line 8: set: +r: invalid option
+set: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]
+set +r: 1
+restricted.sh: line 9: set: restricted: invalid option name
+set +o restricted: 2
+shopt -u: 0
+restricted.sh: line 11: cd: restricted
+cd: 1
+restricted.sh: line 12: pushd: restricted
+pushd: 1
+restricted.sh: line 13: PATH: readonly variable
+restricted.sh: line 14: unset: SHELL: cannot unset: readonly variable
+unset SHELL: 1
+restricted.sh: line 15: /bin/sh: restricted: cannot specify `/' in command names
+slash: 1
+restricted.sh: line 16: x/y: restricted: cannot specify `/' in command names
+slash2: 1
+restricted.sh: line 17: .: ./nothere: restricted
+dot: 1
+restricted.sh: line 18: source: nothere: restricted
+dot -p: 1
+restricted.sh: line 19: file: restricted: cannot redirect output
+out: 1
+restricted.sh: line 20: file: restricted: cannot redirect output
+append: 1
+restricted.sh: line 21: file: restricted: cannot redirect output
+clobber: 1
+restricted.sh: line 22: file: restricted: cannot redirect output
+outerr: 1
+restricted.sh: line 23: file: restricted: cannot redirect output
+dupout file: 1
+restricted.sh: line 24: file: restricted: cannot redirect output
+stderr: 1
+restricted.sh: line 25: file: restricted: cannot redirect output
+readwrite: 1
+restricted.sh: line 26: fd: restricted: cannot redirect output
+varfd: 1
+restricted.sh: line 27: file: restricted: cannot redirect output
+group: 1
+restricted.sh: line 28: file: restricted: cannot redirect output
+func: 1
+dup
+dup: 0
+input: 1
+restricted.sh: line 31: command: -p: restricted
+command -p: 1
+restricted.sh: line 32: command: -p: restricted
+command -pv: 1
+f
+command -v: 0
+restricted.sh: line 34: hash: /bin/sh: restricted
+hash -p: 1
+restricted.sh: line 35: hash: nosuchcmd: not found
+hash -p missing: 1
+restricted.sh: line 36: /bin/sh: restricted
+BASH_CMDS: 0
+restricted.sh: line 37: nosuchcmd: not found
+BASH_CMDS missing: 0
+restricted.sh: line 38: history: /tmp/h: restricted
+history: 1
+restricted.sh: line 39: enable: restricted
+enable: 1
+restricted.sh: line 39: enable: dynamic loading not available
+enable -f: 2
+enable: usage: enable [-a] [-dnps] [-f filename] [name ...]
+enable -d: 2
+restricted.sh: line 40: exec: restricted
+exec: 1
+exec alone: 0
+[exit 0]

@@ -302,6 +302,13 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         return Ok(status);
     }
     if let Some(&f) = flags.iter().find(|f| b"anrw".contains(f)) {
+        if let Some(file) = rest
+            .first()
+            .filter(|f| sh.opts.restricted && f.contains(&b'/'))
+        {
+            sh.error(format!("history: {}: restricted", lossy(file)));
+            return Ok(1);
+        }
         let file = match rest.first() {
             Some(f) => f.clone(),
             None => match ed::hist_file(sh) {

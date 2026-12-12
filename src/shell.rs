@@ -120,6 +120,8 @@ pub struct Options {
     pub interactive_comments: bool,
     /// `-o nolog` (ignored, as in bash)
     pub nolog: bool,
+    /// `-r`: a restricted shell.
+    pub restricted: bool,
 }
 
 /// A coprocess (`coproc NAME`): its variables and the shell's ends of
@@ -1908,6 +1910,14 @@ impl Shell {
             return r;
         }
         let path = if name.contains(&b'/') {
+            if self.opts.restricted {
+                let msg = format!(
+                    "{}: restricted: cannot specify `/' in command names",
+                    lossy(name)
+                );
+                self.error(msg);
+                return Ok(1);
+            }
             Some(name.to_vec())
         } else {
             self.find_command(name)
@@ -2218,6 +2228,10 @@ impl Shell {
             i += 1;
         }
         let args = &args[i..];
+        if self.opts.restricted && !args.is_empty() {
+            self.error("exec: restricted");
+            return Ok(1);
+        }
         if let Err(f) = self.apply_redirects(&cmd.redirects, false) {
             // A special builtin: POSIX mode ends the shell.
             if let Flow::Error(n) = f
@@ -2415,6 +2429,8 @@ impl Shell {
             }
         };
         self.funcs.clear();
+        // As rbash: a script runs unrestricted.
+        self.opts.restricted = false;
         self.arg0 = path.to_vec();
         self.positional = argv[1..].to_vec();
         self.opts.interactive = false;

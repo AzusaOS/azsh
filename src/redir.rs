@@ -203,8 +203,29 @@ impl Shell {
         self.set_var(name, fd.to_string().into_bytes())
     }
 
+    /// A restricted shell's refusal of an output redirection to `name`.
+    fn restricted_redirect(&self, name: &[u8]) -> Flow {
+        self.error(format!(
+            "{}: restricted: cannot redirect output",
+            lossy(name)
+        ));
+        Flow::Error(1)
+    }
+
     fn apply_one(&mut self, r: &Redirect, save: bool, saved: &mut Saved) -> Result<(), Flow> {
+        let output = matches!(
+            r.op,
+            RedirOp::Out
+                | RedirOp::Clobber
+                | RedirOp::Append
+                | RedirOp::ReadWrite
+                | RedirOp::OutErr
+                | RedirOp::AppendErr
+        );
         if let Some(name) = &r.var {
+            if output && self.opts.restricted {
+                return Err(self.restricted_redirect(name));
+            }
             return self.apply_var(r, name, saved);
         }
         let input = matches!(
@@ -228,6 +249,9 @@ impl Shell {
             | RedirOp::ReadWrite => {
                 let path =
                     self.expand_redirect_target(word.expect("file redirection has a word"))?;
+                if output && self.opts.restricted {
+                    return Err(self.restricted_redirect(&path));
+                }
                 let mode = match r.op {
                     RedirOp::In => OpenMode::Read,
                     RedirOp::Append => OpenMode::Append,
@@ -245,6 +269,9 @@ impl Shell {
             RedirOp::OutErr | RedirOp::AppendErr => {
                 let path =
                     self.expand_redirect_target(word.expect("file redirection has a word"))?;
+                if self.opts.restricted {
+                    return Err(self.restricted_redirect(&path));
+                }
                 let mode = if r.op == RedirOp::AppendErr {
                     OpenMode::Append
                 } else {
@@ -269,6 +296,9 @@ impl Shell {
                     .and_then(|s| s.parse::<i32>().ok())
                 else {
                     if r.op == RedirOp::DupOut && r.fd.is_none() {
+                        if self.opts.restricted {
+                            return Err(self.restricted_redirect(&target));
+                        }
                         // `>&file`: both outputs to a file.
                         return self.open_onto(&target, OpenMode::Truncate, &[1, 2], save, saved);
                     }

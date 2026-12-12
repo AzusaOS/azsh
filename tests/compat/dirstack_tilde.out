@@ -1,0 +1,15 @@
+/proc /dev / ~3 /dev / / /proc ~-3 /dev/x ~-x ~+x
+/dev:/
+/dev /dev
+~1 ~2 ~1
+ 1  /dev
+ 0  /proc
+/
+ 0  /proc
+ 1  /dev
+ 2  /
+/proc /etc /
+/proc /
+/proc
+~1
+[exit 0]

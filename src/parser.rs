@@ -1905,7 +1905,7 @@ impl<'a> Parser<'a> {
                 .unwrap_or(rest.len());
             let user = &rest[..end];
             let next = rest.get(end).copied();
-            if (is_name(user) || user.is_empty() || user == b"+" || user == b"-")
+            if is_tilde_user(user)
                 && (matches!(next, None | Some(b'/'))
                     || (in_brace && next == Some(b'}'))
                     || (!in_brace && next.is_some_and(is_meta)))
@@ -2749,6 +2749,16 @@ fn assignment_tildes(word: Word) -> Word {
     out
 }
 
+/// What may follow `~` in a tilde prefix: a user name, nothing, `+`,
+/// `-`, or a directory stack index (`~2`, `~+1`, `~-0`).
+pub(crate) fn is_tilde_user(user: &[u8]) -> bool {
+    let digits = match user.first() {
+        Some(b'+' | b'-') => &user[1..],
+        _ => user,
+    };
+    is_name(user) || digits.iter().all(u8::is_ascii_digit)
+}
+
 /// Tilde expansion after the `:`s of an assignment value
 /// (`PATH=~/bin:~x/bin`): splits the unquoted text into `Tilde` parts.
 pub(crate) fn colon_tildes(word: Word) -> Word {
@@ -2773,9 +2783,7 @@ pub(crate) fn colon_tildes(word: Word) -> Word {
                     .position(|&b| b == b'/' || b == b':')
                     .map_or(text.len(), |e| start + e);
                 let user = &text[start..end];
-                if (end < text.len() || last)
-                    && (user.is_empty() || is_name(user) || user == b"+" || user == b"-")
-                {
+                if (end < text.len() || last) && is_tilde_user(user) {
                     if !at_start {
                         lit.push(b':');
                         out.push(WordPart::Lit(std::mem::take(&mut lit)));

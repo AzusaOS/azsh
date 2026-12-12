@@ -369,3 +369,25 @@ fn options_and_argv0_from_the_environment() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(o, format!("from path {}/myscript\n", dir.display()));
 }
+
+#[test]
+fn restricted_invocation() {
+    // `-r` restricts once the startup files are read.
+    let (o, e, s) = run_with(
+        &[
+            "-r",
+            "-c",
+            "shopt restricted_shell; echo $-; cd /; echo $?; BASH_CMDS[x]=sh; echo $?",
+        ],
+        "",
+    );
+    assert_eq!(o, "restricted_shell    \ton\nhrBc\n1\n0\n");
+    assert_eq!(e, "azsh: line 1: cd: restricted\n");
+    assert_eq!(s, 0);
+    // Without restrictions, `BASH_CMDS` and `BASH_ALIASES` assignments
+    // change the hash table and the aliases.
+    assert_eq!(
+        out("BASH_CMDS[q]=/bin/true; hash -t q; BASH_ALIASES[ll]='echo hi'; alias ll"),
+        "/bin/true\nalias ll='echo hi'\n"
+    );
+}
