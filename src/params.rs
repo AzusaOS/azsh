@@ -320,6 +320,61 @@ fn lone_funcdef(items: &[crate::ast::ListItem], name: &[u8]) -> Option<Rc<crate:
 }
 
 impl Shell {
+    /// For a bad substitution `text` that is an unknown `@` operator
+    /// (`${x@Z}`): whether the parameter is set. bash expands an unset
+    /// one to nothing, and a set one is a fatal error. `None` for other
+    /// bad substitutions.
+    pub(crate) fn bad_transform_is_set(&self, text: &[u8]) -> Option<bool> {
+        let inner = text.strip_prefix(b"${")?;
+        let name_len = match inner.first()? {
+            c if c.is_ascii_alphabetic() || *c == b'_' => inner
+                .iter()
+                .position(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+                .unwrap_or(inner.len()),
+            c if c.is_ascii_digit() => inner
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .unwrap_or(inner.len()),
+            b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' => 1,
+            _ => return None,
+        };
+        let name = &inner[..name_len];
+        let mut rest = &inner[name_len..];
+        let mut sub: Option<&[u8]> = None;
+        if rest.first() == Some(&b'[') {
+            let close = rest.iter().position(|&c| c == b']')?;
+            sub = Some(&rest[1..close]);
+            rest = &rest[close + 1..];
+        }
+        if rest.first() != Some(&b'@') {
+            return None;
+        }
+        let set = match name {
+            b"@" | b"*" => !self.positional.is_empty(),
+            n if n[0].is_ascii_digit() => {
+                let i: usize = std::str::from_utf8(n).ok()?.parse().ok()?;
+                i == 0 || i <= self.positional.len()
+            }
+            n if !n[0].is_ascii_alphabetic() && n[0] != b'_' => true,
+            n => self.with_value(n, |v| match (v, sub) {
+                (None, _) => false,
+                (Some(v), Some(b"@" | b"*")) => !v.is_empty(),
+                (Some(Value::Str(_)), Some(s)) => s.trim_ascii() == b"0",
+                (Some(Value::Indexed(m)), Some(s)) => std::str::from_utf8(s)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .is_some_and(|i| m.contains_key(&i)),
+                (Some(Value::Assoc(a)), Some(s)) => a.get(s).is_some(),
+                (Some(v), None) => match v {
+                    Value::Str(_) => true,
+                    Value::Indexed(m) => m.contains_key(&0),
+                    Value::Assoc(a) => a.get(b"0").is_some(),
+                },
+            }),
+        };
+        Some(set)
+    }
+
     /// Evaluates an arithmetic expression.
     pub fn arith(&mut self, expr: &[u8]) -> Result<i64, ArithError> {
         crate::arith::eval(expr, &mut ShellArith(self))
@@ -1332,6 +1387,116 @@ pub fn single_quote(v: &[u8]) -> Vec<u8> {
 /// characters.
 fn needs_ansi_c(v: &[u8]) -> bool {
     v.iter().any(|&c| c < 0x20 || c == 0x7f)
+}
+
+/// Decodes the backslash escapes of `$'...'` (and `${v@E}`) as bash's
+/// `ansicstr`: `\n`..., octal, `\xHH`, `\uHHHH`/`\UHHHHHHHH` (UTF-8,
+/// even for values that are not characters), `\cX`. The result stops at
+/// the first NUL byte, as bash's C strings do.
+pub fn ansi_c_decode(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    let digits = |i: &mut usize, max: usize, radix: u32| -> Option<u32> {
+        let mut v = 0u32;
+        let mut n = 0;
+        while n < max
+            && *i < s.len()
+            && let Some(d) = (s[*i] as char).to_digit(radix)
+        {
+            v = v.wrapping_mul(radix).wrapping_add(d);
+            *i += 1;
+            n += 1;
+        }
+        (n > 0).then_some(v)
+    };
+    while i < s.len() {
+        let c = s[i];
+        i += 1;
+        if c != b'\\' || i >= s.len() {
+            out.push(c);
+            continue;
+        }
+        let e = s[i];
+        i += 1;
+        match e {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'a' => out.push(7),
+            b'b' => out.push(8),
+            b'e' | b'E' => out.push(27),
+            b'f' => out.push(12),
+            b'v' => out.push(11),
+            b'\\' | b'\'' | b'"' | b'?' => out.push(e),
+            b'0'..=b'7' => {
+                i -= 1;
+                let v = digits(&mut i, 3, 8).unwrap_or(0);
+                out.push(v as u8);
+            }
+            b'x' => match digits(&mut i, 2, 16) {
+                Some(v) => out.push(v as u8),
+                None => out.extend_from_slice(b"\\x"),
+            },
+            b'u' | b'U' => {
+                let max = if e == b'u' { 4 } else { 8 };
+                match digits(&mut i, max, 16) {
+                    Some(v) => utf8_encode(v, &mut out),
+                    None => {
+                        out.push(b'\\');
+                        out.push(e);
+                    }
+                }
+            }
+            b'c' if i < s.len() => {
+                let mut x = s[i];
+                i += 1;
+                if x == b'\\' && s.get(i) == Some(&b'\\') {
+                    i += 1;
+                }
+                if x == b'?' {
+                    x = 0x7f;
+                } else {
+                    x = x.to_ascii_uppercase() & 0x1f;
+                }
+                out.push(x);
+            }
+            _ => {
+                out.push(b'\\');
+                out.push(e);
+            }
+        }
+    }
+    if let Some(nul) = out.iter().position(|&b| b == 0) {
+        out.truncate(nul);
+    }
+    out
+}
+
+/// `v` in UTF-8, the original (up to 6 bytes) encoding: values that are
+/// not characters (surrogates, past U+10FFFF) too, as bash.
+fn utf8_encode(v: u32, out: &mut Vec<u8>) {
+    if v > 0x7fff_ffff {
+        return;
+    }
+    if v < 0x80 {
+        out.push(v as u8);
+        return;
+    }
+    let (len, first) = match v {
+        0..0x800 => (2, 0xc0),
+        0x800..0x10000 => (3, 0xe0),
+        0x10000..0x20_0000 => (4, 0xf0),
+        0x20_0000..0x400_0000 => (5, 0xf8),
+        _ => (6, 0xfc),
+    };
+    let mut bytes = [0u8; 6];
+    let mut x = v;
+    for k in (1..len).rev() {
+        bytes[k] = 0x80 | (x & 0x3f) as u8;
+        x >>= 6;
+    }
+    bytes[0] = first | x as u8;
+    out.extend_from_slice(&bytes[..len]);
 }
 
 /// `$'...'` quoting, as bash's `ansic_quote`.

@@ -2045,7 +2045,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_ansi_c(&mut self) -> R<WordPart> {
-        let mut out = Vec::new();
+        // The text up to the closing quote, then its escapes decoded.
+        let mut raw = Vec::new();
         loop {
             let Some(b) = self.peek() else {
                 return self.eof_err("matching `''");
@@ -2054,60 +2055,16 @@ impl<'a> Parser<'a> {
             match b {
                 b'\'' => break,
                 b'\\' => {
-                    let Some(c) = self.peek() else { continue };
-                    self.pos += 1;
-                    match c {
-                        b'n' => out.push(b'\n'),
-                        b't' => out.push(b'\t'),
-                        b'r' => out.push(b'\r'),
-                        b'a' => out.push(7),
-                        b'b' => out.push(8),
-                        b'e' | b'E' => out.push(27),
-                        b'f' => out.push(12),
-                        b'v' => out.push(11),
-                        b'0'..=b'7' => {
-                            let mut v = u32::from(c - b'0');
-                            for _ in 0..2 {
-                                match self.peek() {
-                                    Some(d @ b'0'..=b'7') => {
-                                        v = v * 8 + u32::from(d - b'0');
-                                        self.pos += 1;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            out.push(v as u8);
-                        }
-                        b'x' => {
-                            let mut v = 0u32;
-                            let mut n = 0;
-                            while n < 2 {
-                                match self.peek().and_then(|d| (d as char).to_digit(16)) {
-                                    Some(d) => {
-                                        v = v * 16 + d;
-                                        self.pos += 1;
-                                        n += 1;
-                                    }
-                                    None => break,
-                                }
-                            }
-                            if n == 0 {
-                                out.extend_from_slice(b"\\x");
-                            } else {
-                                out.push(v as u8);
-                            }
-                        }
-                        b'\\' | b'\'' | b'"' | b'?' => out.push(c),
-                        _ => {
-                            out.push(b'\\');
-                            out.push(c);
-                        }
+                    raw.push(b);
+                    if let Some(c) = self.peek() {
+                        self.pos += 1;
+                        raw.push(c);
                     }
                 }
-                _ => out.push(b),
+                _ => raw.push(b),
             }
         }
-        Ok(WordPart::Quoted(out))
+        Ok(WordPart::Quoted(crate::params::ansi_c_decode(&raw)))
     }
 }
 

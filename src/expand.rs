@@ -502,7 +502,18 @@ impl Shell {
                 return Ok(());
             }
             ParamOp::Bad(text) => {
+                // `${x@Z}`: nothing when `x` is unset, fatal when set.
+                let transform = self.bad_transform_is_set(text);
+                if transform == Some(false) {
+                    if in_dq {
+                        f.quoted(b"");
+                    }
+                    return Ok(());
+                }
                 self.error(format!("{}: bad substitution", lossy(text)));
+                if transform == Some(true) {
+                    return Err(self.fatal());
+                }
                 return Err(self.discard_posix_fatal());
             }
             ParamOp::Keys => {
@@ -1212,73 +1223,7 @@ pub(crate) fn case_map(v: &[u8], op: CaseOp, all: bool, pat: &[u8]) -> Vec<u8> {
 
 /// The backslash escapes of `$'...'` (for `${v@E}`).
 pub(crate) fn ansi_c_unescape(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        let c = s[i];
-        i += 1;
-        if c != b'\\' || i >= s.len() {
-            out.push(c);
-            continue;
-        }
-        let e = s[i];
-        i += 1;
-        let digits = |i: &mut usize, max: usize, radix: u32| -> Option<u32> {
-            let mut v = 0u32;
-            let mut n = 0;
-            while n < max
-                && *i < s.len()
-                && let Some(d) = (s[*i] as char).to_digit(radix)
-            {
-                v = v * radix + d;
-                *i += 1;
-                n += 1;
-            }
-            (n > 0).then_some(v)
-        };
-        match e {
-            b'n' => out.push(b'\n'),
-            b't' => out.push(b'\t'),
-            b'r' => out.push(b'\r'),
-            b'a' => out.push(7),
-            b'b' => out.push(8),
-            b'e' | b'E' => out.push(27),
-            b'f' => out.push(12),
-            b'v' => out.push(11),
-            b'\\' | b'\'' | b'"' | b'?' => out.push(e),
-            b'0'..=b'7' => {
-                i -= 1;
-                let v = digits(&mut i, 3, 8).unwrap_or(0);
-                out.push(v as u8);
-            }
-            b'x' => match digits(&mut i, 2, 16) {
-                Some(v) => out.push(v as u8),
-                None => out.extend_from_slice(b"\\x"),
-            },
-            b'u' | b'U' => {
-                let max = if e == b'u' { 4 } else { 8 };
-                match digits(&mut i, max, 16).and_then(char::from_u32) {
-                    Some(ch) => {
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    }
-                    None => {
-                        out.push(b'\\');
-                        out.push(e);
-                    }
-                }
-            }
-            b'c' if i < s.len() => {
-                out.push(s[i] & 0x1f);
-                i += 1;
-            }
-            _ => {
-                out.push(b'\\');
-                out.push(e);
-            }
-        }
-    }
-    out
+    crate::params::ansi_c_decode(s)
 }
 
 /// The home directory of `user`, from `/etc/passwd`.

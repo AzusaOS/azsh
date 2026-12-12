@@ -498,7 +498,8 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
         return Ok(out(&buf));
     }
 
-    if print {
+    // `export -p name` and `readonly -p name` export and set readonly.
+    if print && matches!(mode, Mode::Declare | Mode::Local) {
         let mut status = 0;
         let mut buf = Vec::new();
         for name in args {
@@ -693,7 +694,14 @@ fn declare_one(
     }
 
     // Attributes that shape the value go first, so that `declare -i
-    // x=1+1` stores 2.
+    // x=1+1` stores 2. `export -a name` and `readonly -a name` (no value)
+    // do not make arrays.
+    let mut attrs = *attrs;
+    if matches!(mode, Mode::Export | Mode::Readonly) && value.is_none() {
+        attrs.indexed = false;
+        attrs.assoc = false;
+    }
+    let attrs = &attrs;
     {
         let v = sh.vars.entry(&target);
         if v.value.is_none() && value.is_none() && (attrs.assoc || attrs.indexed) {

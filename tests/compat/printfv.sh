@@ -16,3 +16,8 @@ printf '%*d|\n' 99999999999999999999 1; echo $?
 printf '%*d|\n' 2147483648 1; echo $?
 printf '%.*d|\n' 2147483648 1; echo $?
 printf '%.*d|%*d|\n' -5 1 -3 2
+readonly -a ra; declare -p ra
+x=1; readonly -a x; declare -p x
+export -A ea; declare -p ea
+declare -A A=([a]=1); export -p A; declare -p A
+y=2; readonly -p y; declare -p y
