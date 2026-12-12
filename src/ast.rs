@@ -46,6 +46,10 @@ pub struct Param {
     pub index: Option<Subscript>,
     /// `${!name}`: the value names the parameter to expand.
     pub indirect: bool,
+    /// Written `$name` without braces, right before a brace or a comma:
+    /// brace expansion may put more name characters after it, which then
+    /// are part of the name (`$x{a,b}` is `$xa $xb`, as in bash).
+    pub bare: bool,
 }
 
 impl Param {
@@ -56,6 +60,7 @@ impl Param {
             op,
             index: None,
             indirect: false,
+            bare: false,
         }
     }
 }

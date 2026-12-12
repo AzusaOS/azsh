@@ -1065,6 +1065,10 @@ fn type_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 }
 
 fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    if !sh.opts.hashall {
+        sh.error("hash: hashing disabled");
+        return Ok(1);
+    }
     let (mut forget, mut delete, mut terse, mut list) = (false, false, false, false);
     let mut path: Option<Vec<u8>> = None;
     let mut i = 1;

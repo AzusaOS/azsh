@@ -29,13 +29,27 @@ fn atoms(w: &Word) -> Vec<Atom> {
 fn word(atoms: &[Atom]) -> Word {
     let mut out: Word = Vec::new();
     let mut lit = Vec::new();
+    // After a `$name` written without braces: name characters that
+    // follow are part of the name, as bash expands braces in the text.
+    let mut name_open = false;
     for a in atoms {
         match a {
-            Atom::Byte(b) => lit.push(*b),
+            Atom::Byte(b) => {
+                if name_open
+                    && (b.is_ascii_alphanumeric() || *b == b'_')
+                    && let Some(WordPart::Param(p)) = out.last_mut()
+                {
+                    p.name.push(*b);
+                    continue;
+                }
+                name_open = false;
+                lit.push(*b);
+            }
             Atom::Part(p) => {
                 if !lit.is_empty() {
                     out.push(WordPart::Lit(std::mem::take(&mut lit)));
                 }
+                name_open = matches!(p, WordPart::Param(p) if p.bare);
                 out.push(p.clone());
             }
         }

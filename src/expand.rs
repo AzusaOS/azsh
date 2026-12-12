@@ -198,7 +198,15 @@ impl Shell {
     /// Expands command words into fields.
     pub fn expand_words(&mut self, words: &[Word]) -> Result<Vec<Vec<u8>>, Flow> {
         let mut out = Vec::new();
-        for w in words.iter().flat_map(crate::brace::expand) {
+        let braces = self.opts.braceexpand;
+        let words = words.iter().flat_map(|w| {
+            if braces {
+                crate::brace::expand(w)
+            } else {
+                vec![w.clone()]
+            }
+        });
+        for w in words {
             let mut f = Fields::default();
             self.expand_parts(&w, &mut f, Ctx::Fields, false)?;
             f.finish(false);

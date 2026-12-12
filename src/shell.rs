@@ -1222,6 +1222,14 @@ impl Shell {
                 crate::print::command(&Command::Simple(cmd.clone())).into_bytes()
             })?;
         }
+        let keyed;
+        let cmd = match self.opts.keyword.then(|| keyword_assigns(cmd)).flatten() {
+            Some(c) => {
+                keyed = c;
+                &keyed
+            }
+            None => cmd,
+        };
         let argv = match self.expand_words(&cmd.words) {
             Ok(a) => a,
             Err(f) => return flow_status(f),
@@ -1293,12 +1301,7 @@ impl Shell {
         let path = if name.contains(&b'/') {
             Some(name.to_vec())
         } else {
-            let p = self
-                .vars
-                .get(b"PATH")
-                .unwrap_or(path::DEFAULT_PATH)
-                .to_vec();
-            self.resolver.find(name, &p)
+            self.find_command(name)
         };
         let Some(path) = path else {
             if let Some(applet) = applets::find(name) {
@@ -1337,6 +1340,21 @@ impl Shell {
                     sys::exit(status)
                 }
             }
+        }
+    }
+
+    /// Finds command `name` (which has no `/`) in `$PATH`: remembered
+    /// unless `set +h`.
+    pub fn find_command(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        let p = self
+            .vars
+            .get(b"PATH")
+            .unwrap_or(path::DEFAULT_PATH)
+            .to_vec();
+        if self.opts.hashall {
+            self.resolver.find(name, &p)
+        } else {
+            self.resolver.search(name, &p)
         }
     }
 
@@ -1504,12 +1522,7 @@ impl Shell {
         let path = if name.contains(&b'/') {
             Some(name.clone())
         } else {
-            let p = self
-                .vars
-                .get(b"PATH")
-                .unwrap_or(path::DEFAULT_PATH)
-                .to_vec();
-            self.resolver.find(name, &p)
+            self.find_command(name)
         };
         let Some(path) = path else {
             if let Some(applet) = applets::find(name) {
@@ -1716,6 +1729,47 @@ impl Shell {
             other => other,
         }
     }
+}
+
+/// `set -k`: `cmd` with its arguments written as assignments
+/// (`name=value`) moved to its assignments; `None` when there is none.
+fn keyword_assigns(cmd: &SimpleCommand) -> Option<SimpleCommand> {
+    let (first, rest) = cmd.words.split_first()?;
+    let mut out = cmd.clone();
+    out.words = vec![first.clone()];
+    for w in rest {
+        match word_as_assign(w) {
+            Some(a) => out.assigns.push(a),
+            None => out.words.push(w.clone()),
+        }
+    }
+    (out.words.len() < cmd.words.len()).then_some(out)
+}
+
+/// A word written as `name=value` or `name+=value`, as an assignment.
+fn word_as_assign(w: &Word) -> Option<Assign> {
+    let Some(WordPart::Lit(text)) = w.first() else {
+        return None;
+    };
+    let eq = text.iter().position(|&b| b == b'=')?;
+    let (name, append) = match text[..eq].strip_suffix(b"+") {
+        Some(n) => (n, true),
+        None => (&text[..eq], false),
+    };
+    if !crate::parser::is_name(name) {
+        return None;
+    }
+    let mut value = Vec::new();
+    if eq + 1 < text.len() {
+        value.push(WordPart::Lit(text[eq + 1..].to_vec()));
+    }
+    value.extend(w[1..].iter().cloned());
+    Some(Assign {
+        name: name.to_vec(),
+        index: None,
+        append,
+        value: AssignValue::Scalar(value),
+    })
 }
 
 /// Turns a flow that ends only the current command into its status.

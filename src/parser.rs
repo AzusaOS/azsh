@@ -1644,10 +1644,9 @@ impl<'a> Parser<'a> {
                     .unwrap_or(rest.len());
                 let name = rest[..end].to_vec();
                 self.pos += end;
-                Ok(Some(WordPart::Param(Box::new(Param::new(
-                    name,
-                    ParamOp::Plain,
-                )))))
+                let mut p = Param::new(name, ParamOp::Plain);
+                p.bare = matches!(self.peek(), Some(b'{' | b'}' | b','));
+                Ok(Some(WordPart::Param(Box::new(p))))
             }
             _ => Ok(None),
         }
