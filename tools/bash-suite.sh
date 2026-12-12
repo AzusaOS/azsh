@@ -105,7 +105,9 @@ run_one() {
 	(
 		cd "$dir/tests" || exit 2
 		unset BASH_ENV ENV CDPATH GLOBIGNORE POSIXLY_CORRECT OLDPWD
-		THIS_SH=$shell BASH_TSTOUT=$dir/tstout BUILD_DIR=$dir TMPDIR=$dir/tmp \
+		# azsh keeps the host's /usr/bin in PATH, as the tests want awk
+		# and others from it.
+		AZSH_SYSTEM_PATH=1 THIS_SH=$shell BASH_TSTOUT=$dir/tstout BUILD_DIR=$dir TMPDIR=$dir/tmp \
 			PATH=.:$dir/tests:$PATH timeout -k 5 "$limit" sh "./run-$name" </dev/null >"$dir/out" 2>"$dir/err"
 	)
 	st=$?
@@ -118,6 +120,10 @@ run_one() {
 		r=PASS
 	fi
 	if [ $r != PASS ]; then
+		# `diff` calls output with a NUL in it binary: show it as text.
+		sed -n 's/^Binary files \(.*\) and \(.*\) differ$/\1\n\2/p' "$dir/out" | {
+			read -r a && read -r b && (cd "$dir/tests" && diff -a "$a" "$b") >>"$dir/out"
+		}
 		cp "$dir/out" "$diffs/$name.diff"
 	fi
 	echo $r >"$work/res/$name"

@@ -165,6 +165,10 @@ impl Shell {
             }
         });
         for w in words {
+            let w = match self.opts.posix {
+                false => assignment_tildes(&w).unwrap_or(w),
+                true => w,
+            };
             let mut f = Fields::default();
             self.expand_parts(&w, &mut f, Ctx::Fields, false)?;
             f.finish(false);
@@ -1240,6 +1244,46 @@ pub(crate) fn case_map(v: &[u8], op: CaseOp, all: bool, pat: &[u8]) -> Vec<u8> {
 /// The backslash escapes of `$'...'` (for `${v@E}`).
 pub(crate) fn ansi_c_unescape(s: &[u8]) -> Vec<u8> {
     crate::params::ansi_c_decode(s)
+}
+
+/// A word that reads as an assignment, `name=~/bin:~/sbin`, has its
+/// tildes after `=` and `:` expanded even as an argument (bash, outside
+/// posix mode): the word with those `Tilde` parts, `None` if it is not one.
+fn assignment_tildes(w: &Word) -> Option<Word> {
+    let Some(WordPart::Lit(first)) = w.first() else {
+        return None;
+    };
+    let eq = first.iter().position(|&b| b == b'=')?;
+    let mut name = &first[..eq];
+    name = name.strip_suffix(b"+").unwrap_or(name);
+    if let Some(open) = name.iter().position(|&b| b == b'[') {
+        if !name.ends_with(b"]") {
+            return None;
+        }
+        name = &name[..open];
+    }
+    let rest = &first[eq + 1..];
+    if !is_name(name) || !(rest.starts_with(b"~") || rest.windows(2).any(|p| p == b":~")) {
+        return None;
+    }
+    // `=` reads as a `:`, so that the first tilde is found the same way.
+    let mut lit = vec![b':'];
+    lit.extend_from_slice(rest);
+    let mut tail = vec![WordPart::Lit(lit)];
+    tail.extend_from_slice(&w[1..]);
+    let mut tail = crate::parser::colon_tildes(tail);
+    match tail.first_mut() {
+        Some(WordPart::Lit(l)) => {
+            l.remove(0);
+        }
+        _ => return None,
+    }
+    let mut out = vec![WordPart::Lit(first[..=eq].to_vec())];
+    out.extend(
+        tail.into_iter()
+            .filter(|p| !matches!(p, WordPart::Lit(l) if l.is_empty())),
+    );
+    Some(out)
 }
 
 /// The home directory of `user`, from `/etc/passwd`.

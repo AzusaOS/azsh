@@ -1,0 +1,31 @@
+a=/h a=b:/h x:~ 1a=~ a[1]=/h a=~ a=~ a=/h/x:/h:b a+=/h a=~x
+a=/h/d
+SQUOTE=\'
+VHASH=ab#cd
+VHASH2='#abcd'
+VOK=a,%+=b@c
+VSP='a b'
+VT2='a=~'
+VTILDE='~'
+bashsuite.sh: line 17: getopts: -a: invalid option
+getopts: usage: getopts optstring name [arg ...]
+status 2
+opt: x
+opt: y
+opt: a
+opt: b
+opt: c
+opt: z
+got a
+OPTARG= x=?
+3 3
+3 x3y f 1 {a}
+$'\E\034\035\036\037\177\001' 7
+éAA\q
+hello hello
+set -o posix
+7
+7
+set +o posix
+a=/h
+[exit 0]

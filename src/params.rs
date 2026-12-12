@@ -942,7 +942,7 @@ impl Shell {
     /// Applies the attributes of `name` to a value being assigned:
     /// integer evaluation (adding to `cur` for `+=`), case conversion.
     /// Without `-i`, `+=` appends to `cur`.
-    fn convert_value(
+    pub(crate) fn convert_value(
         &mut self,
         name: &[u8],
         value: Vec<u8>,
@@ -1052,6 +1052,10 @@ impl Shell {
         }
         if resolved == b"PATH" {
             self.resolver.clear();
+        }
+        // An assignment to OPTIND restarts `getopts` (bash).
+        if resolved == b"OPTIND" {
+            self.misc.getopts_char = 0;
         }
         // As bash: setting `POSIXLY_CORRECT` turns POSIX mode on.
         if resolved == b"POSIXLY_CORRECT" && !self.opts.posix {

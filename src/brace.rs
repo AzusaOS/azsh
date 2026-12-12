@@ -73,8 +73,10 @@ pub fn expand(w: &Word) -> Vec<Word> {
         return vec![w.clone()];
     }
     let had_tilde = matches!(w.first(), Some(WordPart::Tilde(_)));
-    let out = expand_atoms(&atoms(w));
-    if out.len() == 1 {
+    let atoms = atoms(w);
+    let out = expand_atoms(&atoms);
+    // `{3..3}` is one word, but expanded.
+    if out.len() == 1 && out[0] == atoms {
         return vec![w.clone()];
     }
     out.iter()
@@ -365,6 +367,7 @@ mod tests {
     fn sequences() {
         // Expected values from bash 5.3.
         assert_eq!(j("{1..5}"), "1 2 3 4 5");
+        assert_eq!(j("x{3..3}y {f..f} {1..20..20} {a}"), "x3y f 1 {a}");
         assert_eq!(j("{01..10}"), "01 02 03 04 05 06 07 08 09 10");
         assert_eq!(j("{-3..3}"), "-3 -2 -1 0 1 2 3");
         assert_eq!(j("{5..1}"), "5 4 3 2 1");

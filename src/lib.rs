@@ -79,7 +79,8 @@ options:
   --noediting   do not use the line editor in an interactive shell
   --rcfile FILE read FILE instead of ~/.azshrc
   --posix       interactive shells read $ENV instead of ~/.azshrc
-  --system-path keep the host's /bin, /usr/bin... in PATH (no @/bin rewrite)
+  --system-path keep the host's /bin, /usr/bin... in PATH (no @/bin rewrite;
+                also when AZSH_SYSTEM_PATH is set and not empty)
   --applet NAME run a built-in fallback utility
   --applets     list the built-in fallback utilities
   --version     print the version
@@ -229,6 +230,11 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         i += 1;
     }
     let mut rest: Vec<Vec<u8>> = args[i.min(args.len())..].to_vec();
+    // The environment's form of --system-path, which reaches the shells a
+    // script starts as well.
+    if std::env::var_os("AZSH_SYSTEM_PATH").is_some_and(|v| !v.is_empty()) {
+        keep_path = true;
+    }
 
     let mut sh = Shell::new(arg0.clone(), keep_path);
     // Catch Ctrl-C: a script decides between two commands whether it ends.

@@ -186,7 +186,14 @@ fn set_quote(v: &[u8], posix: bool) -> Vec<u8> {
         b'#' => i == 0,
         _ => b" \t\n'\"\\|&;()<>!{}*[?]^$`".contains(&c),
     });
-    if meta { single_quote(v) } else { v.to_vec() }
+    if !meta {
+        v.to_vec()
+    } else if v == b"'" {
+        // bash's sh_single_quote of a lone quote.
+        b"\\'".to_vec()
+    } else {
+        single_quote(v)
+    }
 }
 
 /// The `name=value` line `set` and `declare` (no arguments) print, if the
@@ -1137,7 +1144,8 @@ pub fn mapfile(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             continue;
         }
         let mut line = line;
-        if strip && line.last() == Some(&delim) {
+        // A NUL delimiter never stays: bash's strings end at it.
+        if (strip || delim == 0) && line.last() == Some(&delim) {
             line.pop();
         }
         if let Some(cb) = &callback

@@ -1826,9 +1826,12 @@ impl Shell {
                 match self.expand_assignment(w) {
                     Ok(mut v) => {
                         if a.append {
-                            let mut cur = self.var_scalar(&a.name).unwrap_or_default();
-                            cur.append(&mut v);
-                            v = cur;
+                            // `-i x; x+=5 cmd` adds.
+                            let cur = self.var_scalar(&a.name).unwrap_or_default();
+                            v = match self.convert_value(&a.name, v, Some(cur)) {
+                                Ok(v) => v,
+                                Err(f) => return flow_status(f),
+                            };
                         }
                         assigns.push((a.name.clone(), v))
                     }
@@ -2493,6 +2496,7 @@ impl Shell {
         self.push_frame(&argv[0]);
         self.func_depth += 1;
         let saved_traps = self.enter_function_traps();
+        let saved_getopts = (self.misc.getopts_char, self.misc.getopts_optind);
         let def_line = self.func_lines.get(&argv[0]).copied().unwrap_or(0);
         // With `set -T`, the `DEBUG` trap runs again as the function starts
         // (bash), at the line of its definition, and may skip its body
@@ -2527,6 +2531,11 @@ impl Shell {
             (r, _) => r,
         };
         self.restore_function_traps(saved_traps);
+        // A function with its own `local OPTIND` leaves the caller's
+        // `getopts` where it was, in the middle of `-xyz` (bash).
+        if self.vars.is_local(b"OPTIND") {
+            (self.misc.getopts_char, self.misc.getopts_optind) = saved_getopts;
+        }
         self.func_depth -= 1;
         self.pop_frame();
         self.vars.pop_scope();

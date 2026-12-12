@@ -2725,7 +2725,7 @@ fn assignment_tildes(word: Word) -> Word {
 
 /// Tilde expansion after the `:`s of an assignment value
 /// (`PATH=~/bin:~x/bin`): splits the unquoted text into `Tilde` parts.
-fn colon_tildes(word: Word) -> Word {
+pub(crate) fn colon_tildes(word: Word) -> Word {
     let n = word.len();
     let mut out = Vec::with_capacity(n);
     for (pi, part) in word.into_iter().enumerate() {

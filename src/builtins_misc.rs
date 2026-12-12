@@ -189,6 +189,15 @@ pub fn unalias(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 /// `getopts optstring name [arg ...]`
 pub fn getopts(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let a = match a.get(1).map(Vec::as_slice) {
+        Some(b"--") => &a[1..],
+        Some([b'-', c, ..]) => {
+            sh.error(format!("getopts: -{}: invalid option", *c as char));
+            crate::builtins::usage("getopts: usage: getopts optstring name [arg ...]");
+            return Ok(2);
+        }
+        _ => a,
+    };
     if a.len() < 3 {
         crate::builtins::usage("getopts: usage: getopts optstring name [arg ...]");
         return Ok(2);
@@ -211,15 +220,27 @@ pub fn getopts(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         .and_then(|v| std::str::from_utf8(v).ok()?.trim().parse::<i64>().ok())
         .unwrap_or(1)
         .max(1) as usize;
-    if optind != sh.misc.getopts_optind {
+    // A reset of OPTIND, or arguments shifted away under getopts.
+    if optind != sh.misc.getopts_optind
+        || args
+            .get(optind - 1)
+            .is_none_or(|a| sh.misc.getopts_char >= a.len())
+    {
         sh.misc.getopts_char = 0;
     }
     let me = sh.arg0.clone();
     let finish = |sh: &mut Shell, optind: usize, opt: &[u8], optarg: Option<Vec<u8>>| -> Exec {
         sh.misc.getopts_optind = optind;
+        let at = sh.misc.getopts_char;
         sh.set_var(b"OPTIND", optind.to_string())?;
+        sh.misc.getopts_char = at;
         match optarg {
-            Some(v) => sh.set_var(b"OPTARG", v)?,
+            // A read-only OPTARG is reported; the option is still set.
+            Some(v) => {
+                if let Err(crate::shell::Flow::Exit(n)) = sh.set_var(b"OPTARG", v) {
+                    return Err(crate::shell::Flow::Exit(n));
+                }
+            }
             None => {
                 let _ = sh.vars.unset(b"OPTARG");
             }
