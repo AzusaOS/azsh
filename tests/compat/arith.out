@@ -210,4 +210,10 @@ x: line 1: 'a' : arithmetic syntax error: operand expected (error token is "'a' 
 [1]
 1
 [0]
+1 0 3
+[0]
+x: line 1: 1 || 1 @ 2 : arithmetic syntax error: invalid arithmetic operator (error token is "@ 2 ")
+[1]
+x: line 1: 0 && x=1=2 : attempted assignment to non-variable (error token is "=1=2 ")
+[1]
 [exit 0]

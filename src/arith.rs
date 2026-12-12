@@ -376,7 +376,8 @@ impl P<'_, '_> {
             if skip {
                 self.noeval -= 1;
             }
-            val1 = (val1 != 0 || val2? != 0) as i64;
+            let val2 = val2?;
+            val1 = (val1 != 0 || val2 != 0) as i64;
             self.lasttok = Tok::Lor;
         }
         Ok(val1)
@@ -393,7 +394,8 @@ impl P<'_, '_> {
             if skip {
                 self.noeval -= 1;
             }
-            val1 = (val1 != 0 && val2? != 0) as i64;
+            let val2 = val2?;
+            val1 = (val1 != 0 && val2 != 0) as i64;
             self.lasttok = Tok::Land;
         }
         Ok(val1)
@@ -475,6 +477,9 @@ impl P<'_, '_> {
                 return Ok(1);
             }
             if val2 < 0 {
+                if self.noeval > 0 {
+                    return Ok(1);
+                }
                 return Err(self.error("exponent less than 0"));
             }
             return Ok(ipow(val1, val2));
