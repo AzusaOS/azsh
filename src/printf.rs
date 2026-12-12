@@ -12,13 +12,8 @@ use ext::Ld;
 
 /// Appends `c` (a code point) as UTF-8.
 fn push_char(out: &mut Vec<u8>, c: u32) {
-    match char::from_u32(c) {
-        Some(ch) => {
-            let mut b = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
-        }
-        None => out.push(b'?'),
-    }
+    // As bash: UTF-8 even for what is not a character.
+    crate::params::utf8_encode(c, out);
 }
 
 /// How escapes are read: in a format, in a `%b` argument, or by `echo`.
@@ -119,6 +114,16 @@ pub fn escape_at(
 /// Interprets the escapes of `s` in `mode`. Returns `false` when `\c`
 /// asked to stop all output.
 pub fn expand_escapes(s: &[u8], mode: EscapeMode, out: &mut Vec<u8>) -> bool {
+    expand_escapes_warn(s, mode, out, &mut |_| {})
+}
+
+/// [`expand_escapes`], reporting errors through `warn`.
+fn expand_escapes_warn(
+    s: &[u8],
+    mode: EscapeMode,
+    out: &mut Vec<u8>,
+    warn: &mut dyn FnMut(&str),
+) -> bool {
     let mut i = 0;
     while i < s.len() {
         if s[i] != b'\\' {
@@ -126,7 +131,7 @@ pub fn expand_escapes(s: &[u8], mode: EscapeMode, out: &mut Vec<u8>) -> bool {
             i += 1;
             continue;
         }
-        match escape_at(s, i + 1, mode, out, &mut |_| {}) {
+        match escape_at(s, i + 1, mode, out, warn) {
             Some(n) => i = n,
             None => return false,
         }
@@ -617,7 +622,7 @@ pub fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     let args = &a[i + 1..];
     let mut buf = Vec::new();
-    let status = format(sh, fmt, args, &mut buf);
+    let status = format_to(sh, fmt, args, &mut buf, var.is_none());
     match var {
         Some(v) => {
             match element {
@@ -627,8 +632,8 @@ pub fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             Ok(status)
         }
         None => {
-            if sys::write_all(1, &buf).is_err() {
-                sh.error("printf: write error: Broken pipe");
+            if let Err(e) = sys::write_all(1, &buf) {
+                sh.error(format!("printf: write error: {}", sys::strerror(e)));
                 return Ok(1);
             }
             Ok(status)
@@ -639,6 +644,17 @@ pub fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 /// Formats `args` with `fmt` into `buf`, reusing the format while
 /// arguments remain. Returns the status.
 pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -> i32 {
+    format_to(sh, fmt, args, buf, false)
+}
+
+/// Writes an error message.
+fn perr(sh: &Shell, _buf: &mut Vec<u8>, _stream: bool, msg: impl AsRef<str>) {
+    sh.error(msg);
+}
+
+/// [`format`]; with `stream`, the output of each pass over the format is
+/// written out as it ends.
+fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, stream: bool) -> i32 {
     let mut ai = 0;
     let mut status = 0;
     let mut warnings: Vec<String> = Vec::new();
@@ -652,6 +668,9 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                     warnings.push(w.to_string())
                 })
                 .unwrap_or(fmt.len());
+                for w in warnings.drain(..) {
+                    perr(sh, buf, stream, format!("printf: {w}"));
+                }
                 continue;
             }
             if c != b'%' {
@@ -678,7 +697,12 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                 }
                 i += 1;
             }
-            let next_num = |sh: &mut Shell, ai: &mut usize, st: &mut i32, signed: bool| -> i128 {
+            let next_num = |sh: &mut Shell,
+                            buf: &mut Vec<u8>,
+                            ai: &mut usize,
+                            st: &mut i32,
+                            signed: bool|
+             -> i128 {
                 let arg = args.get(*ai);
                 *ai += 1;
                 match arg {
@@ -687,14 +711,21 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                         let (v, e) = parse_int(a, signed);
                         match e {
                             Some(NumErr::Invalid) => {
-                                sh.error(format!("printf: {}: {}", lossy(a), bad_number(a)));
+                                perr(
+                                    sh,
+                                    buf,
+                                    stream,
+                                    format!("printf: {}: {}", lossy(a), bad_number(a)),
+                                );
                                 *st = 1;
                             }
                             Some(NumErr::Range) => {
-                                sh.error(format!(
-                                    "printf: {}: Numerical result out of range",
-                                    lossy(a)
-                                ));
+                                perr(
+                                    sh,
+                                    buf,
+                                    stream,
+                                    format!("printf: {}: Numerical result out of range", lossy(a)),
+                                );
                                 *st = 1;
                             }
                             None => {}
@@ -705,25 +736,31 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
             };
             // A `*` width or precision: an `int`; out of its range, an
             // error, and none.
-            let star = |sh: &mut Shell, ai: &mut usize, st: &mut i32| -> Option<i128> {
-                let mut err = 0;
-                let v = next_num(sh, ai, &mut err, true);
-                if err != 0 {
-                    *st = err;
-                }
-                if (i32::MIN as i128..=i32::MAX as i128).contains(&v) {
-                    return Some(v);
-                }
-                if err == 0 {
-                    let a = args.get(*ai - 1).map_or(Default::default(), |a| lossy(a));
-                    sh.error(format!("printf: {a}: Numerical result out of range"));
-                    *st = 1;
-                }
-                None
-            };
+            let star =
+                |sh: &mut Shell, buf: &mut Vec<u8>, ai: &mut usize, st: &mut i32| -> Option<i128> {
+                    let mut err = 0;
+                    let v = next_num(sh, buf, ai, &mut err, true);
+                    if err != 0 {
+                        *st = err;
+                    }
+                    if (i32::MIN as i128..=i32::MAX as i128).contains(&v) {
+                        return Some(v);
+                    }
+                    if err == 0 {
+                        let a = args.get(*ai - 1).map_or(Default::default(), |a| lossy(a));
+                        perr(
+                            sh,
+                            buf,
+                            stream,
+                            format!("printf: {a}: Numerical result out of range"),
+                        );
+                        *st = 1;
+                    }
+                    None
+                };
             if fmt.get(i) == Some(&b'*') {
                 i += 1;
-                let w = star(sh, &mut ai, &mut status).unwrap_or(0);
+                let w = star(sh, buf, &mut ai, &mut status).unwrap_or(0);
                 if w < 0 {
                     spec.left = true;
                 }
@@ -738,7 +775,7 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                 i += 1;
                 if fmt.get(i) == Some(&b'*') {
                     i += 1;
-                    let p = star(sh, &mut ai, &mut status).unwrap_or(-1);
+                    let p = star(sh, buf, &mut ai, &mut status).unwrap_or(-1);
                     spec.prec = (p >= 0).then_some(p.min(1 << 20) as usize);
                 } else {
                     let mut p = 0usize;
@@ -756,20 +793,30 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
             let mut time_fmt: Option<&[u8]> = None;
             if fmt.get(i) == Some(&b'(') {
                 let Some(close) = fmt[i..].iter().position(|&c| c == b')') else {
-                    sh.error("printf: `(': missing time format specification");
+                    perr(
+                        sh,
+                        buf,
+                        stream,
+                        "printf: `(': missing time format specification",
+                    );
                     status = 1;
                     break 'outer;
                 };
                 time_fmt = Some(&fmt[i + 1..i + close]);
                 i += close + 1;
                 if fmt.get(i) != Some(&b'T') {
-                    sh.error("printf: `(': missing time format specification");
+                    perr(
+                        sh,
+                        buf,
+                        stream,
+                        "printf: `(': missing time format specification",
+                    );
                     status = 1;
                     break 'outer;
                 }
             }
             let Some(&conv) = fmt.get(i) else {
-                sh.error("printf: `%': missing format character");
+                perr(sh, buf, stream, "printf: `%': missing format character");
                 status = 1;
                 break 'outer;
             };
@@ -783,8 +830,15 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                 b'b' => {
                     ai += 1;
                     let mut o = Vec::new();
-                    let go_on =
-                        expand_escapes(arg.map_or(&[][..], Vec::as_slice), EscapeMode::Arg, &mut o);
+                    let go_on = expand_escapes_warn(
+                        arg.map_or(&[][..], Vec::as_slice),
+                        EscapeMode::Arg,
+                        &mut o,
+                        &mut |w| warnings.push(w.to_string()),
+                    );
+                    for w in warnings.drain(..) {
+                        perr(sh, buf, stream, format!("printf: {w}"));
+                    }
                     buf.extend_from_slice(&pad_str(&spec, &o));
                     if !go_on {
                         break 'outer;
@@ -803,6 +857,8 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                     }
                     pad_str(&spec, &quote(s))
                 }
+                // `%n` stores nothing here.
+                b'n' => continue,
                 b'c' => {
                     ai += 1;
                     // An empty or missing argument is a NUL byte, as C's.
@@ -811,7 +867,7 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                     pad_str(&spec, &s)
                 }
                 b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => {
-                    let v = next_num(sh, &mut ai, &mut status, matches!(conv, b'd' | b'i'));
+                    let v = next_num(sh, buf, &mut ai, &mut status, matches!(conv, b'd' | b'i'));
                     fmt_int(&spec, conv, v)
                 }
                 b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
@@ -822,14 +878,24 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                             let (v, e) = parse_float(a);
                             match e {
                                 Some(NumErr::Invalid) => {
-                                    sh.error(format!("printf: {}: {}", lossy(a), bad_number(a)));
+                                    perr(
+                                        sh,
+                                        buf,
+                                        stream,
+                                        format!("printf: {}: {}", lossy(a), bad_number(a)),
+                                    );
                                     status = 1;
                                 }
                                 Some(NumErr::Range) => {
-                                    sh.error(format!(
-                                        "printf: {}: Numerical result out of range",
-                                        lossy(a)
-                                    ));
+                                    perr(
+                                        sh,
+                                        buf,
+                                        stream,
+                                        format!(
+                                            "printf: {}: Numerical result out of range",
+                                            lossy(a)
+                                        ),
+                                    );
                                     status = 1;
                                 }
                                 None => {}
@@ -846,7 +912,12 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                         Some(a) => {
                             let (v, e) = parse_int(a, true);
                             if e.is_some() {
-                                sh.error(format!("printf: {}: {}", lossy(a), bad_number(a)));
+                                perr(
+                                    sh,
+                                    buf,
+                                    stream,
+                                    format!("printf: {}: {}", lossy(a), bad_number(a)),
+                                );
                                 status = 1;
                             }
                             v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
@@ -864,22 +935,34 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
                     pad_str(&spec, &crate::tz::strftime(tf, &tm))
                 }
                 _ => {
-                    sh.error(format!(
-                        "printf: `{}': invalid format character",
-                        conv as char
-                    ));
+                    perr(
+                        sh,
+                        buf,
+                        stream,
+                        format!("printf: `{}': invalid format character", conv as char),
+                    );
                     status = 1;
                     break 'outer;
                 }
             };
             buf.extend_from_slice(&formatted);
         }
+        // bash writes the output of each pass over the format (errors
+        // come before what their pass prints).
+        if stream && !buf.is_empty() {
+            let r = sys::write_all(1, buf);
+            buf.clear();
+            if let Err(e) = r {
+                sh.error(format!("printf: write error: {}", sys::strerror(e)));
+                return 1;
+            }
+        }
         if ai == start_ai || ai >= args.len() {
             break;
         }
     }
     for w in warnings {
-        sh.error(format!("printf: {w}"));
+        perr(sh, buf, stream, format!("printf: {w}"));
     }
     status
 }

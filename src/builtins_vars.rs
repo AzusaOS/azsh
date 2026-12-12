@@ -391,6 +391,25 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
                 (Mode::Declare | Mode::Local, b'I') => {}
                 _ => {
                     sh.error(format!("{bname}: -{}: invalid option", c as char));
+                    crate::builtins::usage(&match mode {
+                        Mode::Declare => format!(
+                            "{bname}: usage: {bname} [-aAfFgiIlnrtux] {} or {bname} -p [-aAfFilnrtux] [name ...]",
+                            if bname == "typeset" {
+                                "name[=value] ..."
+                            } else {
+                                "[name[=value] ...]"
+                            }
+                        ),
+                        Mode::Local => "local: usage: local [option] name[=value] ...".into(),
+                        Mode::Export => {
+                            "export: usage: export [-fn] [name[=value] ...] or export -p [-f]"
+                                .into()
+                        }
+                        Mode::Readonly => {
+                            "readonly: usage: readonly [-aAf] [name[=value] ...] or readonly -p"
+                                .into()
+                        }
+                    });
                     return Ok(2);
                 }
             }
@@ -501,13 +520,15 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
     // `export -p name` and `readonly -p name` export and set readonly.
     if print && matches!(mode, Mode::Declare | Mode::Local) {
         let mut status = 0;
-        let mut buf = Vec::new();
+        let buf = Vec::new();
         for name in args {
             match sh.vars.var(name) {
                 Some(v) => {
+                    // Written at once: errors come in order.
                     let v = v.clone();
-                    buf.extend_from_slice(&declare_line(sh, name, &v));
-                    buf.push(b'\n');
+                    let mut line = declare_line(sh, name, &v);
+                    line.push(b'\n');
+                    out(&line);
                 }
                 None => {
                     sh.error(format!("{bname}: {}: not found", lossy(name)));
@@ -656,6 +677,10 @@ fn declare_one(
         _ => false,
     };
     if make_local && !sh.vars.is_local(name) {
+        if sh.vars.var(name).is_some_and(|v| v.readonly) {
+            sh.error(format!("{bname}: {}: readonly variable", lossy(name)));
+            return Err(Flow::Error(1));
+        }
         let inherit = sh.shopt.localvar_inherit;
         sh.vars.make_local_with(name, inherit);
     }
@@ -708,7 +733,7 @@ fn declare_one(
             v.empty_decl = true;
         }
         if attrs.assoc && !v.is_assoc() {
-            if v.is_indexed() && v.value.as_ref().is_some_and(|x| !x.is_empty()) {
+            if v.is_indexed() {
                 sh.error(format!(
                     "{bname}: {}: cannot convert indexed to associative array",
                     lossy(&target)
@@ -761,6 +786,13 @@ fn declare_one(
                 ));
                 return Err(Flow::Error(1));
             }
+            if value == Some(name) {
+                sh.error(format!(
+                    "{bname}: {}: nameref variable self references not allowed",
+                    lossy(name)
+                ));
+                return Err(Flow::Error(1));
+            }
             let v = sh.vars.entry(name);
             v.nameref = true;
             if let Some(val) = value {
@@ -770,6 +802,16 @@ fn declare_one(
             sh.vars.entry(name).nameref = false;
         }
     } else if let Some(val) = value {
+        if sub.is_none()
+            && sh
+                .vars
+                .var(name)
+                .is_some_and(|v| v.nameref && v.scalar().is_none_or(<[u8]>::is_empty))
+            && !crate::params::valid_ref_target(val)
+        {
+            sh.error(format!("{bname}: `{}': not a valid identifier", lossy(val)));
+            return Err(Flow::Error(1));
+        }
         let is_compound = val.first() == Some(&b'(')
             && val.last() == Some(&b')')
             && sub.is_none()
@@ -813,6 +855,7 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 b'n' => nameref = true,
                 _ => {
                     sh.error(format!("unset: -{}: invalid option", c as char));
+                    crate::builtins::usage("unset: usage: unset [-f] [-v] [-n] [name ...]");
                     return Ok(2);
                 }
             }
@@ -835,6 +878,13 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             continue;
         }
         let base = split_subscript(name).map_or(name.as_slice(), |(b, _)| b);
+        // `x[` (no `]`): ignored, as bash.
+        if let Some(open) = name.iter().position(|&c| c == b'[')
+            && split_subscript(name).is_none()
+            && is_name(&name[..open])
+        {
+            continue;
+        }
         if !is_name(base) {
             sh.error(format!("unset: `{}': not a valid identifier", lossy(name)));
             status = 1;

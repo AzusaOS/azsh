@@ -21,3 +21,21 @@ x=1; readonly -a x; declare -p x
 export -A ea; declare -p ea
 declare -A A=([a]=1); export -p A; declare -p A
 y=2; readonly -p y; declare -p y
+printf '%d\n' ' 12' '12 ' '+3' '-0x10' '010' '08'; echo $?
+printf 'a%'; echo $?
+printf 'ab\x'; echo
+printf '%b|\n' '\x41\x' 'a\xg'
+printf '\u'; echo; printf '\uzz\n'
+printf '\U110000\ud800\n' | /usr/bin/od -An -c
+printf '[%n]\n'
+printf '%s' a > /dev/full; echo $?
+declare -n r=r; echo $?
+declare -n s; s=5; echo $?
+declare -n t; declare t=5; echo $?
+readonly ro=1; f() { local ro=2; echo "$ro"; }; f; echo $?
+declare -a ia; declare -A ia; echo $?
+unset 'x['; echo $?
+declare -Z; echo $?
+f() { local -Z; }; f; echo $?
+export -Z; readonly -Z; unset -Z; echo $?
+declare -n u=x; unset u; declare -p u x; echo $?

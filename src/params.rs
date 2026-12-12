@@ -306,6 +306,11 @@ impl crate::arith::Env for ShellArith<'_> {
     }
 }
 
+/// Whether `v` can be what a nameref names: a variable or an element.
+pub(crate) fn valid_ref_target(v: &[u8]) -> bool {
+    crate::parser::is_name(v) || split_subscript(v).is_some_and(|(b, _)| crate::parser::is_name(b))
+}
+
 /// The body of `items` if it is exactly the definition of function
 /// `name`, alone.
 fn lone_funcdef(items: &[crate::ast::ListItem], name: &[u8]) -> Option<Rc<crate::ast::Command>> {
@@ -975,6 +980,17 @@ impl Shell {
                 _ => {}
             }
         }
+        // A nameref without a target: the value names one.
+        if self
+            .vars
+            .var(&resolved)
+            .is_some_and(|v| v.nameref && v.scalar().is_none_or(<[u8]>::is_empty))
+            && !valid_ref_target(&value)
+        {
+            return Err(self
+                .report_error(format!("`{}': not a valid identifier", lossy(&value)))
+                .unwrap_or(Flow::Error(1)));
+        }
         let cur = if append {
             Some(self.var_scalar(name).unwrap_or_default())
         } else {
@@ -1474,7 +1490,7 @@ pub fn ansi_c_decode(s: &[u8]) -> Vec<u8> {
 
 /// `v` in UTF-8, the original (up to 6 bytes) encoding: values that are
 /// not characters (surrogates, past U+10FFFF) too, as bash.
-fn utf8_encode(v: u32, out: &mut Vec<u8>) {
+pub(crate) fn utf8_encode(v: u32, out: &mut Vec<u8>) {
     if v > 0x7fff_ffff {
         return;
     }
