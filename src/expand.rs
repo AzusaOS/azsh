@@ -265,6 +265,10 @@ impl Shell {
                     let out = self.command_substitution(prog);
                     self.emit(f, &out, ctx, in_dq);
                 }
+                WordPart::FunSub(prog, reply) => {
+                    let out = self.function_substitution(prog, *reply)?;
+                    self.emit(f, &out, ctx, in_dq);
+                }
                 WordPart::ProcSub(write, prog) => {
                     let path = self.process_substitution(prog, *write)?;
                     f.quoted(&path);

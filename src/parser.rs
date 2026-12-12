@@ -154,6 +154,8 @@ pub struct Parser<'a> {
     /// Reading the pattern right of `==` in `[[ ]]`, where extended
     /// patterns are always allowed.
     cond_pattern: bool,
+    /// `${ list; }` being read: its `}` ends it wherever it is.
+    funsub: usize,
 }
 
 fn is_meta(b: u8) -> bool {
@@ -198,6 +200,7 @@ impl<'a> Parser<'a> {
             dq_default: false,
             extglob: true,
             cond_pattern: false,
+            funsub: 0,
         }
     }
 
@@ -509,9 +512,10 @@ impl<'a> Parser<'a> {
             .position(|&b| is_meta(b) || matches!(b, b'"' | b'\'' | b'\\' | b'$' | b'`'))
             .unwrap_or(rest.len());
         let word = &rest[..end];
-        // A quote or expansion right after makes it another word.
+        // A quote or expansion right after makes it another word, except
+        // for the `}` that ends `${ list; }`.
         match rest.get(end) {
-            Some(b'"' | b'\'' | b'\\' | b'$' | b'`') => b"",
+            Some(b'"' | b'\'' | b'\\' | b'$' | b'`') if !(self.funsub > 0 && word == b"}") => b"",
             _ => word,
         }
     }
@@ -2205,6 +2209,37 @@ impl<'a> Parser<'a> {
                 }
             }
             b'(' => self.parse_dollar_paren(),
+            b'{' if matches!(self.peek_at(1), Some(b' ' | b'\t' | b'\n' | b'|')) => {
+                // `${ list; }`, `${| list; }`.
+                self.pos += 1;
+                let reply = self.eat(b"|");
+                self.funsub += 1;
+                let r = self.parse_compound_list(&[b"}"]).and_then(|prog| {
+                    self.skip_linebreaks()?;
+                    if !self.eat_reserved(b"}") {
+                        return self.unexpected();
+                    }
+                    Ok(prog)
+                });
+                self.funsub -= 1;
+                let prog = r.map_err(|mut e| {
+                    if e.incomplete
+                        && !e
+                            .msg
+                            .starts_with("unexpected EOF while looking for matching")
+                    {
+                        e.msg = "unexpected EOF while looking for matching `}'".into();
+                    }
+                    if e.msg.starts_with("syntax error near unexpected token")
+                        && !e.msg.ends_with("`}'")
+                        && !e.msg.contains("while looking for")
+                    {
+                        e.msg.push_str(" while looking for matching `}'");
+                    }
+                    e
+                })?;
+                Ok(Some(WordPart::FunSub(prog, reply)))
+            }
             b'{' => {
                 let start = self.pos - 1;
                 self.pos += 1;
@@ -2917,6 +2952,7 @@ fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
             }
             WordPart::CmdSub(_)
             | WordPart::Backquote(..)
+            | WordPart::FunSub(..)
             | WordPart::Arith(_)
             | WordPart::OldArith(_)
             | WordPart::ProcSub(..)

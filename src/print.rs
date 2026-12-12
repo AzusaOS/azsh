@@ -309,6 +309,16 @@ fn word_into(out: &mut String, w: &[WordPart], ctx: Ctx) {
                 word_into(out, e, Ctx::Raw);
                 out.push(']');
             }
+            WordPart::FunSub(p, reply) => {
+                out.push_str(if *reply { "${|" } else { "${ " });
+                let text = comsub_text(p);
+                let text = text.strip_prefix(' ').unwrap_or(&text);
+                out.push_str(text);
+                if !text.ends_with(['\n', ';', '&']) {
+                    out.push(';');
+                }
+                out.push_str(" }");
+            }
             WordPart::ProcSub(write, p) => {
                 out.push_str(if *write { ">(" } else { "<(" });
                 out.push_str(&comsub_text(p));

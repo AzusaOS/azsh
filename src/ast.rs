@@ -28,6 +28,10 @@ pub enum WordPart {
     /// `` `...` ``: run as [`WordPart::CmdSub`]; the text between the
     /// backquotes is kept as written, as bash prints it back.
     Backquote(Program, Vec<u8>),
+    /// `${ list; }` (`false`): the output of the commands, run in the
+    /// shell itself as a function body is; `${| list; }` (`true`): the
+    /// value they leave in `REPLY` (bash 5.3).
+    FunSub(Program, bool),
     /// `$((...))`: the expression, expanded before it is evaluated.
     Arith(Word),
     /// `$[...]`: the old form of [`WordPart::Arith`], kept to be printed
