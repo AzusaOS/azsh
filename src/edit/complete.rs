@@ -975,19 +975,71 @@ fn action(sh: &mut Shell, a: Action, word: &[u8]) -> Vec<Vec<u8>> {
 /// Expands a `-W` word list as the shell would expand command arguments
 /// (parameters, command substitution, splitting, quote removal).
 fn expand_wordlist(sh: &mut Shell, list: &[u8]) -> Vec<Vec<u8>> {
-    let mut src = b": ".to_vec();
-    src.extend_from_slice(list);
-    let Ok(prog) = crate::parser::Parser::parse_all(&src) else {
-        return Vec::new();
-    };
-    let Some(item) = prog.first() else {
-        return Vec::new();
-    };
-    let crate::ast::Command::Simple(cmd) = &item.and_or.first.commands[0] else {
-        return Vec::new();
-    };
-    let words = cmd.words[1..].to_vec();
-    sh.expand_words(&words).unwrap_or_default()
+    // As bash: the list is split at unquoted `$IFS` characters first
+    // (`local IFS=$'\n'; compgen -W "$lines"` completes whole lines),
+    // then each word is expanded.
+    let ifs = sh.ifs();
+    let mut out = Vec::new();
+    for word in split_wordlist(list, &ifs) {
+        let mut src = b": ".to_vec();
+        src.extend_from_slice(&word);
+        let Ok(prog) = crate::parser::Parser::parse_all(&src) else {
+            continue;
+        };
+        let Some(item) = prog.first() else {
+            continue;
+        };
+        let crate::ast::Command::Simple(cmd) = &item.and_or.first.commands[0] else {
+            continue;
+        };
+        let words = cmd.words[1..].to_vec();
+        out.extend(sh.expand_words(&words).unwrap_or_default());
+    }
+    out
+}
+
+/// The words of a `-W` list: split at `ifs` characters outside quotes,
+/// each as shell text that parses to one word.
+fn split_wordlist(list: &[u8], ifs: &[u8]) -> Vec<Vec<u8>> {
+    let mut words = Vec::new();
+    let mut cur = Vec::new();
+    let mut quote = 0u8;
+    let mut i = 0;
+    while i < list.len() {
+        let c = list[i];
+        match c {
+            b'\\' if quote != b'\'' && i + 1 < list.len() => {
+                cur.extend_from_slice(&list[i..i + 2]);
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' if quote == 0 => quote = c,
+            _ if c == quote => quote = 0,
+            _ if quote == 0 && ifs.contains(&c) => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                i += 1;
+                continue;
+            }
+            // Other blanks and operators are text of the word.
+            b'\n' if quote == 0 => {
+                cur.extend_from_slice(b"$'\\n'");
+                i += 1;
+                continue;
+            }
+            b' ' | b'\t' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')' if quote == 0 => {
+                cur.push(b'\\');
+            }
+            _ => {}
+        }
+        cur.push(c);
+        i += 1;
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
 }
 
 /// What a completion function or command gets to know.
