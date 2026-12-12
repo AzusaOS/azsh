@@ -12,3 +12,6 @@ umask u=rwx,g=rx,o=; umask; umask g-x,o+r; umask -S; umask a=,u=rw; umask
 umask u=q; umask -x
 # set -o posix sets POSIXLY_CORRECT
 set -o posix; echo "POSIXLY_CORRECT=$POSIXLY_CORRECT"; set +o posix; echo "${POSIXLY_CORRECT-unset}"
+# shopt -o reads the set -o options; set -n stops at once
+set -o pipefail; shopt -o pipefail; shopt -oq pipefail && echo "pipefail on"; set +o pipefail
+set -n; echo "not run under set -n"

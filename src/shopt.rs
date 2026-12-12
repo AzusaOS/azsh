@@ -125,36 +125,38 @@ impl ShoptOptions {
 /// The `set -o` options in `shopt -o`'s order, with azsh's value of each
 /// (`None` for those `set -o` does not know).
 fn set_o_list(sh: &Shell) -> Vec<(&'static str, bool)> {
-    let o = &sh.opts;
-    vec![
-        ("allexport", false),
-        ("braceexpand", true),
-        ("emacs", o.interactive),
-        ("errexit", o.errexit),
-        ("errtrace", false),
-        ("functrace", false),
-        ("hashall", true),
-        ("histexpand", o.interactive),
-        ("history", o.interactive),
-        ("ignoreeof", false),
-        ("interactive-comments", sh.shopt.interactive_comments),
-        ("keyword", false),
-        ("monitor", o.interactive),
-        ("noclobber", o.noclobber),
-        ("noexec", o.noexec),
-        ("noglob", o.noglob),
-        ("nolog", false),
-        ("notify", false),
-        ("nounset", o.nounset),
-        ("onecmd", false),
-        ("physical", false),
-        ("pipefail", o.pipefail),
-        ("posix", false),
-        ("privileged", false),
-        ("verbose", false),
-        ("vi", false),
-        ("xtrace", o.xtrace),
+    [
+        "allexport",
+        "braceexpand",
+        "emacs",
+        "errexit",
+        "errtrace",
+        "functrace",
+        "hashall",
+        "histexpand",
+        "history",
+        "ignoreeof",
+        "interactive-comments",
+        "keyword",
+        "monitor",
+        "noclobber",
+        "noexec",
+        "noglob",
+        "nolog",
+        "notify",
+        "nounset",
+        "onecmd",
+        "physical",
+        "pipefail",
+        "posix",
+        "privileged",
+        "verbose",
+        "vi",
+        "xtrace",
     ]
+    .into_iter()
+    .map(|n| (n, crate::builtins::option_is_set(sh, n.as_bytes())))
+    .collect()
 }
 
 fn line(name: &str, on: bool, o_mode: bool, print: bool) -> String {

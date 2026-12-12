@@ -18,4 +18,6 @@ startup.sh: line 12: umask: -x: invalid option
 umask: usage: umask [-p] [-S] [mode]
 POSIXLY_CORRECT=y
 unset
+pipefail            	on
+pipefail on
 [exit 0]
