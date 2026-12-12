@@ -106,13 +106,21 @@ script give the same results under azsh as under bash.
   `DIRSTACK` and the other special variables; `BASH_VERSION` reads as bash
   5.2 for script compatibility, `AZSH_VERSION` is azsh's own
 - **Job control**: process groups, terminal handoff, Ctrl-Z, `jobs`, `fg`,
-  `bg`, `disown`, `suspend`, `wait -n/-f/-p`, `kill` with job specs
-- **Traps**: every signal, `EXIT`, `ERR`, `DEBUG`, `RETURN`
-- **Interactive**: an emacs-style line editor (search, kill ring, undo,
-  UTF-8 and wide characters), history with `!` expansion, `history`, `fc`,
-  programmable completion (`complete`, `compgen`, `compopt`) where command
-  names also come from apkg (`@/bin` entries are listed through the
-  daemon), bash prompt escapes
+  `bg`, `disown`, `suspend`, `wait -n/-f/-p`, `kill` with job specs,
+  `set -b`
+- **Traps**: every signal, `EXIT`, `ERR`, `DEBUG` (before simple and
+  compound commands, `extdebug`), `RETURN`; `BASH_ARGV`/`BASH_ARGC`,
+  `BASH_COMMAND`, `BASH_SUBSHELL`
+- **Interactive**: a readline-compatible line editor with emacs and vi
+  modes, `bind` (including `-x`) and inputrc, search, kill ring, undo,
+  UTF-8 and wide characters; history with `!` expansion, `history`, `fc`,
+  `HISTTIMEFORMAT`, `histverify`, `lithist`; programmable completion
+  (`complete`, `compgen`, `compopt`) where command names also come from
+  apkg (`@/bin` entries are listed through the daemon); bash prompt
+  escapes; `read -e`
+- **Errors**: messages as bash prints them (`script: line N: ...`),
+  `command_not_found_handle`, `set -e`/`-u`/`-k`/`-t`, `-O`/`+O` on the
+  command line
 - **Builtins**: all of bash's except those listed below, including
   `printf` with every conversion and `%(fmt)T` (local time from TZif
   files), `getopts`, `read` with its options, `mapfile`, `declare`, `let`,
@@ -121,16 +129,10 @@ script give the same results under azsh as under bash.
 
 ## Not yet
 
-- vi editing mode, `bind` and inputrc
-- `HISTTIMEFORMAT`, `histverify`, `lithist`
-- `set -b` (immediate job notification), `set -k`, `set -t`
-- DEBUG traps before compound commands; `extdebug`
-- `BASH_ARGV`/`BASH_ARGC`, `declare -c`
-- `-O`/`+O shopt_name` on the command line
-- An assignment to a read-only variable does not abort the rest of the
-  line as in bash
-- Error messages are prefixed `azsh:` rather than `script: line N:`
-- `printf` floats are 64-bit (bash uses long double)
+- `export -f` (functions in the environment as `BASH_FUNC_name%%`)
+- `shopt -s lastpipe`
+- A few readline functions (`glob-*-word`, `spell-correct-word`,
+  `dabbrev-expand`), `show-mode-in-prompt`, `colored-stats`
 - Locale-aware collation (sorting is by byte); locales other than UTF-8
 
 ## Design
