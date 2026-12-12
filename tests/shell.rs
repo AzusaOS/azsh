@@ -1,0 +1,249 @@
+//! Runs the azsh binary on scripts and checks what it prints.
+
+use std::process::{Command, Stdio};
+
+/// Runs `azsh -c script` with a known `PATH`; returns (stdout, stderr, status).
+fn run(script: &str) -> (String, String, i32) {
+    run_with(&["-c", script], "")
+}
+
+fn run_with(args: &[&str], stdin: &str) -> (String, String, i32) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .args(args)
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/home/test")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start azsh");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+fn out(script: &str) -> String {
+    run(script).0
+}
+
+#[test]
+fn path_is_rewritten() {
+    assert_eq!(out("echo $PATH"), "@/bin:@/sbin\n");
+    let (o, _, _) = run_with(&["--system-path", "-c", "echo $PATH"], "");
+    assert_eq!(o, "/usr/bin:/bin\n");
+}
+
+#[test]
+fn quoting_and_splitting() {
+    assert_eq!(
+        out(r#"x="a b  c"; for w in $x; do printf '[%s]' "$w"; done"#),
+        "[a][b][c]"
+    );
+    assert_eq!(out(r#"x="a b"; printf '[%s]' "$x""#), "[a b]");
+    assert_eq!(
+        out(r#"echo 'single $x' "dq \$x" $'tab\there'"#),
+        "single $x dq $x tab\there\n"
+    );
+    assert_eq!(
+        out(r#"set -- 1 "2 3"; for a in "$@"; do echo "<$a>"; done"#),
+        "<1>\n<2 3>\n"
+    );
+    assert_eq!(
+        out(r#"set --; for a in "$@"; do echo x; done; echo $#"#),
+        "0\n"
+    );
+    assert_eq!(
+        out(r#"IFS=,; x="a,,b"; for f in $x; do echo "<$f>"; done"#),
+        "<a>\n<>\n<b>\n"
+    );
+}
+
+#[test]
+fn parameter_expansion() {
+    assert_eq!(
+        out("x=file.tar.gz; echo ${x%.*} ${x%%.*} ${x#*.} ${x##*.} ${#x}"),
+        "file.tar file tar.gz gz 11\n"
+    );
+    assert_eq!(
+        out("echo ${u:-def} ${u-d2}; u=; echo [${u:-e}] [${u-f}]"),
+        "def d2\n[e] []\n"
+    );
+    assert_eq!(out("echo ${v:=set}; echo $v"), "set\nset\n");
+    assert_eq!(out("w=1; echo ${w:+alt} [${none:+alt}]"), "alt []\n");
+    let (_, e, s) = run("echo ${q:?missing}; echo no");
+    assert!(e.contains("q: missing"));
+    assert_eq!(s, 1);
+}
+
+#[test]
+fn arithmetic() {
+    assert_eq!(
+        out("echo $((1 + 2 * 3)) $((2 ** 10)) $((7 % 3)) $((1 < 2 ? 5 : 6))"),
+        "7 1024 1 5\n"
+    );
+    assert_eq!(
+        out("i=0; while ((i < 5)); do ((i++)); done; echo $i"),
+        "5\n"
+    );
+    assert_eq!(out("x=3; echo $((x *= 2)) $x"), "6 6\n");
+}
+
+#[test]
+fn control_flow() {
+    assert_eq!(
+        out("if false; then echo a; elif true; then echo b; else echo c; fi"),
+        "b\n"
+    );
+    assert_eq!(
+        out("for i in 1 2 3 4; do [ $i = 2 ] && continue; [ $i = 4 ] && break; echo $i; done"),
+        "1\n3\n"
+    );
+    assert_eq!(
+        out("case abc in a*) echo one;& x) echo two;; *) echo three;; esac"),
+        "one\ntwo\n"
+    );
+    assert_eq!(
+        out("case z in a) echo a;; *) echo default;; esac"),
+        "default\n"
+    );
+    assert_eq!(
+        out("n=0; until [ $n -ge 2 ]; do n=$((n+1)); done; echo $n"),
+        "2\n"
+    );
+    assert_eq!(
+        out("[[ abc == a* && -n x ]] && echo yes; [[ ! a < b ]] || echo lt"),
+        "yes\nlt\n"
+    );
+}
+
+#[test]
+fn functions_and_locals() {
+    assert_eq!(
+        out("f() { local x=in; echo \"$1 $x\"; return 4; }; x=out; f arg; echo \"$? $x\""),
+        "arg in\n4 out\n"
+    );
+    assert_eq!(out("function g { echo $#; }; g a b c"), "3\n");
+    assert_eq!(
+        out("r() { if [ $1 -gt 0 ]; then r $(($1 - 1)); echo $1; fi; }; r 3"),
+        "1\n2\n3\n"
+    );
+}
+
+#[test]
+fn pipelines_and_substitution() {
+    assert_eq!(out("echo hello | cat | cat"), "hello\n");
+    assert_eq!(out("echo \"[$(echo a; echo b)]\" `echo c`"), "[a\nb] c\n");
+    assert_eq!(out("echo $(echo $(echo nested))"), "nested\n");
+    assert_eq!(out("! false; echo $?; ! true; echo $?"), "0\n1\n");
+    assert_eq!(
+        out("false | true; echo $?; set -o pipefail; false | true; echo $?"),
+        "0\n1\n"
+    );
+    assert_eq!(out("{ echo out; echo err >&2; } 2>&1 | cat"), "out\nerr\n");
+}
+
+#[test]
+fn redirections_and_heredocs() {
+    let dir = std::env::temp_dir().join(format!("azsh-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("f.txt");
+    let f = f.to_str().unwrap();
+    assert_eq!(
+        out(&format!("echo one > {f}; echo two >> {f}; cat < {f}")),
+        "one\ntwo\n"
+    );
+    assert_eq!(
+        out(&format!(
+            "set -C; echo x > {f} 2>/dev/null || echo clobber-refused"
+        )),
+        "clobber-refused\n"
+    );
+    assert_eq!(out("x=world; cat <<EOF\nhello $x\nEOF"), "hello world\n");
+    assert_eq!(out("cat <<'EOF'\nhello $x\nEOF"), "hello $x\n");
+    assert_eq!(out("cat <<-EOF\n\tindented\n\tEOF"), "indented\n");
+    assert_eq!(out("cat <<< \"here string\""), "here string\n");
+    assert_eq!(out("{ echo a >&3; } 3>&1"), "a\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn errors_and_status() {
+    let (_, e, s) = run("nosuchcommand_xyz");
+    assert_eq!(s, 127);
+    assert!(e.contains("nosuchcommand_xyz: command not found"));
+    let (_, e, _) = run("nosuchcommand_xyz 2>/dev/null");
+    assert_eq!(e, "");
+    assert_eq!(run("exit 3").2, 3);
+    assert_eq!(run("(exit 300)").2, 44);
+    let (o, _, s) = run("set -e; echo a; false; echo b");
+    assert_eq!((o.as_str(), s), ("a\n", 1));
+    assert_eq!(
+        out("set -e; false || true; if false; then :; fi; echo survived"),
+        "survived\n"
+    );
+    let (_, e, s) = run("if true; then");
+    assert_eq!(s, 2);
+    assert!(e.contains("unexpected end of file"));
+}
+
+#[test]
+fn builtins() {
+    assert_eq!(out("printf '%s=%d|%-3s|%03d\\n' a 5 b 7"), "a=5|b  |007\n");
+    assert_eq!(out("echo -n a; echo -e 'b\\tc'"), "ab\tc\n");
+    assert_eq!(
+        out("echo 'x y z' | { read a b; echo \"$a/$b\"; }"),
+        "x/y z\n"
+    );
+    assert_eq!(
+        out("export E=1; sh_env() { :; }; type sh_env cd :"),
+        "sh_env is a function\ncd is a shell builtin\n: is a special shell builtin\n"
+    );
+    assert_eq!(out("set -- a b c; shift 2; echo $@"), "c\n");
+    assert_eq!(out("eval 'x=5; echo $x'"), "5\n");
+    assert_eq!(out("trap 'echo bye' EXIT; echo hi"), "hi\nbye\n");
+    assert_eq!(
+        out("cd /; pwd; cd - >/dev/null; [ \"$PWD\" != / ] && echo back"),
+        "/\nback\n"
+    );
+}
+
+#[test]
+fn script_from_stdin_line_by_line() {
+    let (o, _, s) = run_with(
+        &[],
+        "echo first\nfor i in 1 2\ndo\n  echo $i\ndone\nexit 5\necho never\n",
+    );
+    assert_eq!(o, "first\n1\n2\n");
+    assert_eq!(s, 5);
+}
+
+#[test]
+fn applets_as_fallback() {
+    // An empty PATH: nothing is found, so the built-in applets run.
+    let (o, _, s) =
+        run("PATH=/nonexistent; type ls; echo abc | wc -c; basename /x/y.rs .rs; dirname /x/y");
+    assert_eq!(s, 0);
+    assert_eq!(o, "ls is an azsh applet\n4\ny\n/x\n");
+    let (o, _, _) = run_with(&["--applet", "basename", "/a/b"], "");
+    assert_eq!(o, "b\n");
+}
+
+#[test]
+fn applets_change_files() {
+    let dir = std::env::temp_dir().join(format!("azsh-applets-{}", std::process::id()));
+    let d = dir.to_str().unwrap();
+    let script = format!(
+        "PATH=; mkdir -p {d}/a/b && touch {d}/a/b/f && cp -r {d}/a {d}/c && mv {d}/c {d}/e && ls {d}/e/b && rm -r {d} && ls {d} 2>/dev/null; echo $?"
+    );
+    assert_eq!(out(&script), "f\n2\n");
+}

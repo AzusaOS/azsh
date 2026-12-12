@@ -142,6 +142,12 @@ pub fn wc(argv: &[Vec<u8>]) -> i32 {
     }
     let show_name = !ops.is_empty();
     let files = operands_or_stdin(ops);
+    // One count of one input is printed unpadded, as GNU wc does.
+    let width = if files.len() == 1 && flags.len() == 1 {
+        1
+    } else {
+        7
+    };
     let mut total = [0u64; 3];
     let mut status = 0;
     let print = |c: &[u64; 3], name: &[u8]| {
@@ -151,7 +157,7 @@ pub fn wc(argv: &[Vec<u8>]) -> i32 {
                 if !line.is_empty() {
                     line.push(' ');
                 }
-                line.push_str(&format!("{:>7}", c[k]));
+                line.push_str(&format!("{:>width$}", c[k]));
             }
         }
         if show_name {
