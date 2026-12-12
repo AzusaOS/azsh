@@ -115,7 +115,7 @@ struct PendingHereDoc {
     delim: Vec<u8>,
     strip_tabs: bool,
     quoted: bool,
-    body: Rc<RefCell<Word>>,
+    body: Rc<RefCell<HereDocBody>>,
 }
 
 /// The parser, over one input buffer.
@@ -141,6 +141,11 @@ fn is_meta(b: u8) -> bool {
         b,
         b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')'
     )
+}
+
+/// Whether `w` is a reserved word.
+pub fn is_reserved(w: &[u8]) -> bool {
+    RESERVED.contains(&w)
 }
 
 /// Whether `s` is a valid variable name.
@@ -420,12 +425,12 @@ impl<'a> Parser<'a> {
             }
         }
         let word = if hd.quoted {
-            vec![WordPart::Quoted(body)]
+            vec![WordPart::Quoted(body.clone())]
         } else {
             let mut p = Parser::new(&body);
             p.parse_word(Mode::HereDoc)?
         };
-        *hd.body.borrow_mut() = word;
+        *hd.body.borrow_mut() = HereDocBody { word, text: body };
         Ok(())
     }
 
@@ -493,8 +498,13 @@ impl<'a> Parser<'a> {
                 }
                 false
             };
-            items.push(ListItem { and_or, background });
             self.skip_blanks();
+            let newline = !separated && self.peek() == Some(b'\n');
+            items.push(ListItem {
+                and_or,
+                background,
+                newline,
+            });
             match self.peek() {
                 None => break,
                 Some(b'\n') => {
@@ -534,6 +544,7 @@ impl<'a> Parser<'a> {
             let and_or = self.parse_and_or()?;
             self.skip_blanks();
             let mut background = false;
+            let mut newline = false;
             if self.starts_with(b"&") && !self.starts_with(b"&&") {
                 self.pos += 1;
                 background = true;
@@ -542,6 +553,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             } else if self.peek() == Some(b'\n') {
                 self.newline()?;
+                newline = true;
             } else if !(self.at_eof()
                 || self.peek() == Some(b')')
                 || self.starts_with(b";;")
@@ -550,7 +562,11 @@ impl<'a> Parser<'a> {
             {
                 return self.unexpected();
             }
-            items.push(ListItem { and_or, background });
+            items.push(ListItem {
+                and_or,
+                background,
+                newline,
+            });
         }
         if items.is_empty() {
             return self.unexpected();
@@ -1420,7 +1436,7 @@ impl<'a> Parser<'a> {
             let quoted = word.iter().any(|p| !matches!(p, WordPart::Lit(_)));
             let mut delim = Vec::new();
             flatten_literal(&word, &mut delim);
-            let body = Rc::new(RefCell::new(Vec::new()));
+            let body = Rc::new(RefCell::new(HereDocBody::default()));
             self.pending.push(PendingHereDoc {
                 delim,
                 strip_tabs: tok == b"<<-",
@@ -1591,7 +1607,7 @@ impl<'a> Parser<'a> {
                         }
                         (_, Some(c)) => {
                             flush(&mut parts, &mut lit, text_quoted);
-                            parts.push(WordPart::Quoted(vec![c]));
+                            parts.push(WordPart::Escaped(vec![c]));
                             self.pos += 2;
                         }
                     }
@@ -1667,6 +1683,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_backquote(&mut self) -> R<WordPart> {
+        let start = self.pos;
         let mut inner = Vec::new();
         loop {
             match self.peek() {
@@ -1704,7 +1721,10 @@ impl<'a> Parser<'a> {
             e.incomplete = false;
             e
         })?;
-        Ok(WordPart::CmdSub(prog))
+        Ok(WordPart::Backquote(
+            prog,
+            self.src[start..self.pos - 1].to_vec(),
+        ))
     }
 
     /// `$(...)` from its `(`.
@@ -2064,7 +2084,12 @@ impl<'a> Parser<'a> {
                 _ => raw.push(b),
             }
         }
-        Ok(WordPart::Quoted(crate::params::ansi_c_decode(&raw)))
+        let mut out = crate::params::ansi_c_decode(&raw);
+        // As in bash, the string ends at a NUL character.
+        if let Some(nul) = out.iter().position(|&b| b == 0) {
+            out.truncate(nul);
+        }
+        Ok(WordPart::Quoted(out))
     }
 }
 
@@ -2308,7 +2333,9 @@ fn split_word(word: Word, sep: u8) -> Vec<Word> {
 fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
     for p in word {
         match p {
-            WordPart::Lit(s) | WordPart::Quoted(s) => out.extend_from_slice(s),
+            WordPart::Lit(s) | WordPart::Quoted(s) | WordPart::Escaped(s) => {
+                out.extend_from_slice(s)
+            }
             WordPart::DQuote(inner) => flatten_literal(inner, out),
             WordPart::Tilde(u) => {
                 out.push(b'~');
@@ -2319,6 +2346,7 @@ fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
                 out.extend_from_slice(&p.name);
             }
             WordPart::CmdSub(_)
+            | WordPart::Backquote(..)
             | WordPart::Arith(_)
             | WordPart::OldArith(_)
             | WordPart::ProcSub(..)
@@ -2353,7 +2381,7 @@ mod tests {
             s.words[4],
             vec![
                 WordPart::Lit(b"e".to_vec()),
-                WordPart::Quoted(b" ".to_vec()),
+                WordPart::Escaped(b" ".to_vec()),
                 WordPart::Lit(b"f".to_vec())
             ]
         );
@@ -2387,7 +2415,7 @@ mod tests {
         let s = simple(&p);
         assert_eq!(s.redirects.len(), 3);
         match &s.redirects[0].target {
-            RedirTarget::HereDoc(b, _) => assert_eq!(b.borrow().len(), 3),
+            RedirTarget::HereDoc(b, _) => assert_eq!(b.borrow().word.len(), 3),
             t => panic!("{t:?}"),
         }
         assert_eq!(s.redirects[2].fd, Some(2));

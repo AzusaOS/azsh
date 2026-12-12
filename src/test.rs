@@ -312,9 +312,9 @@ fn op_text(w: &Word) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for p in w {
         match p {
-            crate::ast::WordPart::Lit(s) | crate::ast::WordPart::Quoted(s) => {
-                out.extend_from_slice(s)
-            }
+            crate::ast::WordPart::Lit(s)
+            | crate::ast::WordPart::Quoted(s)
+            | crate::ast::WordPart::Escaped(s) => out.extend_from_slice(s),
             _ => return None,
         }
     }
@@ -459,7 +459,7 @@ fn regex_text(sh: &mut Shell, w: &Word) -> Result<Vec<u8>, Flow> {
     for part in w {
         match part {
             WordPart::Lit(s) => re.extend_from_slice(s),
-            WordPart::Quoted(s) => regex::escape(s, &mut re),
+            WordPart::Quoted(s) | WordPart::Escaped(s) => regex::escape(s, &mut re),
             WordPart::DQuote(_) => {
                 let text = sh.expand_string(&vec![part.clone()])?;
                 regex::escape(&text, &mut re);

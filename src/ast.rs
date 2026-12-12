@@ -11,17 +11,23 @@ pub type Word = Vec<WordPart>;
 pub enum WordPart {
     /// Unquoted text: subject to globbing.
     Lit(Vec<u8>),
-    /// Quoted text (single quotes, a backslash, `$'...'`, or the plain text
-    /// of a double-quoted string): taken as is.
+    /// Quoted text (single quotes, `$'...'`, or the plain text of a
+    /// double-quoted string): taken as is.
     Quoted(Vec<u8>),
+    /// A character quoted with a backslash (`\c`): taken as is, as
+    /// [`WordPart::Quoted`], but printed back in its written form.
+    Escaped(Vec<u8>),
     /// A double-quoted string: expansions in it are not split or globbed.
     DQuote(Vec<WordPart>),
     /// `~` or `~user` at the start of a word.
     Tilde(Vec<u8>),
     /// `$name`, `${name...}`.
     Param(Box<Param>),
-    /// `$(...)` or `` `...` ``.
+    /// `$(...)`.
     CmdSub(Program),
+    /// `` `...` ``: run as [`WordPart::CmdSub`]; the text between the
+    /// backquotes is kept as written, as bash prints it back.
+    Backquote(Program, Vec<u8>),
     /// `$((...))`: the expression, expanded before it is evaluated.
     Arith(Word),
     /// `$[...]`: the old form of [`WordPart::Arith`], kept to be printed
@@ -188,6 +194,9 @@ pub struct ListItem {
     pub and_or: AndOr,
     /// Ended with `&`.
     pub background: bool,
+    /// Ended with a newline rather than `;` or `&`: bash keeps that
+    /// difference when it prints a command substitution back.
+    pub newline: bool,
 }
 
 /// `a && b || c`
@@ -416,5 +425,14 @@ pub enum RedirTarget {
     Word(Word),
     /// A here-document body, filled in when the parser reaches it, and
     /// what followed `<<` as written (`EOF`, `'EOF'`, `-X`), for printing.
-    HereDoc(Rc<RefCell<Word>>, Vec<u8>),
+    HereDoc(Rc<RefCell<HereDocBody>>, Vec<u8>),
+}
+
+/// The body of a here-document.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HereDocBody {
+    /// The text, with its expansions when the delimiter is unquoted.
+    pub word: Word,
+    /// The lines as read (tabs stripped for `<<-`), printed back as is.
+    pub text: Vec<u8>,
 }

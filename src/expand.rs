@@ -221,7 +221,7 @@ impl Shell {
                         f.unquoted(s);
                     }
                 }
-                WordPart::Quoted(s) => f.quoted(s),
+                WordPart::Quoted(s) | WordPart::Escaped(s) => f.quoted(s),
                 WordPart::DQuote(inner) => {
                     let was_used = f.used;
                     f.used = true;
@@ -261,7 +261,7 @@ impl Shell {
                     let text = self.decl_assign_text(a)?;
                     f.quoted(&text);
                 }
-                WordPart::CmdSub(prog) => {
+                WordPart::CmdSub(prog) | WordPart::Backquote(prog, _) => {
                     let out = self.command_substitution(prog);
                     self.emit(f, &out, ctx, in_dq);
                 }
@@ -657,7 +657,10 @@ impl Shell {
     fn replacement(&mut self, w: &Word) -> Result<Vec<RepPiece>, Flow> {
         let mut out = Vec::new();
         for part in w {
-            let unquoted = !matches!(part, WordPart::Quoted(_) | WordPart::DQuote(_));
+            let unquoted = !matches!(
+                part,
+                WordPart::Quoted(_) | WordPart::Escaped(_) | WordPart::DQuote(_)
+            );
             let text = self.expand_string(&vec![part.clone()])?;
             if !unquoted {
                 out.push(RepPiece::Text(text));
