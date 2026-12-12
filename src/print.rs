@@ -489,6 +489,13 @@ impl Printer {
                     self.word_parts(e, true);
                     self.raw("))");
                 }
+                WordPart::ProcSub(write, p) => {
+                    self.raw(if *write { ">(" } else { "<(" });
+                    let mut inner = Printer::inline();
+                    inner.program(p);
+                    self.raw(&inner.out);
+                    self.raw(")");
+                }
             }
         }
     }
