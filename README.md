@@ -35,6 +35,17 @@ ls is /pkg/main/sys-apps.coreutils.core.9.3.linux.amd64/bin/ls
 Lookups are remembered like bash's `hash` (`hash -r` forgets them). Other
 `PATH` entries work as usual. `azsh --system-path` keeps `PATH` as it was.
 
+Other programs know nothing of `@/` entries, so the `PATH` that commands
+started by azsh receive has them turned back into real directories: the
+system directories taken out on start, in their order, or
+`/usr/local/<dir>:/usr/<dir>:/<dir>` when there were none. A child azsh
+filters that `PATH` again, which gives the same `@/bin:@/sbin`:
+
+```console
+$ PATH=/home/me/bin:/usr/local/bin:/usr/bin:/bin azsh -c 'env | grep ^PATH='
+PATH=/home/me/bin:/usr/local/bin:/usr/bin:/bin
+```
+
 ## Fallback applets
 
 When a command is found nowhere, azsh runs a small built-in version

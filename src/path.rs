@@ -7,6 +7,11 @@
 //! command `foo` is looked up there by asking the apkg daemon which
 //! package provides `<dir>/foo` (see [`crate::apkg`]), and runs from
 //! `/pkg/main/<package>/<dir>/foo`.
+//!
+//! Other programs know nothing of `@/` entries, so the `PATH` passed to
+//! the commands azsh starts has them turned back into real directories
+//! (see [`for_children`]): the system directories taken out on start, or
+//! the usual ones.
 
 use std::collections::HashMap;
 
@@ -62,6 +67,70 @@ pub fn filter(path: &[u8]) -> Vec<u8> {
     out.join(&b':')
 }
 
+fn trim_slashes(dir: &[u8]) -> &[u8] {
+    let mut d = dir;
+    while d.len() > 1 && d.ends_with(b"/") {
+        d = &d[..d.len() - 1];
+    }
+    d
+}
+
+/// The system directories [`filter`] takes out of `path`, in order,
+/// without repeats: what the `@/` entries stand for in the `PATH` of
+/// other programs.
+pub fn system_dirs_in(path: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for entry in path.split(|&b| b == b':') {
+        let d = trim_slashes(entry);
+        if is_system_dir(d) && !out.iter().any(|o| o == d) {
+            out.push(d.to_vec());
+        }
+    }
+    out
+}
+
+/// `path` as other programs can use it: each `@/<dir>` entry becomes the
+/// directories of `system` named `<dir>` (`@/bin`: `/usr/local/bin`,
+/// `/usr/bin`, `/bin`...), in their order (none if it has no such
+/// directory), or the usual `/usr/local/<dir>:/usr/<dir>:/<dir>` when
+/// `system` is empty. A
+/// directory already there is not repeated. `None` when `path` has no
+/// `@/` entry.
+pub fn for_children(path: &[u8], system: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if !path.split(|&b| b == b':').any(|e| e.starts_with(b"@/")) {
+        return None;
+    }
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let add = |out: &mut Vec<Vec<u8>>, d: Vec<u8>| {
+        if d.is_empty() || !out.contains(&d) {
+            out.push(d);
+        }
+    };
+    for entry in path.split(|&b| b == b':') {
+        let Some(sub) = entry.strip_prefix(b"@/") else {
+            add(&mut out, entry.to_vec());
+            continue;
+        };
+        let sub = trim_slashes(sub);
+        let named: Vec<&Vec<u8>> = system
+            .iter()
+            .filter(|d| d.rsplit(|&b| b == b'/').next() == Some(sub))
+            .collect();
+        if system.is_empty() {
+            for pre in [&b"/usr/local/"[..], b"/usr/", b"/"] {
+                let mut d = pre.to_vec();
+                d.extend_from_slice(sub);
+                add(&mut out, d);
+            }
+        } else {
+            for d in named {
+                add(&mut out, d.clone());
+            }
+        }
+    }
+    Some(out.join(&b':'))
+}
+
 /// Looks commands up in `PATH` and remembers what it found, as bash's
 /// `hash` does.
 #[derive(Debug, Default)]
@@ -73,6 +142,9 @@ pub struct Resolver {
     mount: Option<Option<apkg::Mount>>,
     /// `$HOME` when the mount was looked for, for `~/pkg/main`.
     pub home: Option<Vec<u8>>,
+    /// The system directories taken out of `PATH` on start (see
+    /// [`for_children`]).
+    pub system: Vec<Vec<u8>>,
 }
 
 impl Resolver {
@@ -194,6 +266,30 @@ mod tests {
     fn filter_appends_when_absent() {
         assert_eq!(filter(b"/opt/bin"), b"/opt/bin:@/bin:@/sbin");
         assert_eq!(filter(b""), b"@/bin:@/sbin");
+    }
+
+    #[test]
+    fn children_get_the_directories_back() {
+        let orig = b"/home/u/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        let sys = system_dirs_in(orig);
+        assert_eq!(
+            for_children(&filter(orig), &sys).unwrap(),
+            b"/home/u/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+        );
+        // Started with none of them: the usual ones.
+        assert_eq!(
+            for_children(b"/x:@/bin:@/sbin", &[]).unwrap(),
+            b"/x:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+        );
+        // No repeats; empty entries (the current directory) kept.
+        assert_eq!(
+            for_children(b"/usr/bin::@/bin", &system_dirs_in(b"/usr/bin/")).unwrap(),
+            b"/usr/bin:"
+        );
+        assert_eq!(for_children(b"/x:/y", &[]), None);
+        // Filtering again gives the shell's PATH back.
+        let child = for_children(&filter(orig), &sys).unwrap();
+        assert_eq!(filter(&child), filter(orig));
     }
 
     #[test]

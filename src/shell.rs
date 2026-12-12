@@ -239,6 +239,10 @@ impl Shell {
         use std::os::unix::ffi::OsStringExt;
         let env = std::env::vars_os().map(|(k, v)| (k.into_vec(), v.into_vec()));
         let mut vars = Vars::from_env(env);
+        let system = vars
+            .get(b"PATH")
+            .map(path::system_dirs_in)
+            .unwrap_or_default();
         if !keep_path {
             let filtered = match vars.get(b"PATH") {
                 Some(p) => path::filter(p),
@@ -262,7 +266,8 @@ impl Shell {
         }
         let pid = sys::getpid();
         let _ = vars.set(b"PPID", oscall::process::parent_id().to_string());
-        let resolver = Resolver::new(vars.get(b"HOME").map(<[u8]>::to_vec));
+        let mut resolver = Resolver::new(vars.get(b"HOME").map(<[u8]>::to_vec));
+        resolver.system = system;
         let mut sh = Shell {
             vars,
             funcs: HashMap::new(),
@@ -2295,6 +2300,18 @@ impl Shell {
             e.extend_from_slice(v);
             e.push(0);
             env.push(e);
+        }
+        // `@/` entries mean nothing to other programs.
+        for e in env.iter_mut() {
+            if let Some(p) = e.strip_prefix(b"PATH=")
+                && let Some(p) =
+                    path::for_children(p.strip_suffix(b"\0").unwrap_or(p), &self.resolver.system)
+            {
+                let mut n = b"PATH=".to_vec();
+                n.extend_from_slice(&p);
+                n.push(0);
+                *e = n;
+            }
         }
         env
     }

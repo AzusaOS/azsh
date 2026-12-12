@@ -150,7 +150,11 @@ fn which_in(name: &[u8], path: Option<Vec<u8>>) -> Option<Vec<u8>> {
     }
     let mut resolver = crate::path::Resolver::new(getenv(b"HOME"));
     match path {
-        Some(path) => resolver.search(name, &path),
+        // The `PATH` azsh passes on has real directories: apkg first, as
+        // in the shell.
+        Some(path) => resolver
+            .search(name, &crate::path::filter(&path))
+            .or_else(|| resolver.search(name, &path)),
         None => resolver
             .search(name, crate::path::DEFAULT_PATH)
             .or_else(|| resolver.search(name, b"/bin:/usr/bin")),
