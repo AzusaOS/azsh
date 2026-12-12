@@ -85,4 +85,12 @@ x=é
 9
 10
 varlist.sh: line 45: RANDOM: readonly variable
+varlist.sh: line 46: warning: ca: circular name reference
+[]
+varlist.sh: line 46: warning: ca: circular name reference
+varlist.sh: line 46: warning: ca: circular name reference
+0
+varlist.sh: line 46: declare: ca: not found
+declare -n cb="ca"
+varlist.sh: line 46: warning: cc: circular name reference
 [exit 1]

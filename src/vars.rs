@@ -305,6 +305,15 @@ impl Vars {
         n
     }
 
+    /// Whether the namerefs from `name` go round in a circle (`declare
+    /// -n a=b b=a`).
+    pub fn is_circular(&self, name: &[u8]) -> bool {
+        let n = self.resolve(name);
+        self.map
+            .get(n)
+            .is_some_and(|v| v.nameref && v.scalar().is_some_and(|t| !t.is_empty() && t != n))
+    }
+
     /// The value of `name` as a scalar (element 0 of an array), if set.
     pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
         let n = self.resolve(name);

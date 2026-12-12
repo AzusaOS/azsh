@@ -915,6 +915,14 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             status = 1;
             continue;
         }
+        // Namerefs in a circle: bash warns (twice) and unsets the name.
+        if !nameref && sh.vars.is_circular(name) {
+            for _ in 0..2 {
+                sh.error(format!("warning: {}: circular name reference", lossy(name)));
+            }
+            let _ = sh.vars.unset_raw(name);
+            continue;
+        }
         if nameref && sh.vars.var(name).is_some_and(|v| v.nameref) {
             if sh.vars.unset_raw(name).is_err() {
                 sh.error(format!(

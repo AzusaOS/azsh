@@ -818,6 +818,10 @@ impl Shell {
     /// computed for the special variables. An element reference
     /// (`declare -n r=a[1]`) is a one-element value.
     pub fn with_value<R>(&self, name: &[u8], f: impl FnOnce(Option<&Value>) -> R) -> R {
+        if self.vars.is_circular(name) {
+            self.error(format!("warning: {}: circular name reference", lossy(name)));
+            return f(None);
+        }
         let n = self.vars.resolve(name);
         if let Some((base, sub)) = split_subscript(n) {
             let elem = self.elem_by_text(base, sub).map(Value::Str);
@@ -985,6 +989,11 @@ impl Shell {
 
     /// `name=value` or `name+=value`.
     pub fn assign_scalar(&mut self, name: &[u8], value: Vec<u8>, append: bool) -> Result<(), Flow> {
+        if self.vars.is_circular(name) {
+            return Err(self
+                .report_error(format!("warning: {}: circular name reference", lossy(name)))
+                .unwrap_or(Flow::Error(1)));
+        }
         let resolved = self.vars.resolve(name).to_vec();
         if self.is_dynamic(&resolved) {
             if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
