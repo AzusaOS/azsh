@@ -586,3 +586,16 @@ fn read_e_bind_x_and_traps_on_a_terminal() {
     assert!(text.contains("^C\rTRAPPED"), "{text}");
     assert!(lines.contains(&"s=130"), "{text}");
 }
+
+#[test]
+fn history_expansion_leaves_parameters() {
+    let d = scratch("bangdollar");
+    let (o, e, _) = run(
+        &d,
+        &["-i", "--norc"],
+        &[("PS1", ""), ("HISTFILE", "")],
+        "echo prev\n: & wait\necho \"[$!]\" | tr -d 0-9\necho \"$!;\" | tr -d 0-9\nx=1 y=x; echo ${!y}\n",
+    );
+    assert_eq!(o, "prev\n[]\n;\n1\n", "{e}");
+    assert!(!e.contains("event not found"), "{e}");
+}

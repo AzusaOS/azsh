@@ -5,7 +5,8 @@
 //! readline does: a sequence that is bound and also starts longer ones
 //! (`ESC` in vi insert mode) waits for `keyseq-timeout`; one that is not
 //! bound runs its longest bound prefix and the rest is read again.
-//! Functions are readline's, by name; vi command mode is in [`vi`].
+//! Functions are readline's, by name; vi command mode has a module of
+//! its own.
 //!
 //! It does no input or output, so every key binding is tested by feeding
 //! it byte sequences.

@@ -833,12 +833,16 @@ pub fn expand(
             b'"' => dquote = !dquote,
             b'!' => {
                 let n = line.get(x.i + 1).copied();
-                let literal = match n {
-                    None => true,
-                    Some(b' ' | b'\t' | b'\n' | b'=' | b'(') => true,
-                    Some(b'"') => dquote,
-                    _ => false,
-                };
+                // `$!` and `${!name}` are parameters, as bash sees them.
+                let after_dollar =
+                    x.i > 0 && line[x.i - 1] == b'$' || x.i > 1 && &line[x.i - 2..x.i] == b"${";
+                let literal = after_dollar
+                    || match n {
+                        None => true,
+                        Some(b' ' | b'\t' | b'\n' | b'=' | b'(') => true,
+                        Some(b'"') => dquote,
+                        _ => false,
+                    };
                 if !literal {
                     x.i += 1;
                     let sofar = out.clone();
@@ -952,6 +956,10 @@ mod tests {
         assert_eq!(exp("x!=y", H).unwrap(), "x!=y");
         assert_eq!(exp("echo \"a!\"", H).unwrap(), "echo \"a!\"");
         assert_eq!(exp("echo \"!!\"", H).unwrap(), "echo \"cat a.txt\"");
+        assert_eq!(exp("echo \"[$!]\"", H).unwrap(), "echo \"[$!]\"");
+        assert_eq!(exp("echo \"$!;\" $!", H).unwrap(), "echo \"$!;\" $!");
+        assert_eq!(exp("echo ${!PA*} ${!x}", H).unwrap(), "echo ${!PA*} ${!x}");
+        assert_eq!(exp("echo !(x) a!", H).unwrap(), "echo !(x) a!");
     }
 
     #[test]
