@@ -136,17 +136,49 @@ pub fn pwd(argv: &[Vec<u8>]) -> i32 {
     i32::from(sys::write_all(1, &out).is_err())
 }
 
-/// `uname [-asnrvmo]`
+/// `uname [-asnrvmpio]`
 pub fn uname(argv: &[Vec<u8>]) -> i32 {
-    let Some((mut flags, _)) = super::parse_flags("uname", argv, b"asnrvmpio") else {
+    use super::HasArg::No;
+    const LONG: &[super::LongOpt] = &[
+        ("all", b'a', No),
+        ("kernel-name", b's', No),
+        ("sysname", b's', No),
+        ("nodename", b'n', No),
+        ("kernel-release", b'r', No),
+        ("release", b'r', No),
+        ("kernel-version", b'v', No),
+        ("machine", b'm', No),
+        ("processor", b'p', No),
+        ("hardware-platform", b'i', No),
+        ("operating-system", b'o', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = super::getopt("uname", argv, "asnrvmpio", LONG, false) else {
         return 1;
     };
+    let mut flags: Vec<u8> = opts.iter().map(|o| o.0).collect();
+    if flags.contains(&b'h') {
+        return super::help("uname", "[OPTION]...");
+    }
+    if flags.contains(&b'V') {
+        return super::version("uname");
+    }
+    if let Some(x) = ops.first() {
+        err(
+            "uname",
+            format!("extra operand '{}'", String::from_utf8_lossy(x)),
+        );
+        super::usage_hint("uname");
+        return 1;
+    }
     let Ok(u) = oscall::process::linux::system_name() else {
         err("uname", "cannot get system name");
         return 1;
     };
-    if flags.contains(&b'a') {
-        flags = b"snrvmo".to_vec();
+    let all = flags.contains(&b'a');
+    if all {
+        flags.extend_from_slice(b"snrvmo");
     } else if flags.is_empty() {
         flags = b"s".to_vec();
     }
@@ -161,7 +193,8 @@ pub fn uname(argv: &[Vec<u8>]) -> i32 {
         (b'i', b"unknown".as_slice()),
         (b'o', b"GNU/Linux".as_slice()),
     ] {
-        if flags.contains(&c) {
+        // `-a` leaves out the unknown ones, as GNU.
+        if flags.contains(&c) && !(all && v == b"unknown" && !opts.iter().any(|o| o.0 == c)) {
             parts.push(v);
         }
     }
@@ -322,10 +355,22 @@ fn parse_date(s: &[u8], tz: Option<&[u8]>) -> Option<i64> {
     if utc {
         return Some(local);
     }
+    Some(local_to_utc(local, tz))
+}
+
+/// The time whose local time (in `tz`) is `local` seconds after the epoch.
+pub(super) fn local_to_utc(local: i64, tz: Option<&[u8]>) -> i64 {
     // The offset in effect at that local time (tried twice for changes).
     let off1 = crate::tz::localtime(local, tz).gmtoff;
     let off2 = crate::tz::localtime(local - off1, tz).gmtoff;
-    Some(local - off2)
+    local - off2
+}
+
+/// A `date -d` string as seconds and nanoseconds, relative to `base`
+/// (default: now).
+pub(super) fn parse_datetime(s: &[u8], tz: Option<&[u8]>, base: Option<i64>) -> Option<(i64, u32)> {
+    let _ = base;
+    parse_date(s, tz).map(|t| (t, 0))
 }
 
 /// `date [-u] [-d STRING | -r FILE] [-R | -I[FMT]] [+FORMAT]`

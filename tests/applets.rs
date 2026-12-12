@@ -416,3 +416,47 @@ fn ls_columns_use_tabs() {
          file_1\t\t   file_21_long_name\n"
     );
 }
+
+#[test]
+fn file_ops_gnu_messages() {
+    check(
+        "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
+        "(mkdir d; mkdir -p d/e/f; mkdir -v x; mkdir -pv a/b; mkdir -m 700 m; stat -c %a m; mkdir q/r; mkdir -p f/x; mkdir; mkdir -m 999 z; echo $?) 2>&1",
+        "mkdir: cannot create directory 'd': File exists\nmkdir: created directory 'x'\nmkdir: created directory 'a'\nmkdir: created directory 'a/b'\n700\nmkdir: cannot create directory 'q/r': No such file or directory\nmkdir: cannot create directory 'f': Not a directory\nmkdir: missing operand\nTry 'mkdir --help' for more information.\nmkdir: invalid mode '999'\n1\n",
+    );
+    check(
+        "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
+        "(rmdir nonex; rmdir f; rmdir d; rmdir -v d/e; mkdir -p a/b/c; rmdir -pv a/b/c; rmdir; echo $?) 2>&1",
+        "rmdir: failed to remove 'nonex': No such file or directory\nrmdir: failed to remove 'f': Not a directory\nrmdir: failed to remove 'd': Directory not empty\nrmdir: removing directory, 'd/e'\nrmdir: removing directory, 'a/b/c'\nrmdir: removing directory, 'a/b'\nrmdir: removing directory, 'a'\nrmdir: missing operand\nTry 'rmdir --help' for more information.\n1\n",
+    );
+    check(
+        "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
+        "(rm nonex; rm d; rm -f nonex; echo $?; rm; rm -v f; rm -r .; rm -r /; rm f/ g/; rm -rv d; echo $?) 2>&1",
+        "rm: cannot remove 'nonex': No such file or directory\nrm: cannot remove 'd': Is a directory\n0\nrm: missing operand\nTry 'rm --help' for more information.\nremoved 'f'\nrm: refusing to remove '.' or '..' directory: skipping '.'\nrm: it is dangerous to operate recursively on '/'\nrm: use --no-preserve-root to override this failsafe\nrm: cannot remove 'f/': No such file or directory\nrm: cannot remove 'g/': Not a directory\nremoved directory 'd/e'\nremoved directory 'd'\n0\n",
+    );
+    check(
+        "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
+        "(cp f; cp nonex g; cp d g; cp -r d g; cp f f; cp -v f g; cp f g h; cp -r d d; cp -rv d n; ls n; echo $?) 2>&1",
+        "cp: missing destination file operand after 'f'\nTry 'cp --help' for more information.\ncp: cannot stat 'nonex': No such file or directory\ncp: -r not specified; omitting directory 'd'\ncp: cannot overwrite non-directory 'g' with directory 'd'\ncp: 'f' and 'f' are the same file\n'f' -> 'g'\ncp: target 'h': No such file or directory\ncp: cannot copy a directory, 'd', into itself, 'd/d'\n'd' -> 'n'\n'd/e' -> 'n/e'\n'd/d' -> 'n/d'\n'd/d/e' -> 'n/d/e'\nd\ne\n0\n",
+    );
+    check(
+        "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
+        "(mv nonex x; mv f; mv d d/e; mv -v g h; mv h d; ls d; mv; echo $?) 2>&1",
+        "mv: cannot stat 'nonex': No such file or directory\nmv: missing destination file operand after 'f'\nTry 'mv --help' for more information.\nmv: cannot move 'd' to a subdirectory of itself, 'd/e/d'\nrenamed 'g' -> 'h'\ne\nh\nmv: missing file operand\nTry 'mv --help' for more information.\n1\n",
+    );
+    check(
+        "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
+        "(ln -s f s; ln -s f s; ln nonex z; ln d dd; ln -sv f t; ln -v f hv; ln -sf g s; readlink s; ln f g h; ln -sr f d/e/rel; readlink d/e/rel; echo $?) 2>&1",
+        "ln: failed to create symbolic link 's': File exists\nln: failed to access 'nonex': No such file or directory\nln: d: hard link not allowed for directory\n't' -> 'f'\n'hv' => 'f'\ng\nln: target 'h': No such file or directory\n../../f\n0\n",
+    );
+    check(
+        "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
+        "(touch x/y; touch -c nofile; ls nofile; touch -d \"2020-01-02 03:04:05\" f; stat -c %y f; touch -t 202001020304.05 g; stat -c %y g; touch -m -d @0 f; stat -c %Y f; touch -d foo f; touch; echo $?) 2>&1",
+        "touch: cannot touch 'x/y': No such file or directory\nls: cannot access 'nofile': No such file or directory\n2020-01-02 03:04:05.000000000 +0000\n2020-01-02 03:04:05.000000000 +0000\n0\ntouch: invalid date format 'foo'\ntouch: missing file operand\nTry 'touch --help' for more information.\n1\n",
+    );
+    check(
+        "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
+        "(chmod 644 nonex; chmod 644; chmod -v 600 f; chmod -c 600 f; chmod -c 644 f; chmod -R go-rwx d; stat -c %A d d/e; chmod -w f; stat -c %a f; chmod 999 f; echo $?) 2>&1",
+        "chmod: cannot access 'nonex': No such file or directory\nchmod: missing operand after '644'\nTry 'chmod --help' for more information.\nmode of 'f' changed from 0644 (rw-r--r--) to 0600 (rw-------)\nmode of 'f' changed from 0600 (rw-------) to 0644 (rw-r--r--)\ndrwx------\ndrwx------\n444\nchmod: invalid mode: '999'\nTry 'chmod --help' for more information.\n1\n",
+    );
+}

@@ -283,10 +283,18 @@ fn parse_flags(name: &str, argv: &[Vec<u8>], allowed: &[u8]) -> Option<(Vec<u8>,
             ops.push(a.clone());
         } else if a == b"--" {
             only_ops = true;
+        } else if a.starts_with(b"--") {
+            err(
+                name,
+                format!("unrecognized option '{}'", String::from_utf8_lossy(a)),
+            );
+            usage_hint(name);
+            return None;
         } else {
             for &c in &a[1..] {
                 if !allowed.contains(&c) {
                     err(name, format!("invalid option -- '{}'", c as char));
+                    usage_hint(name);
                     return None;
                 }
                 flags.push(c);
@@ -294,6 +302,269 @@ fn parse_flags(name: &str, argv: &[Vec<u8>], allowed: &[u8]) -> Option<(Vec<u8>,
         }
     }
     Some((flags, ops))
+}
+
+/// Whether a long option takes a value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HasArg {
+    No,
+    Yes,
+    Optional,
+}
+
+/// A long option: its name, the option it stands for (a letter, or any
+/// other byte for one without a short form), and whether it takes a value.
+type LongOpt = (&'static str, u8, HasArg);
+
+/// Options (each with its value) and operands, as [`getopt`] returns them.
+type Opts = (Vec<(u8, Option<Vec<u8>>)>, Vec<Vec<u8>>);
+
+/// Parses `argv[1..]` as GNU `getopt_long` does. `short` is a getopt
+/// spec (`c:` takes a value, `c::` an attached optional one); `long`
+/// lists long options (a unique prefix selects one). Options may follow
+/// operands unless `stop` is set (stop at the first operand). Errors are
+/// reported in GNU's words, `Try '...' --help` line included.
+fn getopt(name: &str, argv: &[Vec<u8>], short: &str, long: &[LongOpt], stop: bool) -> Option<Opts> {
+    let spec = short.as_bytes();
+    let short_arg = |c: u8| -> Option<HasArg> {
+        let i = spec.iter().position(|&b| b == c && b != b':')?;
+        Some(match (spec.get(i + 1), spec.get(i + 2)) {
+            (Some(b':'), Some(b':')) => HasArg::Optional,
+            (Some(b':'), _) => HasArg::Yes,
+            _ => HasArg::No,
+        })
+    };
+    let fail = |msg: String| {
+        err(name, msg);
+        usage_hint(name);
+        None
+    };
+    let mut opts = Vec::new();
+    let mut ops = Vec::new();
+    let mut i = 1;
+    while i < argv.len() {
+        let a = &argv[i];
+        i += 1;
+        if a == b"--" {
+            ops.extend(argv[i..].iter().cloned());
+            break;
+        }
+        if let Some(body) = a.strip_prefix(b"--") {
+            let (key, val) = match body.iter().position(|&b| b == b'=') {
+                Some(e) => (&body[..e], Some(body[e + 1..].to_vec())),
+                None => (body, None),
+            };
+            let shown = String::from_utf8_lossy(key).into_owned();
+            let exact = long.iter().find(|l| l.0.as_bytes() == key);
+            let found = match exact {
+                Some(l) => *l,
+                None => {
+                    let cands: Vec<&LongOpt> = long
+                        .iter()
+                        .filter(|l| l.0.as_bytes().starts_with(key))
+                        .collect();
+                    match cands.as_slice() {
+                        [] => return fail(format!("unrecognized option '--{shown}'")),
+                        [l] => **l,
+                        _ if cands.iter().all(|l| l.1 == cands[0].1 && l.2 == cands[0].2) => {
+                            *cands[0]
+                        }
+                        _ => {
+                            let names: Vec<String> =
+                                cands.iter().map(|l| format!("'--{}'", l.0)).collect();
+                            return fail(format!(
+                                "option '--{shown}' is ambiguous; possibilities: {}",
+                                names.join(" ")
+                            ));
+                        }
+                    }
+                }
+            };
+            let v = match (found.2, val) {
+                (HasArg::No, Some(_)) => {
+                    return fail(format!("option '--{}' doesn't allow an argument", found.0));
+                }
+                (HasArg::Yes, None) => match argv.get(i) {
+                    Some(v) => {
+                        i += 1;
+                        Some(v.clone())
+                    }
+                    None => return fail(format!("option '--{}' requires an argument", found.0)),
+                },
+                (_, v) => v,
+            };
+            opts.push((found.1, v));
+            continue;
+        }
+        if a.len() < 2 || a[0] != b'-' {
+            if stop {
+                ops.push(a.clone());
+                ops.extend(argv[i..].iter().cloned());
+                break;
+            }
+            ops.push(a.clone());
+            continue;
+        }
+        let mut j = 1;
+        while j < a.len() {
+            let c = a[j];
+            j += 1;
+            match short_arg(c) {
+                None => return fail(format!("invalid option -- '{}'", c as char)),
+                Some(HasArg::No) => opts.push((c, None)),
+                Some(HasArg::Optional) => {
+                    opts.push((c, (j < a.len()).then(|| a[j..].to_vec())));
+                    break;
+                }
+                Some(HasArg::Yes) => {
+                    let v = if j < a.len() {
+                        a[j..].to_vec()
+                    } else if let Some(v) = argv.get(i) {
+                        i += 1;
+                        v.clone()
+                    } else {
+                        return fail(format!("option requires an argument -- '{}'", c as char));
+                    };
+                    opts.push((c, Some(v)));
+                    break;
+                }
+            }
+        }
+    }
+    Some((opts, ops))
+}
+
+/// Whether messages are in a UTF-8 locale (`LC_ALL`, `LC_CTYPE`, `LANG`).
+fn utf8_locale() -> bool {
+    let l = [&b"LC_ALL"[..], b"LC_CTYPE", b"LANG"]
+        .iter()
+        .find_map(|n| getenv(n).filter(|v| !v.is_empty()))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    l.windows(5).any(|w| w == b"utf-8") || l.windows(4).any(|w| w == b"utf8")
+}
+
+/// `s` quoted as GNU's `quote()` does: `‘s’` in a UTF-8 locale, else
+/// `'s'`.
+fn quote(s: &[u8]) -> String {
+    let s = String::from_utf8_lossy(s);
+    if utf8_locale() {
+        format!("\u{2018}{s}\u{2019}")
+    } else {
+        format!("'{s}'")
+    }
+}
+
+/// `s` quoted as GNU's `quoteaf()` (shell-escape-always style) does for
+/// file names: `'a b'`, `"a'b"`, `'a'$'\n''b'`.
+fn qf(s: &[u8]) -> String {
+    let text = String::from_utf8_lossy(s);
+    let utf8 = utf8_locale() && std::str::from_utf8(s).is_ok();
+    let printable = |c: char| {
+        if c.is_ascii() {
+            (' '..='~').contains(&c)
+        } else {
+            utf8 && !c.is_control()
+        }
+    };
+    let simple = text.chars().all(|c| printable(c) && c != '\u{fffd}');
+    if simple && !text.contains('\'') {
+        return format!("'{text}'");
+    }
+    if simple && !text.contains(['"', '$', '`', '\\', '!']) {
+        return format!("\"{text}\"");
+    }
+    let mut out = String::from("'");
+    let mut quoted = true;
+    let mut escaped = false;
+    let mut chars: Vec<(char, Option<u8>)> = Vec::new();
+    if utf8 {
+        chars.extend(text.chars().map(|c| (c, None)));
+    } else {
+        chars.extend(s.iter().map(|&b| (b as char, (!b.is_ascii()).then_some(b))));
+    }
+    for (c, raw) in chars {
+        let plain = raw.is_none() && printable(c);
+        if plain {
+            if escaped {
+                out.push('\'');
+                escaped = false;
+            }
+            if !quoted {
+                out.push('\'');
+                quoted = true;
+            }
+            if c == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(c);
+            }
+            continue;
+        }
+        if quoted {
+            out.push('\'');
+            quoted = false;
+        }
+        if !escaped {
+            out.push_str("$'");
+            escaped = true;
+        }
+        match (c, raw) {
+            ('\n', None) => out.push_str("\\n"),
+            ('\t', None) => out.push_str("\\t"),
+            ('\r', None) => out.push_str("\\r"),
+            ('\x07', None) => out.push_str("\\a"),
+            ('\x08', None) => out.push_str("\\b"),
+            ('\x0c', None) => out.push_str("\\f"),
+            ('\x0b', None) => out.push_str("\\v"),
+            (_, Some(b)) => out.push_str(&format!("\\{b:03o}")),
+            (c, None) => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("\\{b:03o}"));
+                }
+            }
+        }
+    }
+    if escaped || quoted {
+        out.push('\'');
+    }
+    out
+}
+
+/// Asks `question` on standard error and reads a line from standard
+/// input: whether it starts with `y` or `Y`.
+fn ask(question: &str) -> bool {
+    let _ = sys::write_all(2, question.as_bytes());
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while let Ok(1) = sys::read(0, &mut b) {
+        if b[0] == b'\n' {
+            break;
+        }
+        line.push(b[0]);
+    }
+    matches!(line.first(), Some(b'y' | b'Y'))
+}
+
+/// GNU's second line after a usage error.
+fn usage_hint(name: &str) {
+    let line = format!("Try '{name} --help' for more information.\n");
+    let _ = sys::write_all(2, line.as_bytes());
+}
+
+/// A short `--help` text.
+fn help(name: &str, usage: &str) -> i32 {
+    let text = format!(
+        "Usage: {name} {usage}\nazsh's built-in {name}; see the GNU {name} manual for its options.\n"
+    );
+    i32::from(sys::write_all(1, text.as_bytes()).is_err())
+}
+
+/// `--version` output.
+fn version(name: &str) -> i32 {
+    let line = format!("{name} (azsh) {}\n", env!("CARGO_PKG_VERSION"));
+    i32::from(sys::write_all(1, line.as_bytes()).is_err())
 }
 
 /// Joins a directory and a name.

@@ -1,69 +1,1115 @@
-//! Applets that change files: mkdir, rmdir, rm, cp, mv, ln, touch.
+//! Applets that change files: mkdir, rmdir, rm, cp, mv, ln, touch, chmod,
+//! and readlink, realpath, stat, mktemp.
 
-use super::{base, err, fail, join, parse_flags};
+use super::HasArg::{No, Optional, Yes};
+use super::{LongOpt, ask, base, err, fail, getopt, join, parse_flags, qf, quote, usage_hint};
 use crate::sys;
 use oscall::fs;
+use oscall::fs::unix::MetadataExt as _;
+
+const ENOENT: i32 = 2;
+const EEXIST: i32 = 17;
+const EXDEV: i32 = 18;
+const ENOTDIR: i32 = 20;
+const EISDIR: i32 = 21;
+const ENOTEMPTY: i32 = 39;
+
+fn errno(n: i32) -> sys::Error {
+    sys::Error::from_raw_os_error(n)
+}
+
+/// Reports a usage error (with GNU's hint line); returns 1.
+fn usage(name: &str, msg: impl AsRef<str>) -> i32 {
+    err(name, msg);
+    usage_hint(name);
+    1
+}
+
+/// Writes `line` and a newline to standard output (verbose reports).
+fn say(line: &str) {
+    let _ = sys::write_all(1, format!("{line}\n").as_bytes());
+}
+
+/// Handles `--help` and `--version` (options `h` and `V`).
+fn help_or_version(name: &str, opts: &[(u8, Option<Vec<u8>>)], usage: &str) -> Option<i32> {
+    if opts.iter().any(|o| o.0 == b'h') {
+        return Some(super::help(name, usage));
+    }
+    if opts.iter().any(|o| o.0 == b'V') {
+        return Some(super::version(name));
+    }
+    None
+}
+
+/// The process's umask (read without changing it).
+fn umask() -> u32 {
+    // SAFETY: umask takes a mode and returns the previous one.
+    let old = unsafe { oscall::raw::linux::syscall!(UMASK, 0o022usize) }.unwrap_or(0o022);
+    // SAFETY: as above; restores the mask.
+    let _ = unsafe { oscall::raw::linux::syscall!(UMASK, old) };
+    old as u32 & 0o777
+}
+
+/// `path` without its trailing slashes (`/` kept).
+fn trim_slashes(path: &[u8]) -> &[u8] {
+    let mut p = path;
+    while p.len() > 1 && p.ends_with(b"/") {
+        p = &p[..p.len() - 1];
+    }
+    p
+}
 
 fn need_operands(name: &str, ops: &[Vec<u8>], n: usize) -> bool {
     if ops.len() < n {
-        err(name, "missing operand");
+        usage(name, "missing operand");
         return false;
     }
     true
 }
 
+// ---- mkdir, rmdir -----------------------------------------------------------------
+
+/// `mkdir [-p] [-v] [-m MODE] DIR...`
 pub fn mkdir(argv: &[Vec<u8>]) -> i32 {
-    let Some((flags, ops)) = parse_flags("mkdir", argv, b"p") else {
+    const LONG: &[LongOpt] = &[
+        ("mode", b'm', Yes),
+        ("parents", b'p', No),
+        ("verbose", b'v', No),
+        ("context", b'Z', Optional),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("mkdir", argv, "m:pvZ", LONG, false) else {
         return 1;
     };
-    if !need_operands("mkdir", &ops, 1) {
-        return 1;
+    if let Some(r) = help_or_version("mkdir", &opts, "[OPTION]... DIRECTORY...") {
+        return r;
     }
-    let parents = flags.contains(&b'p');
+    let parents = opts.iter().any(|o| o.0 == b'p');
+    let verbose = opts.iter().any(|o| o.0 == b'v');
+    let mut mode = None;
+    for (c, v) in &opts {
+        if *c == b'm' {
+            let spec = v.clone().unwrap_or_default();
+            match apply_mode(&spec, 0o777, true) {
+                Some(m) => mode = Some(m),
+                None => {
+                    err("mkdir", format!("invalid mode {}", quote(&spec)));
+                    return 1;
+                }
+            }
+        }
+    }
+    if ops.is_empty() {
+        return usage("mkdir", "missing operand");
+    }
     let mut status = 0;
-    for d in ops {
+    let cannot = |p: &[u8], e: sys::Error| {
+        err(
+            "mkdir",
+            format!("cannot create directory {}: {}", quote(p), sys::strerror(e)),
+        );
+    };
+    'dirs: for d in ops {
         if parents {
+            // The missing ancestors, u+wx whatever the umask.
+            let anc_mode = (0o777 & !umask()) | 0o300;
+            let trimmed = trim_slashes(&d);
             let mut cur = Vec::new();
-            for (i, comp) in d.split(|&b| b == b'/').enumerate() {
+            let comps: Vec<&[u8]> = trimmed.split(|&b| b == b'/').collect();
+            for (i, comp) in comps.iter().enumerate() {
                 if i > 0 {
                     cur.push(b'/');
                 }
                 cur.extend_from_slice(comp);
-                if comp.is_empty() || fs::metadata(&cur[..]).is_ok_and(|m| m.is_dir()) {
+                if comp.is_empty() || i + 1 == comps.len() {
                     continue;
                 }
-                if let Err(e) = fs::create_dir(&cur[..]) {
-                    fail("mkdir", &cur, e);
+                match fs::metadata(&cur[..]) {
+                    Ok(m) if m.is_dir() => continue,
+                    Ok(_) => {
+                        cannot(&cur, errno(ENOTDIR));
+                        status = 1;
+                        continue 'dirs;
+                    }
+                    Err(_) => {}
+                }
+                match fs::create_dir_with_mode(&cur[..], anc_mode) {
+                    Ok(()) => {
+                        let _ = fs::set_permissions(&cur[..], fs::Permissions::from_mode(anc_mode));
+                        if verbose {
+                            say(&format!("mkdir: created directory {}", qf(&cur)));
+                        }
+                    }
+                    Err(e) if e.raw_os_error() == EEXIST => {}
+                    Err(e) => {
+                        cannot(&cur, e);
+                        status = 1;
+                        continue 'dirs;
+                    }
+                }
+            }
+        }
+        match fs::create_dir(&d[..]) {
+            Ok(()) => {
+                if verbose {
+                    say(&format!("mkdir: created directory {}", qf(&d)));
+                }
+                if let Some(m) = mode
+                    && let Err(e) = fs::set_permissions(&d[..], fs::Permissions::from_mode(m))
+                {
+                    fail("mkdir", &d, e);
                     status = 1;
+                }
+            }
+            Err(e)
+                if parents
+                    && e.raw_os_error() == EEXIST
+                    && fs::metadata(&d[..]).is_ok_and(|m| m.is_dir()) => {}
+            Err(e) => {
+                cannot(&d, e);
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+/// `rmdir [-p] [-v] [--ignore-fail-on-non-empty] DIR...`
+pub fn rmdir(argv: &[Vec<u8>]) -> i32 {
+    const LONG: &[LongOpt] = &[
+        ("ignore-fail-on-non-empty", b'I', No),
+        ("parents", b'p', No),
+        ("verbose", b'v', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("rmdir", argv, "pv", LONG, false) else {
+        return 1;
+    };
+    if let Some(r) = help_or_version("rmdir", &opts, "[OPTION]... DIRECTORY...") {
+        return r;
+    }
+    let has = |c: u8| opts.iter().any(|o| o.0 == c);
+    let (parents, verbose, ignore) = (has(b'p'), has(b'v'), has(b'I'));
+    if ops.is_empty() {
+        return usage("rmdir", "missing operand");
+    }
+    let not_empty = |e: &sys::Error| matches!(e.raw_os_error(), ENOTEMPTY | EEXIST);
+    let mut status = 0;
+    for d in ops {
+        if verbose {
+            say(&format!("rmdir: removing directory, {}", qf(&d)));
+        }
+        if let Err(e) = fs::remove_dir(&d[..]) {
+            if !(ignore && not_empty(&e)) {
+                err(
+                    "rmdir",
+                    format!("failed to remove {}: {}", qf(&d), sys::strerror(e)),
+                );
+                status = 1;
+            }
+            continue;
+        }
+        if !parents {
+            continue;
+        }
+        let mut p = trim_slashes(&d).to_vec();
+        while let Some(i) = p.iter().rposition(|&b| b == b'/') {
+            p.truncate(i);
+            let t = trim_slashes(&p).len();
+            p.truncate(t);
+            if p.is_empty() || p == b"/" {
+                break;
+            }
+            if verbose {
+                say(&format!("rmdir: removing directory, {}", qf(&p)));
+            }
+            if let Err(e) = fs::remove_dir(&p[..]) {
+                if !(ignore && not_empty(&e)) {
+                    err(
+                        "rmdir",
+                        format!(
+                            "failed to remove directory {}: {}",
+                            qf(&p),
+                            sys::strerror(e)
+                        ),
+                    );
+                    status = 1;
+                }
+                break;
+            }
+        }
+    }
+    status
+}
+
+// ---- rm ---------------------------------------------------------------------------
+
+struct RmOpts {
+    force: bool,
+    interactive: bool,
+    recursive: bool,
+    dir: bool,
+    verbose: bool,
+}
+
+/// What `rm -i` calls a file of this kind.
+fn kind_name(m: &fs::Metadata) -> &'static str {
+    let t = m.raw_mode() & 0o170000;
+    match t {
+        0o040000 => "directory",
+        0o120000 => "symbolic link",
+        0o010000 => "fifo",
+        0o140000 => "socket",
+        0o060000 => "block special file",
+        0o020000 => "character special file",
+        _ if m.len() == 0 => "regular empty file",
+        _ => "regular file",
+    }
+}
+
+/// Removes a non-directory. False when it was kept.
+fn rm_file(o: &RmOpts, p: &[u8], m: &fs::Metadata) -> bool {
+    if o.interactive && !ask(&format!("rm: remove {} {}? ", kind_name(m), qf(p))) {
+        return false;
+    }
+    match fs::remove_file(p) {
+        Ok(()) => {
+            if o.verbose {
+                say(&format!("removed {}", qf(p)));
+            }
+            true
+        }
+        Err(e) => {
+            err(
+                "rm",
+                format!("cannot remove {}: {}", qf(p), sys::strerror(e)),
+            );
+            false
+        }
+    }
+}
+
+/// Removes a directory and what is in it. Returns (removed, failed).
+fn rm_tree(o: &RmOpts, p: &[u8]) -> (bool, bool) {
+    let mut names = Vec::new();
+    match fs::Dir::open(p) {
+        Ok(mut d) => {
+            while let Ok(Some(e)) = d.next() {
+                if e.name() != b"." && e.name() != b".." {
+                    names.push(e.name().to_vec());
+                }
+            }
+        }
+        Err(e) => {
+            err(
+                "rm",
+                format!("cannot remove {}: {}", qf(p), sys::strerror(e)),
+            );
+            return (false, true);
+        }
+    }
+    if o.interactive
+        && !names.is_empty()
+        && !ask(&format!("rm: descend into directory {}? ", qf(p)))
+    {
+        return (false, false);
+    }
+    let mut all = true;
+    let mut failed = false;
+    for n in names {
+        let c = join(p, &n);
+        let m = match fs::symlink_metadata(&c[..]) {
+            Ok(m) => m,
+            Err(e) => {
+                err(
+                    "rm",
+                    format!("cannot remove {}: {}", qf(&c), sys::strerror(e)),
+                );
+                all = false;
+                failed = true;
+                continue;
+            }
+        };
+        let (gone, bad) = if m.is_dir() {
+            rm_tree(o, &c)
+        } else {
+            let g = rm_file(o, &c, &m);
+            (g, !g && !o.interactive)
+        };
+        all &= gone;
+        failed |= bad;
+    }
+    if !all {
+        return (false, failed);
+    }
+    if o.interactive && !ask(&format!("rm: remove directory {}? ", qf(p))) {
+        return (false, failed);
+    }
+    match fs::remove_dir(p) {
+        Ok(()) => {
+            if o.verbose {
+                say(&format!("removed directory {}", qf(p)));
+            }
+            (true, failed)
+        }
+        Err(e) => {
+            err(
+                "rm",
+                format!("cannot remove {}: {}", qf(p), sys::strerror(e)),
+            );
+            (false, true)
+        }
+    }
+}
+
+/// `rm [-f] [-i] [-r] [-d] [-v] FILE...`
+pub fn rm(argv: &[Vec<u8>]) -> i32 {
+    const LONG: &[LongOpt] = &[
+        ("force", b'f', No),
+        ("interactive", b'n', Optional),
+        ("recursive", b'r', No),
+        ("dir", b'd', No),
+        ("verbose", b'v', No),
+        ("preserve-root", b'P', Optional),
+        ("no-preserve-root", b'N', No),
+        ("one-file-system", b'x', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("rm", argv, "fiIrRdvx", LONG, false) else {
+        return 1;
+    };
+    if let Some(r) = help_or_version("rm", &opts, "[OPTION]... [FILE]...") {
+        return r;
+    }
+    let mut o = RmOpts {
+        force: false,
+        interactive: false,
+        recursive: false,
+        dir: false,
+        verbose: false,
+    };
+    let mut once = false;
+    let mut preserve_root = true;
+    for (c, v) in &opts {
+        match c {
+            b'f' => {
+                o.force = true;
+                o.interactive = false;
+                once = false;
+            }
+            b'i' => {
+                o.force = false;
+                o.interactive = true;
+            }
+            b'I' => {
+                o.force = false;
+                o.interactive = false;
+                once = true;
+            }
+            b'n' => match v.as_deref() {
+                None | Some(b"always" | b"yes") => {
+                    o.force = false;
+                    o.interactive = true;
+                }
+                Some(b"once") => once = true,
+                Some(b"never" | b"no" | b"none") => o.interactive = false,
+                Some(x) => {
+                    err(
+                        "rm",
+                        format!("invalid argument {} for '--interactive'", quote(x)),
+                    );
+                    return 1;
+                }
+            },
+            b'r' | b'R' => o.recursive = true,
+            b'd' => o.dir = true,
+            b'v' => o.verbose = true,
+            b'N' => preserve_root = false,
+            b'P' => preserve_root = true,
+            _ => {}
+        }
+    }
+    if ops.is_empty() {
+        if o.force {
+            return 0;
+        }
+        return usage("rm", "missing operand");
+    }
+    if once && (o.recursive || ops.len() > 3) {
+        let q = if o.recursive {
+            format!(
+                "rm: remove {} argument{} recursively? ",
+                ops.len(),
+                if ops.len() == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("rm: remove {} arguments? ", ops.len())
+        };
+        if !ask(&q) {
+            return 0;
+        }
+    }
+    let mut status = 0;
+    for p in ops {
+        let m = match fs::symlink_metadata(&p[..]) {
+            Ok(m) => m,
+            Err(e) => {
+                if !(o.force && matches!(e.raw_os_error(), ENOENT | ENOTDIR)) {
+                    err(
+                        "rm",
+                        format!("cannot remove {}: {}", qf(&p), sys::strerror(e)),
+                    );
+                    status = 1;
+                }
+                continue;
+            }
+        };
+        let last = base(&p);
+        if m.is_dir() && o.recursive && (last == b"." || last == b"..") {
+            err(
+                "rm",
+                format!(
+                    "refusing to remove '.' or '..' directory: skipping {}",
+                    qf(&p)
+                ),
+            );
+            status = 1;
+            continue;
+        }
+        if m.is_dir()
+            && o.recursive
+            && preserve_root
+            && fs::canonicalize_vec(&p[..]).is_ok_and(|c| c == b"/")
+        {
+            if p == b"/" {
+                err("rm", "it is dangerous to operate recursively on '/'");
+            } else {
+                err(
+                    "rm",
+                    format!(
+                        "it is dangerous to operate recursively on {} (same as '/')",
+                        qf(&p)
+                    ),
+                );
+            }
+            err("rm", "use --no-preserve-root to override this failsafe");
+            status = 1;
+            continue;
+        }
+        if m.is_dir() {
+            if o.recursive {
+                if rm_tree(&o, &p).1 {
+                    status = 1;
+                }
+            } else if o.dir {
+                if o.interactive && !ask(&format!("rm: remove directory {}? ", qf(&p))) {
+                    continue;
+                }
+                match fs::remove_dir(&p[..]) {
+                    Ok(()) => {
+                        if o.verbose {
+                            say(&format!("removed directory {}", qf(&p)));
+                        }
+                    }
+                    Err(e) => {
+                        err(
+                            "rm",
+                            format!("cannot remove {}: {}", qf(&p), sys::strerror(e)),
+                        );
+                        status = 1;
+                    }
+                }
+            } else {
+                err("rm", format!("cannot remove {}: Is a directory", qf(&p)));
+                status = 1;
+            }
+        } else if !rm_file(&o, &p, &m) && !o.interactive {
+            status = 1;
+        }
+    }
+    status
+}
+
+// ---- cp, mv -----------------------------------------------------------------------
+
+/// The (source, destination) pairs of `SRC... DST`, `-t DIR SRC...` or
+/// `-T SRC DST`; `None` after reporting misuse. `follow_dst`: whether a
+/// link to a directory as `DST` counts as a directory.
+fn pairs(
+    name: &str,
+    ops: &[Vec<u8>],
+    target_dir: Option<&[u8]>,
+    no_target_dir: bool,
+    follow_dst: bool,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let is_dir = |p: &[u8]| {
+        if follow_dst {
+            fs::metadata(p).is_ok_and(|m| m.is_dir())
+        } else {
+            fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+        }
+    };
+    if let Some(dir) = target_dir {
+        if no_target_dir {
+            usage(
+                name,
+                "cannot combine --target-directory (-t) and --no-target-directory (-T)",
+            );
+            return None;
+        }
+        if ops.is_empty() {
+            usage(name, "missing file operand");
+            return None;
+        }
+        match fs::metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                err(
+                    name,
+                    format!("target directory {}: Not a directory", qf(dir)),
+                );
+                return None;
+            }
+            Err(e) => {
+                err(
+                    name,
+                    format!("target directory {}: {}", qf(dir), sys::strerror(e)),
+                );
+                return None;
+            }
+        }
+        return Some(
+            ops.iter()
+                .map(|s| (s.clone(), join(dir, base(s))))
+                .collect(),
+        );
+    }
+    match ops.len() {
+        0 => {
+            usage(name, "missing file operand");
+            return None;
+        }
+        1 => {
+            usage(
+                name,
+                format!("missing destination file operand after {}", qf(&ops[0])),
+            );
+            return None;
+        }
+        _ => {}
+    }
+    let (dst, srcs) = ops.split_last()?;
+    if no_target_dir {
+        if ops.len() > 2 {
+            usage(name, format!("extra operand {}", qf(&ops[2])));
+            return None;
+        }
+        return Some(vec![(ops[0].clone(), ops[1].clone())]);
+    }
+    if srcs.len() == 1 && !is_dir(dst) {
+        return Some(vec![(srcs[0].clone(), dst.clone())]);
+    }
+    match fs::metadata(&dst[..]) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            err(name, format!("target {} is not a directory", qf(dst)));
+            return None;
+        }
+        Err(e) => {
+            err(name, format!("target {}: {}", qf(dst), sys::strerror(e)));
+            return None;
+        }
+    }
+    Some(
+        srcs.iter()
+            .map(|s| (s.clone(), join(dst, base(s))))
+            .collect(),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clobber {
+    Yes,
+    Ask,
+    No,
+}
+
+/// Device, inode, source and destination of a copy into itself.
+type Guard = (u64, u64, Vec<u8>, Vec<u8>);
+
+struct CpOpts {
+    recursive: bool,
+    /// Follow links: always (`-L`), on the command line (`-H`), never.
+    deref: u8,
+    mode: bool,
+    times: bool,
+    owner: bool,
+    clobber: Clobber,
+    force: bool,
+    verbose: bool,
+    update: bool,
+    hard: bool,
+    soft: bool,
+    name: &'static str,
+    /// The directory being created inside its own source (device, inode,
+    /// source and destination as given), not to be copied into itself.
+    guard: std::cell::RefCell<Option<Guard>>,
+}
+
+/// Whether `inner` is `outer` or below it (both made absolute).
+fn inside(outer: &[u8], inner: &[u8]) -> bool {
+    let Ok(o) = canonical(outer, Need::Nothing, true) else {
+        return false;
+    };
+    let Ok(i) = canonical(inner, Need::Nothing, true) else {
+        return false;
+    };
+    i == o || (i.starts_with(&o) && (o == b"/" || i.get(o.len()) == Some(&b'/')))
+}
+
+/// Copies the bytes of `src` to `dst`, created with `mode` (umask
+/// applied) when missing.
+fn copy_bytes(name: &str, src: &[u8], dst: &[u8], mode: u32, force: bool) -> bool {
+    let input = match sys::open(src, sys::OpenMode::Read) {
+        Ok(fd) => fd,
+        Err(e) => {
+            err(
+                name,
+                format!("cannot open {} for reading: {}", qf(src), sys::strerror(e)),
+            );
+            return false;
+        }
+    };
+    let opts = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode & 0o777);
+    let mut out = fs::open(dst, &opts);
+    if out.is_err() && force {
+        let _ = fs::remove_file(dst);
+        out = fs::open(dst, &opts);
+    }
+    let out = match out {
+        Ok(h) => sys::into_raw(h),
+        Err(e) => {
+            sys::close(input);
+            let e = if dst.ends_with(b"/") && e.raw_os_error() == EISDIR {
+                errno(ENOTDIR)
+            } else {
+                e
+            };
+            err(
+                name,
+                format!(
+                    "cannot create regular file {}: {}",
+                    qf(dst),
+                    sys::strerror(e)
+                ),
+            );
+            return false;
+        }
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut ok = true;
+    loop {
+        match sys::read(input, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = sys::write_all(out, &buf[..n]) {
+                    err(
+                        name,
+                        format!("error writing {}: {}", qf(dst), sys::strerror(e)),
+                    );
+                    ok = false;
                     break;
                 }
             }
-        } else if let Err(e) = fs::create_dir(&d[..]) {
-            fail("mkdir", &d, e);
-            status = 1;
+            Err(e) => {
+                err(
+                    name,
+                    format!("error reading {}: {}", qf(src), sys::strerror(e)),
+                );
+                ok = false;
+                break;
+            }
         }
     }
-    status
+    sys::close(input);
+    sys::close(out);
+    ok
 }
 
-pub fn rmdir(argv: &[Vec<u8>]) -> i32 {
-    let Some((_, ops)) = parse_flags("rmdir", argv, b"") else {
+/// Gives `dst` the mode, times and owner of `m` as `o` asks.
+fn preserve(o: &CpOpts, dst: &[u8], m: &fs::Metadata, link: bool) {
+    if o.owner {
+        let _ = fs::unix::lchown(dst, Some(m.uid()), Some(m.gid()));
+    }
+    if link {
+        if o.times {
+            let t = fs::FileTimes::new()
+                .accessed(m.accessed())
+                .modified(m.modified());
+            let _ = fs::unix::set_symlink_times(dst, t);
+        }
+        return;
+    }
+    if o.mode {
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(m.raw_mode() & 0o7777));
+    }
+    if o.times {
+        let t = fs::FileTimes::new()
+            .accessed(m.accessed())
+            .modified(m.modified());
+        let _ = fs::set_times(dst, t);
+    }
+}
+
+/// Copies `src` to `dst`. False on failure.
+fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
+    let name = o.name;
+    let follow = o.deref == b'L' || (top && o.deref == b'H');
+    let sm = if follow {
+        fs::metadata(src)
+    } else {
+        fs::symlink_metadata(src)
+    };
+    let sm = match sm {
+        Ok(m) => m,
+        Err(e) => {
+            err(
+                name,
+                format!("cannot stat {}: {}", qf(src), sys::strerror(e)),
+            );
+            return false;
+        }
+    };
+    let dm = match fs::symlink_metadata(dst) {
+        Ok(m) => Some(m),
+        Err(e) if e.raw_os_error() == ENOENT => None,
+        Err(e) => {
+            err(
+                name,
+                format!("cannot stat {}: {}", qf(dst), sys::strerror(e)),
+            );
+            return false;
+        }
+    };
+    // A link to a directory counts as the directory.
+    let dm_follow = dm.as_ref().and_then(|m| {
+        if m.is_symlink() {
+            fs::metadata(dst).ok()
+        } else {
+            Some(*m)
+        }
+    });
+    if sm.is_dir() {
+        if !o.recursive {
+            err(
+                name,
+                format!("-r not specified; omitting directory {}", qf(src)),
+            );
+            return false;
+        }
+        let looping = top && inside(src, dst);
+        if let Some((dev, ino, s0, d0)) = &*o.guard.borrow()
+            && (sm.device(), sm.inode()) == (*dev, *ino)
+        {
+            err(
+                name,
+                format!(
+                    "cannot copy a directory, {}, into itself, {}",
+                    qf(s0),
+                    qf(d0)
+                ),
+            );
+            return false;
+        }
+        let created = match &dm_follow {
+            Some(m) if m.is_dir() => false,
+            Some(_) => {
+                err(
+                    name,
+                    format!(
+                        "cannot overwrite non-directory {} with directory {}",
+                        qf(dst),
+                        qf(src)
+                    ),
+                );
+                return false;
+            }
+            None => {
+                if let Err(e) = fs::create_dir_with_mode(dst, (sm.raw_mode() & 0o777) | 0o700) {
+                    err(
+                        name,
+                        format!("cannot create directory {}: {}", qf(dst), sys::strerror(e)),
+                    );
+                    return false;
+                }
+                true
+            }
+        };
+        if looping && let Ok(m) = fs::metadata(dst) {
+            *o.guard.borrow_mut() = Some((m.device(), m.inode(), src.to_vec(), dst.to_vec()));
+        }
+        if o.verbose {
+            say(&format!("{} -> {}", qf(src), qf(dst)));
+        }
+        let mut names = Vec::new();
+        match fs::Dir::open(src) {
+            Ok(mut d) => {
+                while let Ok(Some(e)) = d.next() {
+                    if e.name() != b"." && e.name() != b".." {
+                        names.push((e.inode(), e.name().to_vec()));
+                    }
+                }
+                // GNU reads directories in inode order.
+                names.sort();
+            }
+            Err(e) => {
+                err(
+                    name,
+                    format!("cannot access {}: {}", qf(src), sys::strerror(e)),
+                );
+                return false;
+            }
+        }
+        let mut ok = true;
+        for (_, n) in names {
+            ok &= copy_one(o, &join(src, &n), &join(dst, &n), false);
+        }
+        if top {
+            *o.guard.borrow_mut() = None;
+        }
+        if o.mode || o.times || o.owner {
+            preserve(o, dst, &sm, false);
+        } else if created {
+            let m = sm.raw_mode() & 0o7777 & !umask();
+            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(m));
+        }
+        return ok;
+    }
+    if let Some(dmf) = &dm_follow {
+        if (dmf.device(), dmf.inode()) == (sm.device(), sm.inode()) && !(o.soft || sm.is_symlink())
+        {
+            err(
+                name,
+                format!("{} and {} are the same file", qf(src), qf(dst)),
+            );
+            return false;
+        }
+        if dmf.is_dir() {
+            err(
+                name,
+                format!("cannot overwrite directory {} with non-directory", qf(dst)),
+            );
+            return false;
+        }
+        match o.clobber {
+            Clobber::No => return true,
+            Clobber::Ask => {
+                if !ask(&format!("{name}: overwrite {}? ", qf(dst))) {
+                    return true;
+                }
+            }
+            Clobber::Yes => {}
+        }
+        if o.update && dmf.modified() >= sm.modified() {
+            return true;
+        }
+    }
+    let replace = |what: &str, r: Result<(), sys::Error>| -> bool {
+        let mut r = r;
+        if matches!(&r, Err(e) if e.raw_os_error() == EEXIST) {
+            let _ = fs::remove_file(dst);
+            r = Err(errno(EEXIST));
+        }
+        match r {
+            Ok(()) => true,
+            Err(e) => {
+                err(
+                    name,
+                    format!("cannot create {what} {}: {}", qf(dst), sys::strerror(e)),
+                );
+                false
+            }
+        }
+    };
+    let ok = if o.hard || o.soft {
+        if dm.is_some() {
+            let _ = fs::remove_file(dst);
+        }
+        let r = if o.soft {
+            fs::symlink(src, dst)
+        } else {
+            fs::hard_link(src, dst)
+        };
+        match r {
+            Ok(()) => true,
+            Err(e) => {
+                let what = if o.soft { "symbolic link" } else { "hard link" };
+                err(
+                    name,
+                    format!("cannot create {what} {}: {}", qf(dst), sys::strerror(e)),
+                );
+                false
+            }
+        }
+    } else if sm.is_symlink() {
+        let t = match fs::read_link_vec(src) {
+            Ok(t) => t,
+            Err(e) => {
+                err(
+                    name,
+                    format!(
+                        "cannot read symbolic link {}: {}",
+                        qf(src),
+                        sys::strerror(e)
+                    ),
+                );
+                return false;
+            }
+        };
+        if dm.is_some() {
+            let _ = fs::remove_file(dst);
+        }
+        let ok = replace("symbolic link", fs::symlink(&t[..], dst));
+        if ok {
+            preserve(o, dst, &sm, true);
+        }
+        ok
+    } else if sm.raw_mode() & 0o170000 == 0o010000 && o.recursive {
+        if dm.is_some() {
+            let _ = fs::remove_file(dst);
+        }
+        replace("fifo", fs::unix::mkfifo(dst, sm.raw_mode() & 0o777))
+    } else {
+        copy_bytes(name, src, dst, sm.raw_mode(), o.force)
+    };
+    if ok && !sm.is_symlink() && !o.hard && !o.soft {
+        preserve(o, dst, &sm, false);
+    }
+    if ok && o.verbose {
+        say(&format!("{} -> {}", qf(src), qf(dst)));
+    }
+    ok
+}
+
+/// `cp [-RrapdLPHfinuvlsTx] [-t DIR] SRC... DST`
+pub fn cp(argv: &[Vec<u8>]) -> i32 {
+    const LONG: &[LongOpt] = &[
+        ("archive", b'a', No),
+        ("dereference", b'L', No),
+        ("no-dereference", b'P', No),
+        ("force", b'f', No),
+        ("interactive", b'i', No),
+        ("link", b'l', No),
+        ("no-clobber", b'n', No),
+        ("preserve", b'1', Optional),
+        ("no-preserve", b'2', Yes),
+        ("recursive", b'R', No),
+        ("symbolic-link", b's', No),
+        ("target-directory", b't', Yes),
+        ("no-target-directory", b'T', No),
+        ("update", b'u', Optional),
+        ("verbose", b'v', No),
+        ("one-file-system", b'x', No),
+        ("remove-destination", b'f', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("cp", argv, "adfHilLnpPrRsSt:TuvxZ", LONG, false) else {
         return 1;
     };
-    if !need_operands("rmdir", &ops, 1) {
-        return 1;
+    if let Some(r) = help_or_version("cp", &opts, "[OPTION]... SOURCE... DEST") {
+        return r;
     }
+    let mut o = CpOpts {
+        recursive: false,
+        deref: 0,
+        mode: false,
+        times: false,
+        owner: false,
+        clobber: Clobber::Yes,
+        force: false,
+        verbose: false,
+        update: false,
+        hard: false,
+        soft: false,
+        name: "cp",
+        guard: std::cell::RefCell::new(None),
+    };
+    let mut target = None;
+    let mut no_target = false;
+    let is_root = oscall::process::linux::effective_user_id() == 0;
+    for (c, v) in &opts {
+        match c {
+            b'a' => {
+                o.recursive = true;
+                o.deref = b'P';
+                o.mode = true;
+                o.times = true;
+                o.owner = is_root;
+            }
+            b'd' | b'P' => o.deref = b'P',
+            b'L' | b'H' => o.deref = *c,
+            b'f' => o.force = true,
+            b'i' => o.clobber = Clobber::Ask,
+            b'n' => o.clobber = Clobber::No,
+            b'l' => o.hard = true,
+            b's' => o.soft = true,
+            b'p' => {
+                o.mode = true;
+                o.times = true;
+                o.owner = is_root;
+            }
+            b'1' | b'2' => {
+                let on = *c == b'1';
+                let list = v
+                    .clone()
+                    .unwrap_or_else(|| b"mode,ownership,timestamps".to_vec());
+                for item in list.split(|&b| b == b',') {
+                    match item {
+                        b"mode" => o.mode = on,
+                        b"timestamps" => o.times = on,
+                        b"ownership" => o.owner = on && is_root,
+                        b"all" => {
+                            o.mode = on;
+                            o.times = on;
+                            o.owner = on && is_root;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b'r' | b'R' => o.recursive = true,
+            b't' => target = v.clone(),
+            b'T' => no_target = true,
+            b'u' => o.update = true,
+            b'v' => o.verbose = true,
+            _ => {}
+        }
+    }
+    if o.deref == 0 {
+        o.deref = if o.recursive { b'P' } else { b'L' };
+    }
+    let Some(list) = pairs("cp", &ops, target.as_deref(), no_target, true) else {
+        return 1;
+    };
     let mut status = 0;
-    for d in ops {
-        if let Err(e) = fs::remove_dir(&d[..]) {
-            fail("rmdir", &d, e);
+    for (s, d) in list {
+        if !copy_one(&o, &s, &d, true) {
             status = 1;
         }
     }
     status
 }
 
-fn remove_tree(path: &[u8]) -> Result<(), (Vec<u8>, sys::Error)> {
+/// Removes `path`, whatever it is.
+fn remove_any(path: &[u8]) -> Result<(), (Vec<u8>, sys::Error)> {
     let meta = fs::symlink_metadata(path).map_err(|e| (path.to_vec(), e))?;
     if meta.is_dir() {
         let mut names = Vec::new();
@@ -76,7 +1122,7 @@ fn remove_tree(path: &[u8]) -> Result<(), (Vec<u8>, sys::Error)> {
             }
         }
         for n in names {
-            remove_tree(&join(path, &n))?;
+            remove_any(&join(path, &n))?;
         }
         fs::remove_dir(path).map_err(|e| (path.to_vec(), e))
     } else {
@@ -84,231 +1130,542 @@ fn remove_tree(path: &[u8]) -> Result<(), (Vec<u8>, sys::Error)> {
     }
 }
 
-pub fn rm(argv: &[Vec<u8>]) -> i32 {
-    let Some((flags, ops)) = parse_flags("rm", argv, b"rRfdv") else {
+/// `mv [-finvuT] [-t DIR] SRC... DST`
+pub fn mv(argv: &[Vec<u8>]) -> i32 {
+    const LONG: &[LongOpt] = &[
+        ("force", b'f', No),
+        ("interactive", b'i', No),
+        ("no-clobber", b'n', No),
+        ("target-directory", b't', Yes),
+        ("no-target-directory", b'T', No),
+        ("update", b'u', Optional),
+        ("verbose", b'v', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("mv", argv, "fint:TuvZ", LONG, false) else {
         return 1;
     };
-    let force = flags.contains(&b'f');
-    let recursive = flags.contains(&b'r') || flags.contains(&b'R');
-    if ops.is_empty() && !force {
-        err("rm", "missing operand");
-        return 1;
+    if let Some(r) = help_or_version("mv", &opts, "[OPTION]... SOURCE... DEST") {
+        return r;
     }
+    let mut clobber = Clobber::Yes;
+    let mut target = None;
+    let (mut no_target, mut verbose, mut update) = (false, false, false);
+    for (c, v) in &opts {
+        match c {
+            b'f' => clobber = Clobber::Yes,
+            b'i' => clobber = Clobber::Ask,
+            b'n' => clobber = Clobber::No,
+            b't' => target = v.clone(),
+            b'T' => no_target = true,
+            b'v' => verbose = true,
+            b'u' => update = true,
+            _ => {}
+        }
+    }
+    let Some(list) = pairs("mv", &ops, target.as_deref(), no_target, true) else {
+        return 1;
+    };
     let mut status = 0;
-    for p in ops {
-        let meta = match fs::symlink_metadata(&p[..]) {
+    for (s, d) in list {
+        let sm = match fs::symlink_metadata(&s[..]) {
             Ok(m) => m,
             Err(e) => {
-                if !force {
-                    fail("rm", &p, e);
-                    status = 1;
-                }
+                err(
+                    "mv",
+                    format!("cannot stat {}: {}", qf(&s), sys::strerror(e)),
+                );
+                status = 1;
                 continue;
             }
         };
-        let r = if meta.is_dir() {
-            if recursive {
-                remove_tree(&p)
-            } else if flags.contains(&b'd') {
-                fs::remove_dir(&p[..]).map_err(|e| (p.clone(), e))
-            } else {
+        if let Ok(dm) = fs::symlink_metadata(&d[..]) {
+            if (dm.device(), dm.inode()) == (sm.device(), sm.inode()) {
+                err("mv", format!("{} and {} are the same file", qf(&s), qf(&d)));
+                status = 1;
+                continue;
+            }
+            match clobber {
+                Clobber::No => continue,
+                Clobber::Ask => {
+                    if !ask(&format!("mv: overwrite {}? ", qf(&d))) {
+                        continue;
+                    }
+                }
+                Clobber::Yes => {}
+            }
+            if update && dm.modified() >= sm.modified() {
+                continue;
+            }
+            if sm.is_dir() && !dm.is_dir() {
                 err(
-                    "rm",
+                    "mv",
                     format!(
-                        "cannot remove '{}': Is a directory",
-                        String::from_utf8_lossy(&p)
+                        "cannot overwrite non-directory {} with directory {}",
+                        qf(&d),
+                        qf(&s)
                     ),
                 );
                 status = 1;
                 continue;
             }
-        } else {
-            fs::remove_file(&p[..]).map_err(|e| (p.clone(), e))
-        };
-        if let Err((path, e)) = r {
-            fail("rm", &path, e);
-            status = 1;
-        }
-    }
-    status
-}
-
-/// The destination of `src` given `dst`: inside it when it is a directory.
-fn target(src: &[u8], dst: &[u8]) -> Vec<u8> {
-    if fs::metadata(dst).is_ok_and(|m| m.is_dir()) {
-        join(dst, base(src))
-    } else {
-        dst.to_vec()
-    }
-}
-
-fn copy_tree(src: &[u8], dst: &[u8], recursive: bool) -> Result<(), (Vec<u8>, sys::Error)> {
-    let meta = fs::metadata(src).map_err(|e| (src.to_vec(), e))?;
-    if meta.is_dir() {
-        if !recursive {
-            return Err((
-                src.to_vec(),
-                sys::Error::from_raw_os_error(oscall::raw::linux::errno::EISDIR),
-            ));
-        }
-        if fs::metadata(dst).is_err() {
-            fs::create_dir(dst).map_err(|e| (dst.to_vec(), e))?;
-        }
-        let mut names = Vec::new();
-        {
-            let mut d = fs::Dir::open(src).map_err(|e| (src.to_vec(), e))?;
-            while let Some(e) = d.next().map_err(|e| (src.to_vec(), e))? {
-                if e.name() != b"." && e.name() != b".." {
-                    names.push(e.name().to_vec());
-                }
-            }
-        }
-        for n in names {
-            copy_tree(&join(src, &n), &join(dst, &n), true)?;
-        }
-        Ok(())
-    } else {
-        fs::copy(src, dst).map(drop).map_err(|e| (dst.to_vec(), e))
-    }
-}
-
-/// `SRC... DST`: the pairs to act on, or `None` after reporting misuse.
-fn pairs(name: &str, ops: &[Vec<u8>]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    if !need_operands(name, ops, 2) {
-        return None;
-    }
-    let (dst, srcs) = ops.split_last()?;
-    if srcs.len() > 1 && !fs::metadata(&dst[..]).is_ok_and(|m| m.is_dir()) {
-        err(
-            name,
-            format!(
-                "target '{}' is not a directory",
-                String::from_utf8_lossy(dst)
-            ),
-        );
-        return None;
-    }
-    Some(srcs.iter().map(|s| (s.clone(), target(s, dst))).collect())
-}
-
-pub fn cp(argv: &[Vec<u8>]) -> i32 {
-    let Some((flags, ops)) = parse_flags("cp", argv, b"rRfpa") else {
-        return 1;
-    };
-    let recursive = flags.iter().any(|f| matches!(f, b'r' | b'R' | b'a'));
-    let Some(list) = pairs("cp", &ops) else {
-        return 1;
-    };
-    let mut status = 0;
-    for (s, d) in list {
-        if let Err((p, e)) = copy_tree(&s, &d, recursive) {
-            if e.raw_os_error() == oscall::raw::linux::errno::EISDIR && p == s {
+            if !sm.is_dir() && dm.is_dir() {
                 err(
-                    "cp",
-                    format!(
-                        "-r not specified; omitting directory '{}'",
-                        String::from_utf8_lossy(&s)
-                    ),
+                    "mv",
+                    format!("cannot overwrite directory {} with non-directory", qf(&d)),
                 );
-            } else {
-                fail("cp", &p, e);
+                status = 1;
+                continue;
             }
-            status = 1;
         }
-    }
-    status
-}
-
-pub fn mv(argv: &[Vec<u8>]) -> i32 {
-    let Some((_, ops)) = parse_flags("mv", argv, b"f") else {
-        return 1;
-    };
-    let Some(list) = pairs("mv", &ops) else {
-        return 1;
-    };
-    let mut status = 0;
-    for (s, d) in list {
+        if sm.is_dir() && inside(&s, &d) {
+            err(
+                "mv",
+                format!(
+                    "cannot move {} to a subdirectory of itself, {}",
+                    qf(&s),
+                    qf(&d)
+                ),
+            );
+            status = 1;
+            continue;
+        }
         match fs::rename(&s[..], &d[..]) {
             Ok(()) => {}
-            Err(e) if e.raw_os_error() == oscall::raw::linux::errno::EXDEV => {
-                let r = copy_tree(&s, &d, true).and_then(|()| remove_tree(&s));
-                if let Err((p, e)) = r {
-                    fail("mv", &p, e);
+            Err(e) if e.raw_os_error() == EXDEV => {
+                let o = CpOpts {
+                    recursive: true,
+                    deref: b'P',
+                    mode: true,
+                    times: true,
+                    owner: oscall::process::linux::effective_user_id() == 0,
+                    clobber: Clobber::Yes,
+                    force: true,
+                    verbose: false,
+                    update: false,
+                    hard: false,
+                    soft: false,
+                    name: "mv",
+                    guard: std::cell::RefCell::new(None),
+                };
+                if sm.is_dir() && fs::symlink_metadata(&d[..]).is_ok() {
+                    let _ = remove_any(&d);
+                }
+                if !copy_one(&o, &s, &d, true) {
                     status = 1;
+                    continue;
+                }
+                if let Err((p, e)) = remove_any(&s) {
+                    err(
+                        "mv",
+                        format!("cannot remove {}: {}", qf(&p), sys::strerror(e)),
+                    );
+                    status = 1;
+                    continue;
                 }
             }
-            Err(e) => {
-                fail("mv", &s, e);
+            Err(e) if matches!(e.raw_os_error(), ENOTEMPTY | EEXIST) => {
+                err(
+                    "mv",
+                    format!("cannot overwrite {}: {}", qf(&d), sys::strerror(e)),
+                );
                 status = 1;
+                continue;
             }
+            Err(e) => {
+                err(
+                    "mv",
+                    format!("cannot move {} to {}: {}", qf(&s), qf(&d), sys::strerror(e)),
+                );
+                status = 1;
+                continue;
+            }
+        }
+        if verbose {
+            say(&format!("renamed {} -> {}", qf(&s), qf(&d)));
         }
     }
     status
 }
 
+// ---- ln ---------------------------------------------------------------------------
+
+/// The path from directory `from` to `to`, both absolute and canonical.
+fn relative(from: &[u8], to: &[u8]) -> Vec<u8> {
+    let f: Vec<&[u8]> = from
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    let t: Vec<&[u8]> = to.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
+    let common = f.iter().zip(&t).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<&[u8]> = vec![b".."; f.len() - common];
+    parts.extend_from_slice(&t[common..]);
+    if parts.is_empty() {
+        return b".".to_vec();
+    }
+    parts.join(&b'/')
+}
+
+/// `ln [-sfnvrTLP] [-t DIR] TARGET... [LINK]`
 pub fn ln(argv: &[Vec<u8>]) -> i32 {
-    let Some((flags, ops)) = parse_flags("ln", argv, b"sfn") else {
+    const LONG: &[LongOpt] = &[
+        ("backup", b'B', Optional),
+        ("force", b'f', No),
+        ("interactive", b'i', No),
+        ("logical", b'L', No),
+        ("no-dereference", b'n', No),
+        ("no-target-directory", b'T', No),
+        ("physical", b'P', No),
+        ("relative", b'r', No),
+        ("symbolic", b's', No),
+        ("suffix", b'S', Yes),
+        ("target-directory", b't', Yes),
+        ("verbose", b'v', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("ln", argv, "bdfFinLPrsS:t:Tv", LONG, false) else {
         return 1;
     };
-    let symbolic = flags.contains(&b's');
-    let force = flags.contains(&b'f');
-    let list = if ops.len() == 1 {
+    if let Some(r) = help_or_version("ln", &opts, "[OPTION]... TARGET... DIRECTORY") {
+        return r;
+    }
+    let has = |c: u8| opts.iter().any(|o| o.0 == c);
+    let symbolic = has(b's');
+    let (mut force, mut interactive) = (false, false);
+    let mut suffix = super::getenv(b"SIMPLE_BACKUP_SUFFIX").unwrap_or_else(|| b"~".to_vec());
+    let mut target = None;
+    for (c, v) in &opts {
+        match c {
+            b'f' => {
+                force = true;
+                interactive = false;
+            }
+            b'i' => {
+                interactive = true;
+                force = false;
+            }
+            b'S' => suffix = v.clone().unwrap_or_default(),
+            b't' => target = v.clone(),
+            _ => {}
+        }
+    }
+    let backup = has(b'b') || has(b'B') || has(b'S');
+    let (verbose, relative_links, no_deref, logical) = (has(b'v'), has(b'r'), has(b'n'), has(b'L'));
+    let list = if ops.len() == 1 && target.is_none() && !has(b'T') {
         vec![(ops[0].clone(), base(&ops[0]).to_vec())]
     } else {
-        let Some(l) = pairs("ln", &ops) else { return 1 };
+        let Some(l) = pairs("ln", &ops, target.as_deref(), has(b'T'), !no_deref) else {
+            return 1;
+        };
         l
     };
     let mut status = 0;
     for (s, d) in list {
-        if force {
-            let _ = fs::remove_file(&d[..]);
+        if !symbolic {
+            let sm = if logical {
+                fs::metadata(&s[..])
+            } else {
+                fs::symlink_metadata(&s[..])
+            };
+            match sm {
+                Ok(m) if m.is_dir() => {
+                    err(
+                        "ln",
+                        format!(
+                            "{}: hard link not allowed for directory",
+                            String::from_utf8_lossy(&s)
+                        ),
+                    );
+                    status = 1;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    err(
+                        "ln",
+                        format!("failed to access {}: {}", qf(&s), sys::strerror(e)),
+                    );
+                    status = 1;
+                    continue;
+                }
+            }
+        }
+        let link_target = if symbolic && relative_links {
+            let dir = match d.iter().rposition(|&b| b == b'/') {
+                Some(0) => b"/".to_vec(),
+                Some(i) => d[..i].to_vec(),
+                None => b".".to_vec(),
+            };
+            match (
+                canonical(&dir, Need::Nothing, true),
+                canonical(&s, Need::Nothing, true),
+            ) {
+                (Ok(f), Ok(t)) => relative(&f, &t),
+                _ => s.clone(),
+            }
+        } else {
+            s.clone()
+        };
+        if let Ok(dm) = fs::symlink_metadata(&d[..]) {
+            if interactive && !ask(&format!("ln: replace {}? ", qf(&d))) {
+                continue;
+            }
+            if dm.is_dir() && (force || backup) {
+                err("ln", format!("{}: cannot overwrite directory", qf(&d)));
+                status = 1;
+                continue;
+            }
+            if backup {
+                let mut b = d.clone();
+                b.extend_from_slice(&suffix);
+                let _ = fs::rename(&d[..], &b[..]);
+            } else if force || interactive {
+                if !symbolic
+                    && fs::symlink_metadata(&s[..])
+                        .is_ok_and(|m| (m.device(), m.inode()) == (dm.device(), dm.inode()))
+                {
+                    err("ln", format!("{} and {} are the same file", qf(&s), qf(&d)));
+                    status = 1;
+                    continue;
+                }
+                let _ = fs::remove_file(&d[..]);
+            }
         }
         let r = if symbolic {
-            fs::symlink(&s[..], &d[..])
+            fs::symlink(&link_target[..], &d[..])
+        } else if logical {
+            match fs::canonicalize_vec(&s[..]) {
+                Ok(t) => fs::hard_link(&t[..], &d[..]),
+                Err(e) => Err(e),
+            }
         } else {
             fs::hard_link(&s[..], &d[..])
         };
-        if let Err(e) = r {
-            fail("ln", &d, e);
-            status = 1;
+        match r {
+            Ok(()) => {
+                if verbose {
+                    let arrow = if symbolic { "->" } else { "=>" };
+                    say(&format!("{} {arrow} {}", qf(&d), qf(&link_target)));
+                }
+            }
+            Err(e) => {
+                let msg = if symbolic {
+                    format!(
+                        "failed to create symbolic link {}: {}",
+                        qf(&d),
+                        sys::strerror(e)
+                    )
+                } else {
+                    format!(
+                        "failed to create hard link {} => {}: {}",
+                        qf(&d),
+                        qf(&s),
+                        sys::strerror(e)
+                    )
+                };
+                err("ln", msg);
+                status = 1;
+            }
         }
     }
     status
 }
 
+// ---- touch ------------------------------------------------------------------------
+
+/// A `touch -t` stamp, `[[CC]YY]MMDDhhmm[.ss]`, in local time.
+fn touch_stamp(s: &[u8], tz: Option<&[u8]>) -> Option<i64> {
+    let text = std::str::from_utf8(s).ok()?;
+    let (main, secs) = match text.split_once('.') {
+        Some((m, ss)) if ss.len() == 2 && ss.bytes().all(|b| b.is_ascii_digit()) => {
+            (m, ss.parse::<i64>().ok()?)
+        }
+        Some(_) => return None,
+        None => (text, 0),
+    };
+    if !main.bytes().all(|b| b.is_ascii_digit()) || secs > 60 {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| main[r].parse::<i64>().ok();
+    let (year, rest) = match main.len() {
+        8 => (crate::tz::localtime(crate::tz::now(), tz).year, 0),
+        10 => {
+            let yy = n(0..2)?;
+            (if yy < 69 { 2000 + yy } else { 1900 + yy }, 2)
+        }
+        12 => (n(0..4)?, 4),
+        _ => return None,
+    };
+    let (mo, d, h, mi) = (
+        n(rest..rest + 2)?,
+        n(rest + 2..rest + 4)?,
+        n(rest + 4..rest + 6)?,
+        n(rest + 6..rest + 8)?,
+    );
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 {
+        return None;
+    }
+    let local =
+        crate::tz::days_from_civil(year, mo as u32, d as u32) * 86400 + h * 3600 + mi * 60 + secs;
+    Some(super::sysinfo::local_to_utc(local, tz))
+}
+
+/// `touch [-acmh] [-d DATE | -t STAMP | -r FILE] FILE...`
 pub fn touch(argv: &[Vec<u8>]) -> i32 {
-    let Some((flags, ops)) = parse_flags("touch", argv, b"c") else {
+    const LONG: &[LongOpt] = &[
+        ("no-create", b'c', No),
+        ("date", b'd', Yes),
+        ("reference", b'r', Yes),
+        ("time", b'T', Yes),
+        ("no-dereference", b'h', No),
+        ("help", b'H', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("touch", argv, "acd:fhmr:t:", LONG, false) else {
         return 1;
     };
-    if !need_operands("touch", &ops, 1) {
-        return 1;
+    if opts.iter().any(|o| o.0 == b'H') {
+        return super::help("touch", "[OPTION]... FILE...");
+    }
+    if opts.iter().any(|o| o.0 == b'V') {
+        return super::version("touch");
+    }
+    let tz = super::getenv(b"TZ");
+    let (mut atime, mut mtime) = (false, false);
+    let mut when: Option<(oscall::time::Timestamp, oscall::time::Timestamp)> = None;
+    let mut date: Option<Vec<u8>> = None;
+    let (mut no_create, mut no_deref) = (false, false);
+    for (c, v) in &opts {
+        let v = v.clone().unwrap_or_default();
+        match c {
+            b'a' => atime = true,
+            b'm' => mtime = true,
+            b'c' => no_create = true,
+            b'h' => no_deref = true,
+            b'T' => match v.as_slice() {
+                b"atime" | b"access" | b"use" => atime = true,
+                b"mtime" | b"modify" => mtime = true,
+                _ => {
+                    err(
+                        "touch",
+                        format!("invalid argument {} for '--time'", quote(&v)),
+                    );
+                    return 1;
+                }
+            },
+            b'r' => match fs::metadata(&v[..]) {
+                Ok(m) => when = Some((m.accessed(), m.modified())),
+                Err(e) => {
+                    err(
+                        "touch",
+                        format!(
+                            "failed to get attributes of {}: {}",
+                            qf(&v),
+                            sys::strerror(e)
+                        ),
+                    );
+                    return 1;
+                }
+            },
+            b'd' => date = Some(v),
+            b't' => match touch_stamp(&v, tz.as_deref()) {
+                Some(t) => {
+                    let ts = oscall::time::Timestamp { secs: t, nanos: 0 };
+                    when = Some((ts, ts));
+                }
+                None => {
+                    err("touch", format!("invalid date format {}", quote(&v)));
+                    return 1;
+                }
+            },
+            _ => {}
+        }
+    }
+    if let Some(d) = date {
+        let base = when.map(|w| w.1.secs);
+        match super::sysinfo::parse_datetime(&d, tz.as_deref(), base) {
+            Some((s, ns)) => {
+                let ts = oscall::time::Timestamp { secs: s, nanos: ns };
+                when = Some((ts, ts));
+            }
+            None => {
+                err("touch", format!("invalid date format {}", quote(&d)));
+                return 1;
+            }
+        }
+    }
+    if !atime && !mtime {
+        atime = true;
+        mtime = true;
+    }
+    if ops.is_empty() {
+        return usage("touch", "missing file operand");
     }
     let mut status = 0;
     for p in ops {
-        if fs::metadata(&p[..]).is_err() {
-            if flags.contains(&b'c') {
+        let exists = if no_deref {
+            fs::symlink_metadata(&p[..]).is_ok()
+        } else {
+            fs::metadata(&p[..]).is_ok()
+        };
+        if !exists {
+            if no_create {
                 continue;
             }
-            match sys::open(&p, sys::OpenMode::Append) {
-                Ok(fd) => sys::close(fd),
-                Err(e) => {
-                    fail("touch", &p, e);
+            if !no_deref {
+                let o = fs::OpenOptions::new().write(true).create(true).mode(0o666);
+                if let Err(e) = fs::open(&p[..], &o) {
+                    err(
+                        "touch",
+                        format!("cannot touch {}: {}", qf(&p), sys::strerror(e)),
+                    );
                     status = 1;
+                    continue;
+                }
+                if when.is_none() {
+                    continue;
                 }
             }
-            continue;
         }
-        let now = match oscall::time::now() {
-            Ok(t) => t,
-            Err(e) => {
-                fail("touch", &p, e);
-                status = 1;
-                continue;
+        let mut t = fs::FileTimes::new();
+        match when {
+            Some((a, m)) => {
+                if atime {
+                    t = t.accessed(a);
+                }
+                if mtime {
+                    t = t.modified(m);
+                }
             }
+            None => {
+                use fs::unix::FileTimesExt;
+                if atime {
+                    t = t.accessed_now();
+                }
+                if mtime {
+                    t = t.modified_now();
+                }
+            }
+        }
+        let r = if no_deref {
+            fs::unix::set_symlink_times(&p[..], t)
+        } else {
+            fs::set_times(&p[..], t)
         };
-        let times = fs::FileTimes::new().accessed(now).modified(now);
-        if let Err(e) = fs::set_times(&p[..], times) {
-            fail("touch", &p, e);
+        if let Err(e) = r {
+            if !exists {
+                err(
+                    "touch",
+                    format!("cannot touch {}: {}", qf(&p), sys::strerror(e)),
+                );
+            } else {
+                err(
+                    "touch",
+                    format!("setting times of {}: {}", qf(&p), sys::strerror(e)),
+                );
+            }
             status = 1;
         }
     }
@@ -316,15 +1673,6 @@ pub fn touch(argv: &[Vec<u8>]) -> i32 {
 }
 
 // ---- chmod ------------------------------------------------------------------------
-
-/// The process's umask (read without changing it).
-fn umask() -> u32 {
-    // SAFETY: umask takes a mode and returns the previous one.
-    let old = unsafe { oscall::raw::linux::syscall!(UMASK, 0o022usize) }.unwrap_or(0o022);
-    // SAFETY: as above; restores the mask.
-    let _ = unsafe { oscall::raw::linux::syscall!(UMASK, old) };
-    old as u32 & 0o777
-}
 
 /// Applies a mode (`755`, `u+x,go-w`, `a=r`, `g=u`...) to `old`. `None`
 /// when it is invalid.
@@ -415,50 +1763,97 @@ pub(super) fn apply_mode(spec: &[u8], old: u32, is_dir: bool) -> Option<u32> {
     Some(mode)
 }
 
-fn chmod_one(path: &[u8], spec: &[u8], recursive: bool) -> i32 {
+struct ChmodOpts {
+    recursive: bool,
+    verbose: bool,
+    changes: bool,
+    quiet: bool,
+}
+
+/// `0644 (rw-r--r--)`, as chmod's reports show a mode.
+fn mode_desc(mode: u32) -> String {
+    let s = super::ls::mode_string_raw(mode, '-');
+    format!("{:04o} ({})", mode & 0o7777, &s[1..])
+}
+
+fn chmod_one(o: &ChmodOpts, path: &[u8], spec: &ModeSpec, top: bool) -> i32 {
     let m = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) => {
-            err(
-                "chmod",
-                format!(
-                    "cannot access '{}': {}",
-                    String::from_utf8_lossy(path),
-                    sys::strerror(e)
-                ),
-            );
+            if !o.quiet {
+                let what = if top {
+                    "cannot access"
+                } else {
+                    "cannot operate on dangling symlink"
+                };
+                err(
+                    "chmod",
+                    format!("{what} {}: {}", qf(path), sys::strerror(e)),
+                );
+            }
             return 1;
         }
     };
-    use oscall::fs::unix::MetadataExt;
-    let Some(mode) = apply_mode(spec, m.raw_mode() & 0o7777, m.is_dir()) else {
-        err(
-            "chmod",
-            format!("invalid mode: '{}'", String::from_utf8_lossy(spec)),
-        );
-        return 1;
+    let old = m.raw_mode() & 0o7777;
+    let new = match spec {
+        ModeSpec::Fixed(v) => *v,
+        ModeSpec::Text(t) => match apply_mode(t, old, m.is_dir()) {
+            Some(v) => v,
+            None => {
+                err("chmod", format!("invalid mode: {}", quote(t)));
+                return 1;
+            }
+        },
     };
     let mut status = 0;
-    if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
-        err(
-            "chmod",
-            format!(
-                "changing permissions of '{}': {}",
-                String::from_utf8_lossy(path),
-                sys::strerror(e)
-            ),
-        );
-        status = 1;
+    match fs::set_permissions(path, fs::Permissions::from_mode(new)) {
+        Ok(()) => {
+            if o.verbose || (o.changes && old != new) {
+                if old == new {
+                    say(&format!(
+                        "mode of {} retained as {}",
+                        qf(path),
+                        mode_desc(new)
+                    ));
+                } else {
+                    say(&format!(
+                        "mode of {} changed from {} to {}",
+                        qf(path),
+                        mode_desc(old),
+                        mode_desc(new)
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            if !o.quiet {
+                err(
+                    "chmod",
+                    format!("changing permissions of {}: {}", qf(path), sys::strerror(e)),
+                );
+            }
+            status = 1;
+        }
     }
-    if recursive
-        && m.is_dir()
-        && let Ok(mut d) = fs::Dir::open(path)
-    {
+    if o.recursive && m.is_dir() {
         let mut names = Vec::new();
-        while let Ok(Some(e)) = d.next() {
-            let n = e.name();
-            if n != b"." && n != b".." {
-                names.push(n.to_vec());
+        match fs::Dir::open(path) {
+            Ok(mut d) => {
+                while let Ok(Some(e)) = d.next() {
+                    let n = e.name();
+                    if n != b"." && n != b".." {
+                        names.push(n.to_vec());
+                    }
+                }
+            }
+            Err(e) => {
+                if !o.quiet {
+                    err(
+                        "chmod",
+                        format!("cannot read directory {}: {}", qf(path), sys::strerror(e)),
+                    );
+                }
+                return 1;
             }
         }
         for n in names {
@@ -466,39 +1861,117 @@ fn chmod_one(path: &[u8], spec: &[u8], recursive: bool) -> i32 {
             if fs::symlink_metadata(&p[..]).is_ok_and(|m| m.is_symlink()) {
                 continue;
             }
-            status |= chmod_one(&p, spec, true);
+            status |= chmod_one(o, &p, spec, false);
         }
     }
     status
 }
 
-/// `chmod [-R] MODE FILE...`
+enum ModeSpec {
+    Fixed(u32),
+    Text(Vec<u8>),
+}
+
+/// `chmod [-Rcfv] MODE[,MODE]... FILE...`, `chmod --reference=RFILE FILE...`
 pub fn chmod(argv: &[Vec<u8>]) -> i32 {
-    let mut recursive = false;
+    let mut o = ChmodOpts {
+        recursive: false,
+        verbose: false,
+        changes: false,
+        quiet: false,
+    };
+    let mut reference: Option<Vec<u8>> = None;
     let mut rest = Vec::new();
-    for a in &argv[1..] {
-        match a.as_slice() {
-            b"-R" | b"--recursive" => recursive = true,
-            b"-f" | b"-v" | b"-c" => {}
-            _ => rest.push(a.clone()),
+    let mut i = 1;
+    let mut only_ops = false;
+    while let Some(a) = argv.get(i) {
+        i += 1;
+        if only_ops || a.len() < 2 || a[0] != b'-' {
+            rest.push(a.clone());
+            continue;
+        }
+        if a.starts_with(b"--") {
+            let (k, v) = match a.iter().position(|&b| b == b'=') {
+                Some(e) => (&a[2..e], Some(a[e + 1..].to_vec())),
+                None => (&a[2..], None),
+            };
+            match k {
+                b"" => only_ops = true,
+                b"recursive" => o.recursive = true,
+                b"verbose" => o.verbose = true,
+                b"changes" => o.changes = true,
+                b"silent" | b"quiet" => o.quiet = true,
+                b"preserve-root" | b"no-preserve-root" | b"dereference" | b"no-dereference" => {}
+                b"reference" => match v.or_else(|| {
+                    i += 1;
+                    argv.get(i - 1).cloned()
+                }) {
+                    Some(r) => reference = Some(r),
+                    None => {
+                        return usage("chmod", "option '--reference' requires an argument");
+                    }
+                },
+                b"help" => return super::help("chmod", "[OPTION]... MODE[,MODE]... FILE..."),
+                b"version" => return super::version("chmod"),
+                _ => {
+                    return usage(
+                        "chmod",
+                        format!("unrecognized option '{}'", String::from_utf8_lossy(a)),
+                    );
+                }
+            }
+            continue;
+        }
+        // `-w`, `-x,g+r`... are modes, not options.
+        if a[1..].iter().all(|c| b"rwxXstugoa,+-=01234567".contains(c)) {
+            rest.push(a.clone());
+            continue;
+        }
+        for &c in &a[1..] {
+            match c {
+                b'R' => o.recursive = true,
+                b'v' => o.verbose = true,
+                b'c' => o.changes = true,
+                b'f' => o.quiet = true,
+                b'H' | b'L' | b'P' => {}
+                _ => return usage("chmod", format!("invalid option -- '{}'", c as char)),
+            }
         }
     }
-    if rest.len() < 2 {
-        err("chmod", "missing operand");
-        return 1;
-    }
-    let spec = rest.remove(0);
-    if apply_mode(&spec, 0, false).is_none() {
-        err(
-            "chmod",
-            format!("invalid mode: '{}'", String::from_utf8_lossy(&spec)),
-        );
-        let _ = sys::write_all(2, b"Try 'chmod --help' for more information.\n");
-        return 1;
+    let spec = if let Some(r) = &reference {
+        match fs::metadata(&r[..]) {
+            Ok(m) => ModeSpec::Fixed(m.raw_mode() & 0o7777),
+            Err(e) => {
+                err(
+                    "chmod",
+                    format!(
+                        "failed to get attributes of {}: {}",
+                        qf(r),
+                        sys::strerror(e)
+                    ),
+                );
+                return 1;
+            }
+        }
+    } else {
+        if rest.is_empty() {
+            return usage("chmod", "missing operand");
+        }
+        let s = rest.remove(0);
+        if rest.is_empty() {
+            return usage("chmod", format!("missing operand after {}", quote(&s)));
+        }
+        if apply_mode(&s, 0, false).is_none() {
+            return usage("chmod", format!("invalid mode: {}", quote(&s)));
+        }
+        ModeSpec::Text(s)
+    };
+    if rest.is_empty() {
+        return usage("chmod", "missing operand");
     }
     let mut status = 0;
     for p in rest {
-        status |= chmod_one(&p, &spec, recursive);
+        status |= chmod_one(&o, &p, &spec, true);
     }
     status
 }
