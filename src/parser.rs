@@ -162,6 +162,9 @@ pub struct Parser<'a> {
     cond_pattern: bool,
     /// `${ list; }` being read: its `}` ends it wherever it is.
     funsub: usize,
+    /// `$(...)` being read: a here-document line that starts with the
+    /// delimiter and has a `)` after it ends the here-document there.
+    comsub: usize,
 }
 
 fn is_meta(b: u8) -> bool {
@@ -208,6 +211,7 @@ impl<'a> Parser<'a> {
             extglob: true,
             cond_pattern: false,
             funsub: 0,
+            comsub: 0,
         }
     }
 
@@ -478,6 +482,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             *line_no += 1;
+            let line_start = self.pos;
             let rest = &self.src[self.pos..];
             let (line, next) = match rest.iter().position(|&b| b == b'\n') {
                 Some(i) => (&rest[..i], self.pos + i + 1),
@@ -491,6 +496,23 @@ impl<'a> Parser<'a> {
             }
             self.pos = next;
             if !continued && l == hd.delim.as_slice() {
+                break;
+            }
+            // In `$(...)`, as bash: `EOF)` ends the here-document, as the
+            // end of the input would, and the rest of the line is read.
+            if !continued
+                && self.comsub > 0
+                && l.starts_with(&hd.delim)
+                && l[hd.delim.len()..].contains(&b')')
+            {
+                self.pos = line_start + (line.len() - l.len()) + hd.delim.len();
+                self.warnings.push((
+                    *line_no,
+                    format!(
+                        "warning: here-document at line {start_line} delimited by end-of-file (wanted `{}')",
+                        String::from_utf8_lossy(&hd.delim)
+                    ),
+                ));
                 break;
             }
             let backslashes = l.iter().rev().take_while(|&&b| b == b'\\').count();
@@ -2186,6 +2208,8 @@ impl<'a> Parser<'a> {
                     inner.push(self.src[self.pos + 1]);
                     self.pos += 2;
                 }
+                // A line continuation goes, even inside quotes there.
+                Some(b'\\') if self.peek_at(1) == Some(b'\n') => self.pos += 2,
                 Some(c) => {
                     inner.push(c);
                     self.pos += 1;
@@ -2240,7 +2264,9 @@ impl<'a> Parser<'a> {
     /// looking for matching `)'", whatever construct was open.
     fn subst_list(&mut self) -> R<Program> {
         let unescape = std::mem::take(&mut self.dq_unescape);
+        self.comsub += 1;
         let r = self.subst_list_inner();
+        self.comsub -= 1;
         self.dq_unescape = unescape;
         r
     }
@@ -2319,7 +2345,21 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let reply = self.eat(b"|");
                 self.funsub += 1;
-                let r = self.parse_compound_list(&[b"}"]).and_then(|prog| {
+                // `${ }`: no command.
+                let save = self.pos;
+                let empty = self.skip_linebreaks().is_ok() && self.eat_reserved(b"}");
+                if !empty {
+                    self.pos = save;
+                }
+                let r = if empty {
+                    Ok(Vec::new())
+                } else {
+                    self.parse_compound_list(&[b"}"])
+                };
+                let r = r.and_then(|prog| {
+                    if prog.is_empty() {
+                        return Ok(prog);
+                    }
                     self.skip_linebreaks()?;
                     if !self.eat_reserved(b"}") {
                         return self.unexpected();
