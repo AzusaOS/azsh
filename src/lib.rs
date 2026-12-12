@@ -104,6 +104,8 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     let mut set_opts: Vec<(Vec<u8>, bool)> = Vec::new();
     let mut startup = edit::Startup {
         login: arg0.starts_with(b"-"),
+        // Started as `sh`: POSIX startup files.
+        posix: applets_base(&arg0) == b"sh",
         ..edit::Startup::default()
     };
     let mut i = 1;

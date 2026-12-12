@@ -594,7 +594,12 @@ pub fn run_startup(sh: &mut Shell, s: &Startup) -> Option<i32> {
             if let Some(n) = source_if_exists(sh, b"/etc/profile") {
                 return Some(n);
             }
-            for name in [&b".azsh_profile"[..], b".profile"] {
+            let names: &[&[u8]] = if s.posix {
+                &[b".profile"]
+            } else {
+                &[b".azsh_profile", b".profile"]
+            };
+            for &name in names {
                 if let Some(p) = home_file(sh, name)
                     && oscall::fs::metadata(&p[..]).is_ok()
                 {

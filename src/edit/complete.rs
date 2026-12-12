@@ -1166,6 +1166,8 @@ pub struct Found {
     pub word: Vec<u8>,
     /// The quote left open in the typed word.
     pub quote: Option<u8>,
+    /// The word as typed, quotes and all.
+    pub raw: Vec<u8>,
     /// The candidates, sorted and without duplicates (unless `nosort`);
     /// directories end with `/` when `filenames`.
     pub matches: Vec<Vec<u8>>,
@@ -1245,11 +1247,21 @@ fn default_completion(sh: &mut Shell, w: &Words, found: &mut Found, line: &[u8],
         found.noquote = true;
         return;
     }
-    if w.cmd == Some(w.cword) && !w.redirect {
+    if w.cmd == Some(w.cword) && !w.redirect && !is_assignment(&found.raw) {
         let word = found.word.clone();
         found.matches = commands(sh, &word);
         found.filenames = word.contains(&b'/');
         return;
+    }
+    // `--opt=file`, `host:path`: the file name starts after the last
+    // `=` or `:` (part of bash's `COMP_WORDBREAKS`), in an unquoted word.
+    if found.raw == found.word
+        && let Some(p) = found.word.iter().rposition(|&c| c == b'=' || c == b':')
+        && !found.word[..p].contains(&b'/')
+    {
+        found.start += p + 1;
+        found.word.drain(..=p);
+        found.raw.drain(..=p);
     }
     let word = found.word.clone();
     found.matches = files(sh, &word, FileKind::All);
@@ -1264,6 +1276,7 @@ pub fn complete(sh: &mut Shell, line: &[u8], point: usize, kind: u8) -> Found {
         start: w.start,
         word: word.clone(),
         quote,
+        raw: line[w.start..point].to_vec(),
         ..Found::default()
     };
     let cmd_pos = w.cmd == Some(w.cword) && !w.redirect;
@@ -1375,22 +1388,38 @@ pub fn insertion(found: &Found) -> Option<Vec<u8>> {
         return None;
     }
     let quoting = found.filenames && !found.noquote;
-    // The replaced text starts with the typed word's opening quote.
     let mut out = Vec::new();
-    if let Some(q) = found.quote {
-        out.push(q);
-    }
-    if quoting {
-        out.extend_from_slice(&quote(&text, found.quote));
+    let mut q = found.quote;
+    // The directory part of a file name is kept as typed (`~/`,
+    // `$HOME/`, quotes); the rest is quoted.
+    let dir_len = found
+        .word
+        .iter()
+        .rposition(|&c| c == b'/')
+        .map_or(0, |p| p + 1);
+    let rest = if quoting && dir_len > 0 && text.starts_with(&found.word[..dir_len]) {
+        let (k, qk) = raw_prefix(&found.raw, dir_len);
+        out.extend_from_slice(&found.raw[..k]);
+        q = qk;
+        &text[dir_len..]
     } else {
-        out.extend_from_slice(&text);
+        // The replaced text starts with the typed word's opening quote.
+        if let Some(q) = q {
+            out.push(q);
+        }
+        &text[..]
+    };
+    if quoting {
+        out.extend_from_slice(&quote(rest, q));
+    } else {
+        out.extend_from_slice(rest);
     }
     if unique {
         if found.brace {
             out.push(b'}');
         }
         if !text.ends_with(b"/") {
-            if let Some(q) = found.quote {
+            if let Some(q) = q {
                 out.push(q);
             }
             if !found.nospace {
@@ -1399,6 +1428,35 @@ pub fn insertion(found: &Found) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Where, in a word as typed, its first `n` unquoted bytes end; and the
+/// quote open there.
+fn raw_prefix(raw: &[u8], n: usize) -> (usize, Option<u8>) {
+    let mut count = 0;
+    let mut q: Option<u8> = None;
+    let mut i = 0;
+    while i < raw.len() && count < n {
+        let c = raw[i];
+        match q {
+            Some(b'\'') if c == b'\'' => q = None,
+            Some(b'\'') => count += 1,
+            Some(_) if c == b'"' => q = None,
+            Some(_) if c == b'\\' && i + 1 < raw.len() && b"\"\\$`".contains(&raw[i + 1]) => {
+                i += 1;
+                count += 1;
+            }
+            Some(_) => count += 1,
+            None if c == b'\'' || c == b'"' => q = Some(c),
+            None if c == b'\\' && i + 1 < raw.len() => {
+                i += 1;
+                count += 1;
+            }
+            None => count += 1,
+        }
+        i += 1;
+    }
+    (i, q)
 }
 
 /// How the candidates are listed: file names by their last component.
@@ -1509,6 +1567,24 @@ mod tests {
             ..Found::default()
         };
         assert_eq!(insertion(&f).unwrap(), b"HOME} ");
+        // The typed directory is kept as typed.
+        let f = Found {
+            word: b"~/a b/fi".to_vec(),
+            raw: b"~/'a b'/fi".to_vec(),
+            matches: v(&["~/a b/file x"]),
+            filenames: true,
+            ..Found::default()
+        };
+        assert_eq!(insertion(&f).unwrap(), b"~/'a b'/file\\ x ");
+        let f = Found {
+            word: b"$D/x".to_vec(),
+            raw: b"\"$D/x".to_vec(),
+            quote: Some(b'"'),
+            matches: v(&["$D/x y"]),
+            filenames: true,
+            ..Found::default()
+        };
+        assert_eq!(insertion(&f).unwrap(), b"\"$D/x y\" ");
     }
 
     #[test]
