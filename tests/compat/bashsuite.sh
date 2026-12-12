@@ -68,3 +68,61 @@ echo "$0 $BASH_ARGV0"
 	shopt -po posix
 	echo a=~
 )
+
+# tilde3.sub: x=~:~ expands both.
+foo=~:~
+echo "$foo"
+
+# new-exp16.sub: `&` in a replacement is the match (patsub_replacement);
+# `\&` from an unquoted expansion is a literal `&`.
+s=abc rep='\\&' r3='\&' bs='\'
+echo ${s/b/&} ${s/b/\&} ${s/b/\\&} "${s/b/\\&}" ${s/b/"\\&"} ${s/b/'&'}
+echo ${s/b/$rep} ${s/b/"$rep"} ${s/b/$r3} ${s/b/$bs$bs} ${s/b/$bs&} ${s/b/$bs"&"}
+shopt -u patsub_replacement
+echo ${s/b/&} ${s/b/$rep}
+shopt -s patsub_replacement
+# new-exp.tests: after `//`, a `/` starts the pattern.
+a=/a
+echo "/${a///a/}" ${a////x} ${a///} ${a/#//x}
+
+# new-exp.tests: an unset positional parameter through `${!n}`.
+z=Z
+echo ${!9:-$z} "[${!8}]"
+# `${HOME:`...`}`: the substitution may hold a `}`.
+echo "${HOME:`echo 1`:`echo 2`}"
+# `${v[@]:n}` on a variable that is not an array.
+var=blah
+echo "${var[@]:3}"
+(set a; echo ${@:1:$(($# - 2))})
+
+# new-exp10.sub, new-exp13.sub, new-exp15.sub: `@A`, `@a`, `@K`.
+declare -lr VAR1
+declare -alr VAR3
+declare -i I
+B=()
+declare -A D=([k]=v)
+echo "[${VAR1@A}] [${VAR1[@]@A}] [${VAR1@a}] [${VAR1[@]@a}]"
+echo "[${VAR3@A}] [${VAR3[@]@A}] [${VAR3@a}] [${VAR3[@]@a}]"
+echo "[${I@A}] [${I@a}] [${nope@A}] [${nope[@]@A}]"
+printf '<%s>' "${B[@]@A}" "${B@A}" "${D[@]@A}" "${D@A}" "${D[k]@A}"; echo
+(
+	set -- ab 'cd ef' '' gh
+	printf '<%s>' "${@@A}"; echo
+	printf '<%s>' "${*@A}"; echo
+	printf '<%s>' ${@@A}; echo
+	printf '<%s>' "${@@K}" "${@@a}"; echo
+	s=str
+	printf '<%s>' "${s[@]@A}" "${s[0]@A}"; echo
+)
+
+# new-exp.tests: unset under `set -u`, as bash names them.
+(set --; set -u; echo $1) 2>&1
+(set --; set -u; echo ${1}) 2>&1
+(set -u; declare -a foo=([1]=one); bar=foo; echo ${foo@a} ${!bar@a}) 2>&1
+(set -u; declare -a foo=(); bar=foo; echo ${!bar@a}) 2>&1
+
+# new-exp2.sub: no globbing of a redirection word in posix mode.
+echo hi > 'g*1'
+(set -o posix; read -r l < g*; echo "status $?") 2>&1
+read -r l < g*
+echo "$l"

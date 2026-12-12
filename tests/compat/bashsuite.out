@@ -28,4 +28,29 @@ set -o posix
 7
 set +o posix
 a=/h
+/h:/h
+abc a&c a\bc a\bc a\&c a&c
+a\bc a\\&c a&c a\c a&c a\bc
+a&c a\\&c
+/ xa a /x/a
+Z []
+h
+h
+bashsuite.sh: line 96: $(($# - 2)): substring expression < 0
+[declare -rl VAR1] [declare -rl VAR1] [rl] [rl]
+[declare -arl VAR3] [declare -arl VAR3] [arl] [arl]
+[declare -i I] [i] [] []
+<declare><-a><B=()><declare -a B><declare><-A><D=([k]="v" )><declare -A D><declare -A D='v'>
+<set><--><'ab'><'cd ef'><''><'gh'>
+<set -- 'ab' 'cd ef' '' 'gh'>
+<set><--><'ab'><'cd><ef'><''><'gh'>
+<'ab'><'cd ef'><''><'gh'><><><><>
+<s='str'><s='str'>
+bashsuite.sh: line 119: $1: unbound variable
+bashsuite.sh: line 120: 1: unbound variable
+a a
+bashsuite.sh: line 122: !bar: unbound variable
+bashsuite.sh: line 126: g*: No such file or directory
+status 1
+hi
 [exit 0]

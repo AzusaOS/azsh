@@ -2497,7 +2497,12 @@ impl<'a> Parser<'a> {
                 if mode != ReplaceMode::First {
                     self.pos += 1;
                 }
-                let pat = self.parse_word(Mode::BraceSlash)?;
+                // `${a///}`: after `//`, a `/` starts the pattern (bash).
+                let slash = mode == ReplaceMode::All && self.eat(b"/");
+                let mut pat = self.parse_word(Mode::BraceSlash)?;
+                if slash {
+                    pat.insert(0, WordPart::Lit(b"/".to_vec()));
+                }
                 let rep = if self.eat(b"/") {
                     Some(self.parse_word(Mode::Brace)?)
                 } else {
@@ -2562,6 +2567,15 @@ impl<'a> Parser<'a> {
                     let mut p = Parser::new(self.src);
                     p.pos = self.pos;
                     p.parse_dollar(Mode::HereDoc)?;
+                    self.pos = p.pos;
+                    continue;
+                }
+                b'`' => {
+                    // `${x:`echo }`}`: skip the substitution whole.
+                    self.pos += 1;
+                    let mut p = Parser::new(self.src);
+                    p.pos = self.pos;
+                    p.parse_backquote()?;
                     self.pos = p.pos;
                     continue;
                 }
