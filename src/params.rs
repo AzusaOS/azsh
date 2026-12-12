@@ -62,6 +62,14 @@ pub struct Specials {
     /// Arguments of declaration builtins that were written as array
     /// assignments (`declare a=(...)`), as passed to the builtin.
     pub compound_args: Vec<Vec<u8>>,
+    /// The name of the simple command running and not yet done (bash's
+    /// `this_command_name`): a function's name until its body's first
+    /// simple command ends, `None` between commands.
+    pub this_command: Option<Vec<u8>>,
+    /// [`Specials::this_command`] as it was while the words of the simple
+    /// command running were expanded: what errors bash reports then are
+    /// named after.
+    pub expanded_under: Option<Vec<u8>>,
     /// The shell's own name (its `argv[0]`): an interactive shell's
     /// messages start with it.
     pub shell_name: Vec<u8>,
@@ -128,6 +136,8 @@ impl Default for Specials {
             frames: Vec::new(),
             source: Vec::new(),
             compound_args: Vec::new(),
+            this_command: None,
+            expanded_under: None,
             shell_name: b"azsh".to_vec(),
             interactive_shell: false,
             input_name: None,
