@@ -55,6 +55,8 @@ pub(super) struct ViState {
     /// The last change: its count, and its keys (for `.`).
     last_change: (Option<i64>, Vec<u8>),
     marks: [Option<usize>; 26],
+    /// Command mode was entered on this line.
+    cmd_once: bool,
 }
 
 impl ViState {
@@ -69,6 +71,7 @@ impl ViState {
         self.replaced.clear();
         self.insert_after_complete = false;
         self.marks = [None; 26];
+        self.cmd_once = false;
     }
 }
 
@@ -796,6 +799,12 @@ impl Editor {
                 } else {
                     self.mode = Map::ViCommand;
                     self.undo_group = false;
+                    // As readline (POSIX's `U`): what was done before
+                    // command mode was first entered is not undone.
+                    if !self.vi.cmd_once {
+                        self.vi.cmd_once = true;
+                        self.undo.clear();
+                    }
                     self.vi.replacing = false;
                     self.vi.replaced.clear();
                     if self.pos > 0 {

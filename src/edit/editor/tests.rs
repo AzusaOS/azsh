@@ -331,14 +331,15 @@ fn vi_operators() {
 #[test]
 fn vi_undo_and_redo() {
     assert_eq!(vl("abc\x1b0xu"), "|abc");
-    assert_eq!(vl("abc\x1bu"), "|");
+    // What came before command mode was first entered stays.
+    assert_eq!(vl("abc\x1bu"), "ab|c");
     assert_eq!(vl("abc\x1b0x.."), "|");
     assert_eq!(vl("abcdef\x1b02x."), "|ef");
     assert_eq!(vl("abcdef\x1b02x3."), "|f");
     assert_eq!(vl("a b c\x1b0cwX\x1bw."), "X |X c");
     assert_eq!(vl("a b c\x1b0iX\x1bw."), "Xa |Xb c");
     assert_eq!(vl("one two\x1b0dwu"), "|one two");
-    assert_eq!(vl("abc\x1b0xxU"), "|");
+    assert_eq!(vl("abc\x1b0xxU"), "|abc");
 }
 
 #[test]
