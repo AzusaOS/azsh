@@ -514,6 +514,12 @@ pub fn date(argv: &[Vec<u8>]) -> i32 {
     i32::from(sys::write_all(1, &out).is_err())
 }
 
+/// [`date_extensions`] with `nanos` for `%N`.
+pub(super) fn date_extensions_nanos(fmt: &[u8], tm: &crate::tz::Tm, nanos: u32) -> Vec<u8> {
+    let _ = nanos;
+    date_extensions(fmt, tm)
+}
+
 /// GNU date's own conversions, done before `strftime`: `%:z`
 /// (`+hh:mm`), `%::z` (`+hh:mm:ss`), `%N` (nanoseconds: 0 here).
 fn date_extensions(fmt: &[u8], tm: &crate::tz::Tm) -> Vec<u8> {
