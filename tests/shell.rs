@@ -391,3 +391,38 @@ fn restricted_invocation() {
         "/bin/true\nalias ll='echo hi'\n"
     );
 }
+
+#[test]
+fn print_and_dump_options() {
+    let script = "for i in 1 2\n{\n\techo $i; f() { :; }\n}\n\n\n# c\nx=1 # t\ncat <<E\n$x\nE\necho $\"hi\" \"$\"no\"\"\n";
+    // bash 5.3's output.
+    let (o, e, s) = run_with(&["--pretty-print"], script);
+    assert_eq!(
+        o,
+        "for i in 1 2;\ndo\n    echo $i; f () \n    { \n        :\n    };\ndone\n\nx=1\ncat <<E\n$x\nE\n\necho \"hi\" \"$\"no\"\"\n\n"
+    );
+    assert_eq!((e.as_str(), s), ("", 0));
+    assert_eq!(run_with(&["-D"], script).0, "\"hi\"\n");
+    assert_eq!(
+        run_with(&["--dump-po-strings", "-c", "echo $\"a\nb\\\"\""], "").0,
+        "#: -c:1\nmsgid \"\"\n\"a\\n\"\n\"b\\\\\\\"\"\nmsgstr \"\"\n"
+    );
+    let (o, e, s) = run_with(&["--pretty-print"], "echo a\nif then\n");
+    assert_eq!(o, "echo a\n");
+    assert_eq!(
+        e,
+        "azsh: line 2: syntax error near unexpected token `then'\nazsh: line 2: `if then'\n"
+    );
+    assert_eq!(s, 1);
+    // --verbose is -v, --restricted is -r; --debug is accepted.
+    assert_eq!(
+        run_with(
+            &["--verbose", "--debug", "--restricted", "-c", "echo $-"],
+            ""
+        ),
+        ("hrvBc\n".into(), "echo $-\n".into(), 0)
+    );
+    let (_, e, s) = run_with(&["--wordexp", "-c", ":"], "");
+    assert!(e.starts_with("azsh: --wordexp: invalid option\n"));
+    assert_eq!(s, 2);
+}

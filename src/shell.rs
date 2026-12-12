@@ -61,6 +61,15 @@ pub enum TextKind {
     Nested,
 }
 
+/// `set -v`: a command as read, ended by a newline (the last line of
+/// the input may have none).
+fn verbose_echo(text: &[u8]) {
+    let _ = sys::write_all(2, text);
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        let _ = sys::write_all(2, b"\n");
+    }
+}
+
 /// What running something gives: a status, or a change of flow.
 pub type Exec = Result<i32, Flow>;
 
@@ -498,7 +507,7 @@ impl Shell {
             match r {
                 Ok(Some(prog)) => {
                     if self.opts.verbose {
-                        let _ = sys::write_all(2, parser.last_text());
+                        verbose_echo(parser.last_text());
                     }
                     if self.opts.noexec {
                         continue;
@@ -673,7 +682,7 @@ impl Shell {
                 match r {
                     Ok(Some(prog)) => {
                         if self.opts.verbose {
-                            let _ = sys::write_all(2, parser.last_text());
+                            verbose_echo(parser.last_text());
                         }
                         if self.opts.noexec {
                             continue;

@@ -77,7 +77,16 @@ options:
   --noprofile   read no profile files
   --norc        do not read ~/.azshrc
   --noediting   do not use the line editor in an interactive shell
-  --rcfile FILE read FILE instead of ~/.azshrc
+  --rcfile FILE, --init-file FILE
+                read FILE instead of ~/.azshrc
+  -r, --restricted
+                a restricted shell (as rbash)
+  --verbose     as -v
+  --pretty-print
+                print the commands read, as `declare -f' lays them out, and exit
+  -D, --dump-strings, --dump-po-strings
+                print the $\"...\" strings, plain or for gettext, and exit
+  --debugger    turn on extdebug and read bashdb, if installed
   --posix       interactive shells read $ENV instead of ~/.azshrc
   --system-path keep the host's /bin, /usr/bin... in PATH (no @/bin rewrite;
                 also when AZSH_SYSTEM_PATH is set and not empty)
@@ -115,6 +124,11 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     // Started as `rbash`, or with `-r`: restricted once the startup
     // files are read.
     let mut restricted = applets_base(&arg0) == b"rbash";
+    // `--pretty-print`, `-D`/`--dump-strings`, `--dump-po-strings`: read
+    // the commands and print them, run nothing.
+    let mut pretty = false;
+    let mut dump: Option<bool> = None;
+    let mut debugger = false;
     let mut startup = edit::Startup {
         login: arg0.starts_with(b"-"),
         // Started as `sh`: POSIX startup files.
@@ -143,6 +157,13 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             b"--noprofile" => startup.no_profile = true,
             b"--noediting" => no_editing = true,
             b"--posix" => startup.posix = true,
+            b"--debug" => {}
+            b"--debugger" => debugger = true,
+            b"--dump-strings" => dump = Some(false),
+            b"--dump-po-strings" => dump = Some(true),
+            b"--pretty-print" => pretty = true,
+            b"--restricted" => restricted = true,
+            b"--verbose" => set_opts.push(StartOpt::Set(b"v".to_vec(), true, false)),
             b"--rcfile" | b"--init-file" => {
                 i += 1;
                 match args.get(i) {
@@ -203,6 +224,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                         b'l' if on => startup.login = true,
                         b'l' => {}
                         b'r' if on => restricted = true,
+                        b'D' if on => dump = Some(false),
                         b'e' | b'u' | b'x' | b'f' | b'C' | b'n' | b'v' | b'a' | b'b' | b'h'
                         | b'k' | b'm' | b'p' | b't' | b'B' | b'E' | b'H' | b'P' | b'T' => {
                             set_opts.push(StartOpt::Set(vec![c], on, false))
@@ -367,9 +389,15 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             );
             return 126;
         }
+        if pretty || dump.is_some() {
+            return print_commands(&script, &script, &src, pretty, dump);
+        }
         sh.specials.source = script.clone();
         sh.arg0 = script;
         inherit_argv0(&mut sh);
+        if debugger {
+            start_debugger(&mut sh);
+        }
         if bash_env && let Some(n) = edit::run_bash_env(&mut sh) {
             return sh.finish(n);
         }
@@ -392,6 +420,31 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     if restricted {
         builtins::set_restricted(&mut sh);
     }
+    if pretty || dump.is_some() {
+        let src = match &command {
+            Some(c) => c.clone(),
+            None => {
+                let mut src = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sys::read(0, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    src.extend_from_slice(&buf[..n]);
+                }
+                src
+            }
+        };
+        let file = if command.is_some() {
+            b"-c".to_vec()
+        } else {
+            sh.arg0.clone()
+        };
+        return print_commands(&sh.arg0, &file, &src, pretty, dump);
+    }
+    if debugger {
+        start_debugger(&mut sh);
+    }
 
     if let Some(cmd) = command {
         sh.specials.input_name = Some(b"-c".to_vec());
@@ -407,6 +460,182 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     let status = sh.run_interactive(0);
     edit::on_exit(&mut sh, &startup);
     status
+}
+
+/// `--debugger`: `extdebug` on, and bash's debugger (bashdb) read, if
+/// it is installed.
+fn start_debugger(sh: &mut Shell) {
+    const BASHDB: &str = "/usr/share/bashdb/bashdb-main.inc";
+    if std::fs::metadata(BASHDB).is_ok() {
+        sh.set_extdebug(true);
+        let _ = sh.run_text(
+            format!(". {BASHDB}\n").as_bytes(),
+            shell::TextKind::Nested,
+            1,
+        );
+        return;
+    }
+    let me = lossy(&sh.arg0).into_owned();
+    print(
+        2,
+        &format!(
+            "{me}: {BASHDB}: No such file or directory\n\
+             {me}: warning: cannot start debugger; debugging mode disabled\n"
+        ),
+    );
+}
+
+/// `--pretty-print` and `--dump-strings`: reads the commands of `src`
+/// and prints each (as `declare -f` lays out a function body), or the
+/// `$"..."` strings in it (`po`: as `--dump-po-strings`, for gettext,
+/// with `file` and the line). `name` starts error messages.
+fn print_commands(name: &[u8], file: &[u8], src: &[u8], pretty: bool, dump: Option<bool>) -> i32 {
+    let strings = locale_strings(src);
+    let mut reader = parser::Reader::new(src).final_input(true);
+    let mut out = String::new();
+    let mut start = 0;
+    let mut status = 0;
+    loop {
+        // A run of empty lines (or comments), and the end of the input,
+        // is one empty line.
+        if pretty && blank_line(&src[start.min(src.len())..]) {
+            out.push('\n');
+        }
+        let cmd = match reader.next_command(None) {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => {
+                let mut msg = format!("{}: line {}: {}\n", lossy(name), e.line, e.msg);
+                if e.msg.contains("near unexpected token") {
+                    msg.push_str(&format!(
+                        "{}: line {}: `{}'\n",
+                        lossy(name),
+                        e.line,
+                        lossy(reader.line_text(e.line))
+                    ));
+                }
+                print(1, &out);
+                print(2, &msg);
+                return 1;
+            }
+        };
+        let end = reader.offset();
+        if let Some(po) = dump {
+            for (line, text) in strings
+                .iter()
+                .filter(|(_, at, _)| (start..end).contains(at))
+                .map(|(l, _, t)| (l, t))
+            {
+                out.push_str(&if po {
+                    po_entry(file, *line, text)
+                } else {
+                    format!("\"{}\"\n", lossy(text))
+                });
+            }
+        }
+        if pretty {
+            out.push_str(&print::pretty(&cmd));
+            out.push('\n');
+        }
+        start = end;
+        status = 0;
+    }
+    print(1, &out);
+    status
+}
+
+/// Whether `rest` starts with an empty line, a comment line, or ends.
+fn blank_line(rest: &[u8]) -> bool {
+    let t = rest.trim_ascii_start();
+    let skipped = rest.len() - t.len();
+    t.is_empty() || t.starts_with(b"#") || rest[..skipped].contains(&b'\n')
+}
+
+/// The `$"..."` strings of `src`: their line, offset and text, found by
+/// a scan for quotes, escapes and comments.
+fn locale_strings(src: &[u8]) -> Vec<(usize, usize, Vec<u8>)> {
+    let mut found = Vec::new();
+    let (mut i, mut line) = (0, 1);
+    let mut word_start = true;
+    while i < src.len() {
+        let c = src[i];
+        match c {
+            b'\n' => line += 1,
+            b'\\' => i += 1,
+            b'#' if word_start => {
+                while i < src.len() && src[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'\'' => {
+                i += 1;
+                while i < src.len() && src[i] != b'\'' {
+                    line += usize::from(src[i] == b'\n');
+                    i += 1;
+                }
+            }
+            b'"' | b'$' => {
+                let locale = c == b'$' && src.get(i + 1) == Some(&b'"');
+                if c == b'$' && !locale {
+                    i += 1;
+                    word_start = false;
+                    continue;
+                }
+                let (at, at_line) = (i, line);
+                i += 1 + usize::from(locale);
+                let begin = i;
+                while i < src.len() && src[i] != b'"' {
+                    if src[i] == b'\\' {
+                        i += 1;
+                    }
+                    if src.get(i) == Some(&b'\n') {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                if locale {
+                    found.push((at_line, at, src[begin..i.min(src.len())].to_vec()));
+                }
+            }
+            _ => {}
+        }
+        word_start = matches!(c, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')');
+        i += 1;
+    }
+    found
+}
+
+/// A `--dump-po-strings` entry.
+fn po_entry(file: &[u8], line: usize, text: &[u8]) -> String {
+    let quote = |s: &[u8]| {
+        let mut q = String::from("\"");
+        for ch in lossy(s).chars() {
+            match ch {
+                '"' | '\\' => {
+                    q.push('\\');
+                    q.push(ch);
+                }
+                '\n' => q.push_str("\\n"),
+                _ => q.push(ch),
+            }
+        }
+        q.push('"');
+        q
+    };
+    let mut e = format!("#: {}:{line}\nmsgid ", lossy(file));
+    if text.contains(&b'\n') {
+        e.push_str("\"\"\n");
+        for piece in text.split_inclusive(|&b| b == b'\n') {
+            e.push_str(&quote(piece));
+            e.push('\n');
+        }
+    } else {
+        e.push_str(&quote(text));
+        e.push('\n');
+    }
+    e.push_str("msgstr \"\"\n");
+    e
 }
 
 /// An option of the command line that is applied as `set` or `shopt`

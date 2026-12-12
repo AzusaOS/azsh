@@ -192,6 +192,19 @@ pub fn function_export(body: &Command) -> String {
     pr.out
 }
 
+/// A command as `bash --pretty-print` prints it: laid out on lines as
+/// in a function body, at no indentation.
+pub fn pretty(p: &Program) -> String {
+    let mut pr = Layout {
+        pretty: true,
+        ..Layout::default()
+    };
+    let n = pr.list_node(p);
+    pr.node(n.as_ref());
+    pr.pdh("");
+    pr.out
+}
+
 /// The text of `$(...)` between its parentheses, as bash lays it out when
 /// it reads it: a space before a leading `(`.
 fn comsub_text(p: &Program) -> String {
@@ -1140,6 +1153,8 @@ struct Layout<'a> {
     /// The layout of an exported function's value: one space of
     /// indentation at any depth (bash's `indentation_amount` 0).
     flat: bool,
+    /// `--pretty-print`: function definitions without `function`.
+    pretty: bool,
 }
 
 impl<'a> Layout<'a> {
@@ -1279,7 +1294,7 @@ impl<'a> Layout<'a> {
 
     fn function_def(&mut self, name: &[u8], body: &'a Command) {
         let name = String::from_utf8_lossy(name);
-        if !self.posix || !valid_function_name(name.as_bytes(), true) {
+        if !self.pretty && (!self.posix || !valid_function_name(name.as_bytes(), true)) {
             self.raw("function ");
         }
         self.raw(&name);
