@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch (or PR) supersedes this run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test & lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy (warnings denied)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Docs (warnings denied)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps
+
+  msrv:
+    name: MSRV (Rust 1.95)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Keep this pin in sync with `rust-version` in Cargo.toml.
+      - name: Install Rust 1.95 (declared MSRV)
+        uses: dtolnay/rust-toolchain@1.95
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+
+      - name: cargo check --all-targets
+        run: cargo check --all-targets
+
+  fullrust:
+    name: fullrust static build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-fullrust
+          - aarch64-unknown-linux-fullrust
+          - i686-unknown-linux-fullrust
+          - armv7-unknown-linux-fullrusteabihf
+    steps:
+      - uses: actions/checkout@v7
+
+      # The point of azsh: a libc-free static binary. Anything that pulls a
+      # C library in fails to link here.
+      - name: Build the libc-free binary
+        uses: KarpelesLab/fullrust@master
+        with:
+          target: ${{ matrix.target }}
+          args: --release --bin azsh
+
+      - name: Check it is static
+        run: |
+          bin="target/${{ matrix.target }}/release/azsh"
+          file "$bin"
+          if readelf -d "$bin" 2>/dev/null | grep -q NEEDED; then
+            echo "::error::$bin links shared libraries"
+            exit 1
+          fi
+
+      - name: Smoke test (x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-fullrust'
+        run: |
+          bin="target/${{ matrix.target }}/release/azsh"
+          test "$("$bin" -c 'x="a b"; set -- $x; echo $# $((6*7)) | cat')" = "2 42"
+          test "$("$bin" --applet basename /a/b/c.txt .txt)" = "c"

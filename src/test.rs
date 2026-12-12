@@ -1,0 +1,366 @@
+//! `test`, `[` and `[[ ]]`.
+
+use crate::ast::{CondToken, Word};
+use crate::glob;
+use crate::shell::{Exec, Flow, Shell, lossy};
+
+/// A unary file or string test.
+fn unary(op: &[u8], arg: &[u8]) -> Option<bool> {
+    use oscall::fs::unix::{Access, AccessFlags, MetadataExt, access};
+    use oscall::fs::{FileType, metadata, symlink_metadata};
+    let can = |a: Access| access(arg, a, AccessFlags::EFFECTIVE_IDS).is_ok();
+    let meta = || metadata(arg).ok();
+    Some(match op {
+        b"-n" => !arg.is_empty(),
+        b"-z" => arg.is_empty(),
+        b"-e" | b"-a" => meta().is_some(),
+        b"-f" => meta().is_some_and(|m| m.is_file()),
+        b"-d" => meta().is_some_and(|m| m.is_dir()),
+        b"-h" | b"-L" => symlink_metadata(arg).is_ok_and(|m| m.is_symlink()),
+        b"-p" => meta().is_some_and(|m| m.file_type() == FileType::Fifo),
+        b"-S" => meta().is_some_and(|m| m.file_type() == FileType::Socket),
+        b"-b" => meta().is_some_and(|m| m.file_type() == FileType::BlockDevice),
+        b"-c" => meta().is_some_and(|m| m.file_type() == FileType::CharDevice),
+        b"-s" => meta().is_some_and(|m| m.len() > 0),
+        b"-r" => can(Access::READ),
+        b"-w" => can(Access::WRITE),
+        b"-x" => can(Access::EXECUTE),
+        b"-u" => meta().is_some_and(|m| m.raw_mode() & 0o4000 != 0),
+        b"-g" => meta().is_some_and(|m| m.raw_mode() & 0o2000 != 0),
+        b"-k" => meta().is_some_and(|m| m.raw_mode() & 0o1000 != 0),
+        b"-t" => {
+            let fd = std::str::from_utf8(arg).ok()?.parse().ok()?;
+            crate::sys::isatty(fd)
+        }
+        _ => return None,
+    })
+}
+
+fn is_unary(op: &[u8]) -> bool {
+    matches!(
+        op,
+        b"-n"
+            | b"-z"
+            | b"-e"
+            | b"-a"
+            | b"-f"
+            | b"-d"
+            | b"-h"
+            | b"-L"
+            | b"-p"
+            | b"-S"
+            | b"-b"
+            | b"-c"
+            | b"-s"
+            | b"-r"
+            | b"-w"
+            | b"-x"
+            | b"-u"
+            | b"-g"
+            | b"-k"
+            | b"-t"
+    )
+}
+
+fn is_binary(op: &[u8]) -> bool {
+    matches!(
+        op,
+        b"=" | b"=="
+            | b"!="
+            | b"<"
+            | b">"
+            | b"-eq"
+            | b"-ne"
+            | b"-lt"
+            | b"-le"
+            | b"-gt"
+            | b"-ge"
+            | b"-nt"
+            | b"-ot"
+            | b"-ef"
+    )
+}
+
+fn int(s: &[u8]) -> Result<i64, String> {
+    let t = s.trim_ascii();
+    std::str::from_utf8(t)
+        .ok()
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| format!("{}: integer expression expected", lossy(s)))
+}
+
+/// A binary test; `==`/`!=` compare strings exactly here.
+fn binary(a: &[u8], op: &[u8], b: &[u8]) -> Result<bool, String> {
+    use oscall::fs::metadata;
+    Ok(match op {
+        b"=" | b"==" => a == b,
+        b"!=" => a != b,
+        b"<" => a < b,
+        b">" => a > b,
+        b"-eq" => int(a)? == int(b)?,
+        b"-ne" => int(a)? != int(b)?,
+        b"-lt" => int(a)? < int(b)?,
+        b"-le" => int(a)? <= int(b)?,
+        b"-gt" => int(a)? > int(b)?,
+        b"-ge" => int(a)? >= int(b)?,
+        b"-nt" | b"-ot" => {
+            let ma = metadata(a).ok().map(|m| m.modified());
+            let mb = metadata(b).ok().map(|m| m.modified());
+            match (ma, mb) {
+                (Some(x), Some(y)) => {
+                    if op == b"-nt" {
+                        x > y
+                    } else {
+                        x < y
+                    }
+                }
+                (Some(_), None) => op == b"-nt",
+                (None, Some(_)) => op == b"-ot",
+                _ => false,
+            }
+        }
+        b"-ef" => match (metadata(a), metadata(b)) {
+            (Ok(x), Ok(y)) => x.device() == y.device() && x.inode() == y.inode(),
+            _ => false,
+        },
+        _ => return Err(format!("{}: binary operator expected", lossy(op))),
+    })
+}
+
+struct T<'a> {
+    args: &'a [Vec<u8>],
+    i: usize,
+}
+
+impl T<'_> {
+    fn peek(&self) -> Option<&[u8]> {
+        self.args.get(self.i).map(Vec::as_slice)
+    }
+    fn next(&mut self) -> Option<&[u8]> {
+        let a = self.args.get(self.i)?;
+        self.i += 1;
+        Some(a)
+    }
+
+    fn or(&mut self) -> Result<bool, String> {
+        let mut v = self.and()?;
+        while self.peek() == Some(b"-o") {
+            self.i += 1;
+            let r = self.and()?;
+            v = v || r;
+        }
+        Ok(v)
+    }
+
+    fn and(&mut self) -> Result<bool, String> {
+        let mut v = self.not()?;
+        while self.peek() == Some(b"-a") {
+            self.i += 1;
+            let r = self.not()?;
+            v = v && r;
+        }
+        Ok(v)
+    }
+
+    fn not(&mut self) -> Result<bool, String> {
+        if self.peek() == Some(b"!") && self.i + 1 < self.args.len() {
+            self.i += 1;
+            return Ok(!self.not()?);
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Result<bool, String> {
+        let Some(a) = self.next().map(<[u8]>::to_vec) else {
+            return Err("argument expected".into());
+        };
+        if a == b"(" {
+            let v = self.or()?;
+            if self.next() != Some(b")") {
+                return Err("`)' expected".into());
+            }
+            return Ok(v);
+        }
+        if let Some(op) = self.peek().map(<[u8]>::to_vec)
+            && is_binary(&op)
+            && self.i + 1 < self.args.len()
+        {
+            self.i += 1;
+            let b = self.next().unwrap_or_default().to_vec();
+            return binary(&a, &op, &b);
+        }
+        if is_unary(&a) && self.i < self.args.len() {
+            let arg = self.next().unwrap_or_default().to_vec();
+            return Ok(unary(&a, &arg).unwrap_or(false));
+        }
+        Ok(!a.is_empty())
+    }
+}
+
+/// `test args...` (without the command name, nor `]`): 0, 1, or 2 on
+/// error.
+pub fn test(sh: &Shell, args: &[Vec<u8>]) -> i32 {
+    // POSIX: decided by the number of arguments first.
+    let r = match args {
+        [] => Ok(false),
+        [a] => Ok(!a.is_empty()),
+        [n, a] if n == b"!" => Ok(a.is_empty()),
+        [op, a] if is_unary(op) => Ok(unary(op, a).unwrap_or(false)),
+        [n, op, b] if n == b"!" && is_unary(op) => Ok(!unary(op, b).unwrap_or(false)),
+        [a, op, b] if is_binary(op) => binary(a, op, b),
+        _ => {
+            let mut t = T { args, i: 0 };
+            t.or().and_then(|v| {
+                if t.i < args.len() {
+                    Err(format!("{}: unexpected argument", lossy(&args[t.i])))
+                } else {
+                    Ok(v)
+                }
+            })
+        }
+    };
+    match r {
+        Ok(v) => (!v) as i32,
+        Err(e) => {
+            sh.error(format!("test: {e}"));
+            2
+        }
+    }
+}
+
+// ---- [[ ]] -------------------------------------------------------------------
+
+struct C<'a> {
+    toks: &'a [CondToken],
+    i: usize,
+}
+
+fn word_of(t: &CondToken) -> Option<&Word> {
+    match t {
+        CondToken::Word(w) => Some(w),
+        _ => None,
+    }
+}
+
+/// The literal text of a word that is an operator (`-f`, `==`).
+fn op_text(w: &Word) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for p in w {
+        match p {
+            crate::ast::WordPart::Lit(s) | crate::ast::WordPart::Quoted(s) => {
+                out.extend_from_slice(s)
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+impl C<'_> {
+    fn or(&mut self, sh: &mut Shell, eval: bool) -> Result<bool, Flow> {
+        let mut v = self.and(sh, eval)?;
+        while matches!(self.toks.get(self.i), Some(CondToken::Or)) {
+            self.i += 1;
+            let r = self.and(sh, eval && !v)?;
+            v = v || r;
+        }
+        Ok(v)
+    }
+
+    fn and(&mut self, sh: &mut Shell, eval: bool) -> Result<bool, Flow> {
+        let mut v = self.not(sh, eval)?;
+        while matches!(self.toks.get(self.i), Some(CondToken::And)) {
+            self.i += 1;
+            let r = self.not(sh, eval && v)?;
+            v = v && r;
+        }
+        Ok(v)
+    }
+
+    fn not(&mut self, sh: &mut Shell, eval: bool) -> Result<bool, Flow> {
+        if matches!(self.toks.get(self.i), Some(CondToken::Not)) {
+            self.i += 1;
+            return Ok(!self.not(sh, eval)?);
+        }
+        self.primary(sh, eval)
+    }
+
+    fn primary(&mut self, sh: &mut Shell, eval: bool) -> Result<bool, Flow> {
+        let syntax = |sh: &Shell, m: &str| {
+            sh.error(format!("[[: {m}"));
+            Flow::Error(2)
+        };
+        match self.toks.get(self.i) {
+            Some(CondToken::Open) => {
+                self.i += 1;
+                let v = self.or(sh, eval)?;
+                if !matches!(self.toks.get(self.i), Some(CondToken::Close)) {
+                    return Err(syntax(sh, "`)' expected"));
+                }
+                self.i += 1;
+                Ok(v)
+            }
+            Some(CondToken::Word(w)) => {
+                self.i += 1;
+                // Unary operator?
+                if let Some(op) = op_text(w)
+                    && is_unary(&op)
+                    && let Some(arg) = self.toks.get(self.i).and_then(word_of)
+                {
+                    self.i += 1;
+                    if !eval {
+                        return Ok(false);
+                    }
+                    let a = sh.expand_string(arg)?;
+                    return Ok(unary(&op, &a).unwrap_or(false));
+                }
+                // Binary operator?
+                if let Some(opw) = self.toks.get(self.i).and_then(word_of)
+                    && let Some(op) = op_text(opw)
+                    && (is_binary(&op) || op == b"=~")
+                {
+                    let Some(rhs) = self.toks.get(self.i + 1).and_then(word_of) else {
+                        return Err(syntax(sh, "argument expected"));
+                    };
+                    self.i += 2;
+                    if !eval {
+                        return Ok(false);
+                    }
+                    let lhs = sh.expand_string(w)?;
+                    return match op.as_slice() {
+                        b"==" | b"=" | b"!=" => {
+                            let pat = sh.expand_pattern(rhs)?;
+                            let m = glob::matches(&pat, &lhs);
+                            Ok(if op == b"!=" { !m } else { m })
+                        }
+                        b"=~" => Err(syntax(sh, "=~ is not supported yet")),
+                        _ => {
+                            let r = sh.expand_string(rhs)?;
+                            binary(&lhs, &op, &r).map_err(|e| syntax(sh, &e))
+                        }
+                    };
+                }
+                if !eval {
+                    return Ok(false);
+                }
+                Ok(!sh.expand_string(w)?.is_empty())
+            }
+            _ => Err(syntax(sh, "expression expected")),
+        }
+    }
+}
+
+/// Runs a `[[ ]]` expression.
+pub fn cond(sh: &mut Shell, toks: &[CondToken]) -> Exec {
+    let mut c = C { toks, i: 0 };
+    let v = match c.or(sh, true) {
+        Ok(v) => v,
+        Err(Flow::Error(n)) => return Ok(n),
+        Err(f) => return Err(f),
+    };
+    if c.i < toks.len() {
+        sh.error("[[: syntax error in conditional expression");
+        return Ok(2);
+    }
+    Ok((!v) as i32)
+}

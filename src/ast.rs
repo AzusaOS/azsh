@@ -1,0 +1,249 @@
+//! The syntax tree the parser builds and the executor walks.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// A word: the parts it was written with, expanded and joined at run time.
+pub type Word = Vec<WordPart>;
+
+/// One piece of a word.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WordPart {
+    /// Unquoted text: subject to globbing.
+    Lit(Vec<u8>),
+    /// Quoted text (single quotes, a backslash, `$'...'`, or the plain text
+    /// of a double-quoted string): taken as is.
+    Quoted(Vec<u8>),
+    /// A double-quoted string: expansions in it are not split or globbed.
+    DQuote(Vec<WordPart>),
+    /// `~` or `~user` at the start of a word.
+    Tilde(Vec<u8>),
+    /// `$name`, `${name...}`.
+    Param(Box<Param>),
+    /// `$(...)` or `` `...` ``.
+    CmdSub(Program),
+    /// `$((...))`: the expression, expanded before it is evaluated.
+    Arith(Word),
+}
+
+/// A parameter expansion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    /// The name: an identifier, digits, or one of `@*#?-$!0`.
+    pub name: Vec<u8>,
+    /// What to do with it.
+    pub op: ParamOp,
+}
+
+/// The operator of a `${...}` expansion.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParamOp {
+    /// `$name`, `${name}`
+    Plain,
+    /// `${#name}`
+    Length,
+    /// `${name-word}`, `${name:-word}` (the bool is the colon: also when empty)
+    Default(bool, Word),
+    /// `${name=word}`, `${name:=word}`
+    Assign(bool, Word),
+    /// `${name?word}`, `${name:?word}`
+    Error(bool, Word),
+    /// `${name+word}`, `${name:+word}`
+    Alternate(bool, Word),
+    /// `${name#pat}`, `${name##pat}` (the bool: longest match)
+    TrimPrefix(bool, Word),
+    /// `${name%pat}`, `${name%%pat}`
+    TrimSuffix(bool, Word),
+}
+
+/// A list of commands, run in order.
+pub type Program = Vec<ListItem>;
+
+/// One command of a list: an and-or list, maybe run in the background.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListItem {
+    /// The commands.
+    pub and_or: AndOr,
+    /// Ended with `&`.
+    pub background: bool,
+}
+
+/// `a && b || c`
+#[derive(Clone, Debug, PartialEq)]
+pub struct AndOr {
+    /// The first pipeline.
+    pub first: Pipeline,
+    /// The rest, each with the operator before it.
+    pub rest: Vec<(Connector, Pipeline)>,
+}
+
+/// `&&` or `||`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connector {
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+}
+
+/// `[!] a | b | c`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pipeline {
+    /// Started with `!`.
+    pub negate: bool,
+    /// The commands, at least one.
+    pub commands: Vec<Command>,
+}
+
+/// A command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// Assignments, words and redirections.
+    Simple(SimpleCommand),
+    /// A compound command with its redirections.
+    Compound(Box<Compound>, Vec<Redirect>),
+    /// `name() body`
+    FuncDef(Vec<u8>, Rc<Command>),
+}
+
+/// `A=1 cmd arg >file`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SimpleCommand {
+    /// `NAME=value` before the command name.
+    pub assigns: Vec<(Vec<u8>, Word)>,
+    /// The command name and its arguments.
+    pub words: Vec<Word>,
+    /// Redirections, in order.
+    pub redirects: Vec<Redirect>,
+}
+
+/// A compound command.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Compound {
+    /// `{ list; }`
+    Brace(Program),
+    /// `( list )`
+    Subshell(Program),
+    /// `if c; then a; elif d; then b; else e; fi`
+    If {
+        /// Each condition with its body.
+        branches: Vec<(Program, Program)>,
+        /// The `else` body.
+        otherwise: Option<Program>,
+    },
+    /// `while c; do b; done`, `until c; do b; done`
+    Loop {
+        /// `until` rather than `while`.
+        until: bool,
+        /// The condition.
+        cond: Program,
+        /// The body.
+        body: Program,
+    },
+    /// `for name in words; do body; done`
+    For {
+        /// The variable.
+        var: Vec<u8>,
+        /// The words, `None` for `"$@"`.
+        words: Option<Vec<Word>>,
+        /// The body.
+        body: Program,
+    },
+    /// `case word in pat) list;; esac`
+    Case {
+        /// The word matched.
+        word: Word,
+        /// The arms.
+        arms: Vec<CaseArm>,
+    },
+    /// `[[ expression ]]`
+    Cond(Vec<CondToken>),
+    /// `(( expression ))`
+    Arith(Word),
+}
+
+/// One arm of a `case`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaseArm {
+    /// The patterns, any of which selects the arm.
+    pub patterns: Vec<Word>,
+    /// The body.
+    pub body: Program,
+    /// How it ends.
+    pub end: CaseEnd,
+}
+
+/// `;;`, `;&` or `;;&`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseEnd {
+    /// `;;`: stop.
+    Break,
+    /// `;&`: run the next arm's body too.
+    FallThrough,
+    /// `;;&`: go on testing the next patterns.
+    Continue,
+}
+
+/// A token of a `[[ ]]` expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CondToken {
+    /// An operand or operator word (`-f`, `==`, `$x`...).
+    Word(Word),
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+    /// `!`
+    Not,
+    /// `(`
+    Open,
+    /// `)`
+    Close,
+}
+
+/// A redirection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Redirect {
+    /// The descriptor redirected, when written (`2>`).
+    pub fd: Option<i32>,
+    /// The operator.
+    pub op: RedirOp,
+    /// The file, descriptor or here-document.
+    pub target: RedirTarget,
+}
+
+/// A redirection operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirOp {
+    /// `<`
+    In,
+    /// `>`
+    Out,
+    /// `>|`
+    Clobber,
+    /// `>>`
+    Append,
+    /// `<>`
+    ReadWrite,
+    /// `<&`
+    DupIn,
+    /// `>&`
+    DupOut,
+    /// `&>`
+    OutErr,
+    /// `&>>`
+    AppendErr,
+    /// `<<<`
+    HereString,
+    /// `<<`, `<<-`
+    HereDoc,
+}
+
+/// What a redirection points at.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RedirTarget {
+    /// A word: a file name or a descriptor number.
+    Word(Word),
+    /// A here-document body, filled in when the parser reaches it.
+    HereDoc(Rc<RefCell<Word>>),
+}

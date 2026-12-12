@@ -1,0 +1,71 @@
+name: Release binaries
+
+# Attaches the static, libc-free azsh binaries (built with fullrust) to a
+# GitHub Release. release-plz creates the release and then dispatches this
+# workflow explicitly (see release-plz.yml); the manual dispatch also lets a
+# failed upload be retried against an existing release without re-tagging.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload to (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-fullrust
+            asset_suffix: linux-x86_64
+          - target: aarch64-unknown-linux-fullrust
+            asset_suffix: linux-aarch64
+          - target: i686-unknown-linux-fullrust
+            asset_suffix: linux-i686
+          - target: armv7-unknown-linux-fullrusteabihf
+            asset_suffix: linux-armv7
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+
+      - name: Verify the checkout is the release tag
+        run: |
+          got="$(git describe --tags --exact-match --match "$TAG")"
+          if [[ "$got" != "$TAG" ]]; then
+            echo "::error::checked out '$got', expected release tag '$TAG'"
+            exit 1
+          fi
+          echo "Building $TAG at $(git rev-parse HEAD)"
+
+      - name: Build the libc-free binary
+        uses: KarpelesLab/fullrust@master
+        with:
+          target: ${{ matrix.target }}
+          args: --release --bin azsh
+
+      - name: Pack archive
+        id: pack
+        run: |
+          mkdir -p staging
+          cp "target/${{ matrix.target }}/release/azsh" staging/
+          cp README.md LICENSE staging/
+          asset="azsh-${TAG}-${{ matrix.asset_suffix }}-static.tar.gz"
+          tar -C staging -czf "${asset}" .
+          echo "asset=${asset}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${TAG}" "${{ steps.pack.outputs.asset }}" --clobber

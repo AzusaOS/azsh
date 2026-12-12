@@ -1,0 +1,223 @@
+//! Redirections: applied to the shell's own descriptors, and undone after
+//! a builtin or compound command by restoring copies kept above
+//! [`sys::SAVE_FD_BASE`].
+
+use crate::ast::*;
+use crate::shell::{Flow, Shell, lossy};
+use crate::sys::{self, OpenMode};
+
+/// What to restore: a descriptor, and the copy of what it was (`None`:
+/// it was closed).
+pub type Saved = Vec<(i32, Option<i32>)>;
+
+/// Here-documents up to this size are written into the pipe at once; a
+/// larger one is written by a child, so the pipe cannot fill up.
+const PIPE_INLINE: usize = 60 * 1024;
+
+impl Shell {
+    /// Applies `redirs`. With `save`, returns what
+    /// [`restore_redirects`](Self::restore_redirects) needs to undo them.
+    /// On failure, what was applied is undone and the error reported.
+    pub fn apply_redirects(&mut self, redirs: &[Redirect], save: bool) -> Result<Saved, Flow> {
+        let mut saved = Saved::new();
+        for r in redirs {
+            if let Err(f) = self.apply_one(r, save, &mut saved) {
+                self.restore_redirects(saved);
+                return Err(f);
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Undoes [`apply_redirects`](Self::apply_redirects).
+    pub fn restore_redirects(&mut self, saved: Saved) {
+        for (fd, copy) in saved.into_iter().rev() {
+            match copy {
+                Some(c) => {
+                    let _ = sys::dup2(c, fd);
+                    sys::close(c);
+                }
+                None => sys::close(fd),
+            }
+        }
+    }
+
+    fn save_fd(&self, fd: i32, save: bool, saved: &mut Saved) {
+        if !save || saved.iter().any(|(f, _)| *f == fd) {
+            return;
+        }
+        let copy = if sys::is_open(fd) {
+            sys::dup_above(fd, sys::SAVE_FD_BASE).ok()
+        } else {
+            None
+        };
+        saved.push((fd, copy));
+    }
+
+    fn redirect_fail(&self, what: &[u8], e: sys::Error) -> Flow {
+        self.error(format!("{}: {}", lossy(what), sys::strerror(e)));
+        Flow::Error(1)
+    }
+
+    fn open_onto(
+        &mut self,
+        path: &[u8],
+        mode: OpenMode,
+        targets: &[i32],
+        save: bool,
+        saved: &mut Saved,
+    ) -> Result<(), Flow> {
+        if self.opts.noclobber
+            && matches!(mode, OpenMode::Truncate)
+            && oscall::fs::metadata(path).is_ok_and(|m| m.is_file())
+        {
+            self.error(format!("{}: cannot overwrite existing file", lossy(path)));
+            return Err(Flow::Error(1));
+        }
+        let fd = sys::open(path, mode).map_err(|e| self.redirect_fail(path, e))?;
+        for &t in targets {
+            self.save_fd(t, save, saved);
+            if let Err(e) = sys::dup2(fd, t) {
+                sys::close(fd);
+                return Err(self.redirect_fail(path, e));
+            }
+        }
+        if !targets.contains(&fd) {
+            sys::close(fd);
+        }
+        Ok(())
+    }
+
+    fn apply_one(&mut self, r: &Redirect, save: bool, saved: &mut Saved) -> Result<(), Flow> {
+        let input = matches!(
+            r.op,
+            RedirOp::In
+                | RedirOp::ReadWrite
+                | RedirOp::DupIn
+                | RedirOp::HereDoc
+                | RedirOp::HereString
+        );
+        let fd = r.fd.unwrap_or(if input { 0 } else { 1 });
+        let word = match &r.target {
+            RedirTarget::Word(w) => Some(w),
+            RedirTarget::HereDoc(_) => None,
+        };
+        match r.op {
+            RedirOp::In
+            | RedirOp::Out
+            | RedirOp::Clobber
+            | RedirOp::Append
+            | RedirOp::ReadWrite => {
+                let path =
+                    self.expand_redirect_target(word.expect("file redirection has a word"))?;
+                let mode = match r.op {
+                    RedirOp::In => OpenMode::Read,
+                    RedirOp::Append => OpenMode::Append,
+                    RedirOp::ReadWrite => OpenMode::ReadWrite,
+                    RedirOp::Clobber => {
+                        let nc = std::mem::take(&mut self.opts.noclobber);
+                        let res = self.open_onto(&path, OpenMode::Truncate, &[fd], save, saved);
+                        self.opts.noclobber = nc;
+                        return res;
+                    }
+                    _ => OpenMode::Truncate,
+                };
+                self.open_onto(&path, mode, &[fd], save, saved)
+            }
+            RedirOp::OutErr | RedirOp::AppendErr => {
+                let path =
+                    self.expand_redirect_target(word.expect("file redirection has a word"))?;
+                let mode = if r.op == RedirOp::AppendErr {
+                    OpenMode::Append
+                } else {
+                    OpenMode::Truncate
+                };
+                self.open_onto(&path, mode, &[1, 2], save, saved)
+            }
+            RedirOp::DupIn | RedirOp::DupOut => {
+                let target =
+                    self.expand_redirect_target(word.expect("dup redirection has a word"))?;
+                if target == b"-" {
+                    self.save_fd(fd, save, saved);
+                    sys::close(fd);
+                    return Ok(());
+                }
+                let (num, close_after) = match target.strip_suffix(b"-") {
+                    Some(n) => (n, true),
+                    None => (&target[..], false),
+                };
+                let Some(src) = std::str::from_utf8(num)
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                else {
+                    if r.op == RedirOp::DupOut && r.fd.is_none() {
+                        // `>&file`: both outputs to a file.
+                        return self.open_onto(&target, OpenMode::Truncate, &[1, 2], save, saved);
+                    }
+                    self.error(format!("{}: ambiguous redirect", lossy(&target)));
+                    return Err(Flow::Error(1));
+                };
+                if !sys::is_open(src) {
+                    self.error(format!("{src}: Bad file descriptor"));
+                    return Err(Flow::Error(1));
+                }
+                self.save_fd(fd, save, saved);
+                if let Err(e) = sys::dup2(src, fd) {
+                    return Err(self.redirect_fail(num, e));
+                }
+                if close_after && src != fd {
+                    self.save_fd(src, save, saved);
+                    sys::close(src);
+                }
+                Ok(())
+            }
+            RedirOp::HereString | RedirOp::HereDoc => {
+                let content = match &r.target {
+                    RedirTarget::Word(w) => {
+                        let mut s = self.expand_string(w)?;
+                        s.push(b'\n');
+                        s
+                    }
+                    RedirTarget::HereDoc(body) => {
+                        let body = body.borrow().clone();
+                        self.expand_string(&body)?
+                    }
+                };
+                let rd = self.here_pipe(&content)?;
+                self.save_fd(fd, save, saved);
+                let res = sys::dup2(rd, fd);
+                if rd != fd {
+                    sys::close(rd);
+                }
+                res.map_err(|e| self.redirect_fail(b"here-document", e))
+            }
+        }
+    }
+
+    /// A pipe whose read end yields `content`.
+    fn here_pipe(&mut self, content: &[u8]) -> Result<i32, Flow> {
+        let (r, w) = sys::pipe().map_err(|e| self.redirect_fail(b"pipe", e))?;
+        if content.len() <= PIPE_INLINE {
+            let _ = sys::write_all(w, content);
+            sys::close(w);
+            return Ok(r);
+        }
+        match sys::fork() {
+            Ok(Some(_pid)) => {
+                // The writer is reaped with the other children.
+                sys::close(w);
+                Ok(r)
+            }
+            Ok(None) => {
+                sys::close(r);
+                let _ = sys::write_all(w, content);
+                sys::exit(0)
+            }
+            Err(e) => {
+                sys::close(r);
+                sys::close(w);
+                Err(self.redirect_fail(b"fork", e))
+            }
+        }
+    }
+}

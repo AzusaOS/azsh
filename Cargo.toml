@@ -1,0 +1,39 @@
+[package]
+name = "azsh"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A bash-compatible shell in pure Rust, libc-free with fullrust, resolving commands through apkg's /pkg/main"
+authors = ["Mark Karpeles <magicaltux@gmail.com>"]
+repository = "https://github.com/AzusaOS/azsh"
+license = "MIT"
+keywords = ["shell", "bash", "posix", "no-libc", "apkg"]
+categories = ["command-line-utilities", "os::linux-apis"]
+exclude = [".github"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[lib]
+name = "azsh"
+
+[[bin]]
+name = "azsh"
+path = "src/main.rs"
+
+# One dependency, on purpose: every system call goes through oscall, which
+# needs no libc on Linux. Keep it that way.
+[dependencies]
+oscall = "0.1.7"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
+strip = true
+
+[lints.rust]
+# fullrust (libc-free static Rust) reports target_os = "fullrust".
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fullrust"))'] }
+unsafe_op_in_unsafe_fn = "deny"
