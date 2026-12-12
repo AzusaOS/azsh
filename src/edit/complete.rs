@@ -452,6 +452,9 @@ fn is_redir_op(w: &[u8]) -> bool {
         && w.iter().any(|&c| c == b'<' || c == b'>')
 }
 
+/// Token spans `(start, end)` of a line.
+type Tokens = Vec<(usize, usize)>;
+
 /// Cuts `line` into the words of the simple command around `point`.
 pub fn words(line: &[u8], point: usize) -> Words {
     let point = point.min(line.len());
@@ -463,6 +466,9 @@ pub fn words(line: &[u8], point: usize) -> Words {
     let mut tok_start: Option<usize> = None;
     let mut depth = 0usize;
     let mut stop = false;
+    // The tokens of the commands around an open `$(` or backquote, the
+    // start of the word it is in, and what closes it.
+    let mut outer: Vec<(Tokens, usize, u8)> = Vec::new();
     while i < line.len() && !stop {
         let c = line[i];
         if let Some(q) = quote {
@@ -487,17 +493,35 @@ pub fn words(line: &[u8], point: usize) -> Words {
                 quote = Some(c);
             }
             b'$' if line.get(i + 1) == Some(&b'(') => {
-                // `$(`: a new command starts inside.
-                if let Some(s) = tok_start.take() {
-                    toks.push((s, i));
-                }
+                // `$(`: a new command starts inside; once closed, the
+                // substitution is part of a word of the outer command.
                 if i + 2 <= point {
-                    toks.clear();
+                    let start = tok_start.take().unwrap_or(i);
+                    outer.push((std::mem::take(&mut toks), start, b')'));
                     depth += 1;
                 } else {
+                    if let Some(s) = tok_start.take() {
+                        toks.push((s, i));
+                    }
                     stop = true;
                 }
                 i += 2;
+                continue;
+            }
+            b')' | b'`' if i < point && outer.last().is_some_and(|o| o.2 == c) => {
+                let (t, start, _) = outer.pop().unwrap_or_default();
+                toks = t;
+                tok_start = Some(start);
+                if c == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+                continue;
+            }
+            b'`' if i < point => {
+                let start = tok_start.take().unwrap_or(i);
+                outer.push((std::mem::take(&mut toks), start, b'`'));
+                i += 1;
                 continue;
             }
             b' ' | b'\t' => {
@@ -1545,6 +1569,8 @@ fn default_completion(sh: &mut Shell, w: &Words, found: &mut Found, line: &[u8],
         let word = found.word.clone();
         found.matches = commands(sh, &word);
         found.filenames = word.contains(&b'/');
+        // Right after an open backquote, bash adds no space.
+        found.nospace = w.start > 0 && line[w.start - 1] == b'`';
         return;
     }
     let word = found.word.clone();
@@ -2097,6 +2123,14 @@ mod tests {
         assert_eq!(w.cmd, Some(0));
         let w = ws(">f gr");
         assert_eq!(w.cmd, None);
+        // A closed substitution is part of a word of the command.
+        let w = ws("ls $(echo a) ec");
+        assert_eq!(w.words, v(&["ls", "$(echo a)", "ec"]));
+        assert_eq!((w.cmd, w.cword), (Some(0), 2));
+        let w = ws("ls `echo a`x ec");
+        assert_eq!(w.words, v(&["ls", "`echo a`x", "ec"]));
+        let w = ws("ls $(ech");
+        assert_eq!((w.words.clone(), w.cmd), (v(&["ech"]), Some(0)));
         let w = ws("cat <fi");
         assert_eq!(w.words, v(&["cat", "<", "fi"]));
         assert!(w.redirect);
