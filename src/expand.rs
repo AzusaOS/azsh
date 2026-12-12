@@ -878,71 +878,9 @@ impl Shell {
         }))
     }
 
-    /// Prompt expansion for `${v@P}`: the common backslash escapes of
-    /// `PS1`.
-    pub fn prompt_expand(&self, raw: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < raw.len() {
-            if raw[i] != b'\\' || i + 1 >= raw.len() {
-                out.push(raw[i]);
-                i += 1;
-                continue;
-            }
-            i += 1;
-            match raw[i] {
-                b'u' => out.extend_from_slice(self.vars.get(b"USER").unwrap_or_default()),
-                b'h' | b'H' => {
-                    let host = self.vars.get(b"HOSTNAME").unwrap_or_default();
-                    if raw[i] == b'h' {
-                        out.extend_from_slice(host.split(|&b| b == b'.').next().unwrap_or(host));
-                    } else {
-                        out.extend_from_slice(host);
-                    }
-                }
-                b'w' | b'W' => {
-                    let pwd = self.vars.get(b"PWD").unwrap_or_default().to_vec();
-                    let home = self.vars.get(b"HOME").unwrap_or_default();
-                    let shown = if !home.is_empty()
-                        && pwd.starts_with(home)
-                        && (pwd.len() == home.len() || pwd[home.len()] == b'/')
-                    {
-                        let mut s = b"~".to_vec();
-                        s.extend_from_slice(&pwd[home.len()..]);
-                        s
-                    } else {
-                        pwd
-                    };
-                    if raw[i] == b'W' && shown != b"/" {
-                        out.extend_from_slice(
-                            shown.rsplit(|&b| b == b'/').next().unwrap_or(&shown),
-                        );
-                    } else {
-                        out.extend_from_slice(&shown);
-                    }
-                }
-                b'$' => out.push(if oscall::process::linux::effective_user_id() == 0 {
-                    b'#'
-                } else {
-                    b'$'
-                }),
-                b's' => out.extend_from_slice(b"azsh"),
-                b'v' => out.extend_from_slice(b"5.2"),
-                b'V' => out.extend_from_slice(b"5.2.0"),
-                b'n' => out.push(b'\n'),
-                b'r' => out.push(b'\r'),
-                b'a' => out.push(7),
-                b'e' => out.push(27),
-                b'\\' => out.push(b'\\'),
-                b'[' | b']' => {}
-                c => {
-                    out.push(b'\\');
-                    out.push(c);
-                }
-            }
-            i += 1;
-        }
-        out
+    /// Prompt expansion for `${v@P}`: as `PS1` is expanded.
+    pub fn prompt_expand(&mut self, raw: &[u8]) -> Vec<u8> {
+        crate::edit::prompt::expand(self, raw)
     }
 
     fn unset_error(&self, name: &[u8]) -> Flow {

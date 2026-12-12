@@ -234,10 +234,15 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         StartOpt::Set(n, on, false) => !on && (n == b"m" || n == b"monitor"),
         _ => false,
     });
-
-    // Interactive: `-i`, or commands read from a terminal.
+    // Interactive: `-i`, or commands read from a terminal. Its defaults
+    // come first, for the options given to change them (`-i +H`).
     let reads_stdin = !use_c && (stdin_mode || rest.is_empty());
     startup.interactive = force_interactive || (reads_stdin && sys::isatty(0) && sys::isatty(2));
+    if startup.interactive {
+        edit::defaults(&mut sh);
+    }
+    sh.edit.login = startup.login;
+
     sh.opts.interactive = startup.interactive;
     sh.specials.interactive_shell = startup.interactive;
     sh.shopt.expand_aliases = sh.opts.interactive;
@@ -257,13 +262,20 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         sh.sync_signals();
     }
     if startup.interactive || startup.login {
-        if startup.interactive {
-            edit::start(&mut sh);
-        }
         if let Some(n) = edit::run_startup(&mut sh, &startup) {
             edit::on_exit(&mut sh, &startup);
             return sh.finish(n);
         }
+        if startup.interactive {
+            edit::start(&mut sh);
+        }
+    }
+    if !startup.interactive
+        && !startup.posix
+        && !sh.opts.posix
+        && let Some(n) = edit::run_bash_env(&mut sh)
+    {
+        return sh.finish(n);
     }
 
     if use_c {
@@ -313,6 +325,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             Err(Flow::Discard(_)) => 1,
             Err(_) => sh.status,
         };
+        edit::logout_after_exit(&mut sh);
         return sh.finish(status);
     } else {
         sh.positional = rest;
@@ -326,10 +339,14 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             Err(Flow::Discard(_)) => 1,
             Err(_) => sh.status,
         };
+        edit::logout_after_exit(&mut sh);
         return sh.finish(status);
     }
 
     let status = sh.run_interactive(0);
+    if !startup.interactive {
+        edit::logout_after_exit(&mut sh);
+    }
     edit::on_exit(&mut sh, &startup);
     status
 }

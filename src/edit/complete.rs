@@ -639,8 +639,23 @@ enum FileKind {
     Exec,
 }
 
+/// `completion-ignore-case` (inputrc).
+fn ignore_case(sh: &Shell) -> bool {
+    sh.edit.editor.vars.on("completion-ignore-case")
+}
+
+/// Whether `name` starts with `prefix` (case aside with `ci`).
+fn starts(name: &[u8], prefix: &[u8], ci: bool) -> bool {
+    if ci {
+        name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+    } else {
+        name.starts_with(prefix)
+    }
+}
+
 /// File names starting with `word`, as typed (`~/` and `$HOME/` are kept).
 fn files(sh: &Shell, word: &[u8], kind: FileKind) -> Vec<Vec<u8>> {
+    let ci = ignore_case(sh);
     let (dir, base) = match word.iter().rposition(|&c| c == b'/') {
         Some(p) => (&word[..=p], &word[p + 1..]),
         None => (&word[..0], word),
@@ -648,7 +663,7 @@ fn files(sh: &Shell, word: &[u8], kind: FileKind) -> Vec<Vec<u8>> {
     let real = expand_path(sh, dir);
     let mut out = Vec::new();
     for name in read_dir_names(&real) {
-        if !name.starts_with(base) || name == b"." || name == b".." {
+        if !starts(&name, base, ci) || name == b"." || name == b".." {
             continue;
         }
         if name.starts_with(b".") && !base.starts_with(b".") {
@@ -791,44 +806,6 @@ const SHOPTS: &[&str] = &[
     "xpg_echo",
 ];
 
-const BINDINGS: &[&str] = &[
-    "accept-line",
-    "backward-char",
-    "backward-delete-char",
-    "backward-kill-word",
-    "backward-word",
-    "beginning-of-history",
-    "beginning-of-line",
-    "capitalize-word",
-    "clear-screen",
-    "complete",
-    "delete-char",
-    "downcase-word",
-    "edit-and-execute-command",
-    "end-of-history",
-    "end-of-line",
-    "forward-char",
-    "forward-search-history",
-    "forward-word",
-    "insert-comment",
-    "kill-line",
-    "kill-word",
-    "next-history",
-    "operate-and-get-next",
-    "possible-completions",
-    "previous-history",
-    "quoted-insert",
-    "reverse-search-history",
-    "transpose-chars",
-    "undo",
-    "unix-line-discard",
-    "unix-word-rubout",
-    "upcase-word",
-    "yank",
-    "yank-last-arg",
-    "yank-pop",
-];
-
 fn strs(list: &[&str]) -> Vec<Vec<u8>> {
     list.iter().map(|s| s.as_bytes().to_vec()).collect()
 }
@@ -865,8 +842,14 @@ pub fn commands(sh: &mut Shell, word: &[u8]) -> Vec<Vec<u8>> {
     if word.contains(&b'/') {
         return files(sh, word, FileKind::Exec);
     }
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    // TODO: aliases, once the shell has an alias table.
+    let mut out: Vec<Vec<u8>> = sh
+        .misc
+        .aliases
+        .keys()
+        .filter(|k| k.starts_with(word))
+        .map(|k| k.to_vec())
+        .collect();
+    out.sort();
     let mut funcs: Vec<Vec<u8>> = sh
         .funcs
         .keys()
@@ -922,11 +905,46 @@ fn action(sh: &mut Shell, a: Action, word: &[u8]) -> Vec<Vec<u8>> {
         Action::File => return files(sh, word, FileKind::All),
         Action::Directory => return files(sh, word, FileKind::Dirs),
         Action::Command => return commands(sh, word),
-        Action::Alias | Action::ArrayVar | Action::Service | Action::Disabled => Vec::new(),
-        // TODO: jobs, once the job table names its jobs.
-        Action::Job | Action::Running | Action::Stopped => Vec::new(),
-        Action::Binding => strs(BINDINGS),
-        Action::Builtin | Action::Enabled | Action::HelpTopic => strs(crate::builtins::NAMES),
+        Action::Alias => sh.misc.aliases.keys().cloned().collect(),
+        Action::ArrayVar => sh
+            .vars
+            .iter()
+            .filter(|(_, v)| {
+                matches!(
+                    v.value,
+                    Some(crate::vars::Value::Indexed(_) | crate::vars::Value::Assoc(_))
+                )
+            })
+            .map(|(k, _)| k.clone())
+            .collect(),
+        Action::Service => Vec::new(),
+        Action::Disabled => {
+            let mut d: Vec<Vec<u8>> = sh.misc.disabled.iter().cloned().collect();
+            d.sort();
+            d
+        }
+        Action::Job | Action::Running | Action::Stopped => {
+            use crate::jobs::JobState;
+            sh.jobs
+                .jobs
+                .iter()
+                .filter(|j| match a {
+                    Action::Running => j.state() == JobState::Running,
+                    Action::Stopped => matches!(j.state(), JobState::Stopped(_)),
+                    _ => true,
+                })
+                .filter_map(|j| {
+                    let t = j.text();
+                    t.split_whitespace().next().map(|w| w.as_bytes().to_vec())
+                })
+                .collect()
+        }
+        Action::Binding => strs(super::keymap::FUNCTIONS),
+        Action::Enabled => strs(crate::builtins::NAMES)
+            .into_iter()
+            .filter(|n| !sh.misc.disabled.contains(n))
+            .collect(),
+        Action::Builtin | Action::HelpTopic => strs(crate::builtins::NAMES),
         Action::Keyword => strs(KEYWORDS),
         Action::Export => sh
             .vars
@@ -944,7 +962,10 @@ fn action(sh: &mut Shell, a: Action, word: &[u8]) -> Vec<Vec<u8>> {
         Action::Shopt => strs(SHOPTS),
     };
     let mut v: Vec<Vec<u8>> = all.into_iter().filter(|n| n.starts_with(word)).collect();
-    if matches!(a, Action::Export | Action::Variable | Action::Function) {
+    if matches!(
+        a,
+        Action::Export | Action::Variable | Action::Function | Action::ArrayVar | Action::Alias
+    ) {
         // From hash tables: in a stable order.
         v.sort();
     }
@@ -1147,6 +1168,10 @@ pub struct Found {
     pub noquote: bool,
     /// Close a `${` after a unique match.
     pub brace: bool,
+    /// `completion-ignore-case`: the common prefix is found case aside.
+    pub ignore_case: bool,
+    /// `mark-directories off`: a directory gets no `/`.
+    pub nomark_dirs: bool,
 }
 
 fn finish_matches(found: &mut Found, sh: &Shell, nosort: bool) {
@@ -1215,36 +1240,223 @@ fn default_completion(sh: &mut Shell, w: &Words, found: &mut Found, line: &[u8],
         found.noquote = true;
         return;
     }
-    if w.cmd == Some(w.cword) && !w.redirect && !is_assignment(&found.raw) {
+    if w.cmd == Some(w.cword) && !w.redirect && !is_assignment(&w.words[w.cword]) {
         let word = found.word.clone();
         found.matches = commands(sh, &word);
         found.filenames = word.contains(&b'/');
         return;
-    }
-    // `--opt=file`, `host:path`: the file name starts after the last
-    // `=` or `:` (part of bash's `COMP_WORDBREAKS`), in an unquoted word.
-    if found.raw == found.word
-        && let Some(p) = found.word.iter().rposition(|&c| c == b'=' || c == b':')
-        && !found.word[..p].contains(&b'/')
-    {
-        found.start += p + 1;
-        found.word.drain(..=p);
-        found.raw.drain(..=p);
     }
     let word = found.word.clone();
     found.matches = files(sh, &word, FileKind::All);
     found.filenames = true;
 }
 
-/// Completes the word before `point` in `line`.
-pub fn complete(sh: &mut Shell, line: &[u8], point: usize, kind: u8) -> Found {
+/// `COMP_WORDBREAKS`, without the blanks and quotes (which the shell's
+/// own word splitting handles).
+fn word_breaks(sh: &Shell) -> Vec<u8> {
+    sh.vars
+        .get(b"COMP_WORDBREAKS")
+        .unwrap_or(DEFAULT_WORDBREAKS)
+        .iter()
+        .copied()
+        .filter(|c| !b" \t\n\"'\\".contains(c))
+        .collect()
+}
+
+/// bash's default `COMP_WORDBREAKS`.
+pub const DEFAULT_WORDBREAKS: &[u8] = b" \t\n\"'><=;|&(:";
+
+/// Where, in a word as typed, the part readline completes starts: after
+/// the last unquoted character of `breaks`.
+fn break_offset(raw: &[u8], breaks: &[u8]) -> usize {
+    let mut q: Option<u8> = None;
+    let mut start = 0;
+    let mut i = 0;
+    while i < raw.len() {
+        let c = raw[i];
+        match q {
+            Some(x) if c == x => q = None,
+            Some(b'"') if c == b'\\' => i += 1,
+            Some(_) => {}
+            None if c == b'\\' => i += 1,
+            None if c == b'\'' || c == b'"' => q = Some(c),
+            None if breaks.contains(&c) => start = i + 1,
+            None => {}
+        }
+        i += 1;
+    }
+    start.min(raw.len())
+}
+
+/// Splits shell words further at `COMP_WORDBREAKS` characters, as bash
+/// builds `COMP_WORDS`: a run of them is a word of its own. Returns the
+/// words and the index of the one holding byte `at` of word `cword`.
+fn split_breaks(
+    words: &[Vec<u8>],
+    cword: usize,
+    at: usize,
+    breaks: &[u8],
+) -> (Vec<Vec<u8>>, usize) {
+    let mut out = Vec::new();
+    let mut idx = 0;
+    for (k, w) in words.iter().enumerate() {
+        let mut q: Option<u8> = None;
+        let mut cur = Vec::new();
+        let mut run = Vec::new();
+        let mut i = 0;
+        let mut pieces: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut piece_start = 0;
+        while i < w.len() {
+            let c = w[i];
+            let brk = q.is_none() && breaks.contains(&c);
+            if brk {
+                if !cur.is_empty() {
+                    pieces.push((piece_start, std::mem::take(&mut cur)));
+                }
+                if run.is_empty() {
+                    piece_start = i;
+                }
+                run.push(c);
+                i += 1;
+                continue;
+            }
+            if !run.is_empty() {
+                pieces.push((piece_start, std::mem::take(&mut run)));
+            }
+            if cur.is_empty() {
+                piece_start = i;
+            }
+            match q {
+                Some(x) if c == x => q = None,
+                None if c == b'\'' || c == b'"' => q = Some(c),
+                None if c == b'\\' && i + 1 < w.len() => {
+                    cur.push(c);
+                    i += 1;
+                }
+                _ => {}
+            }
+            cur.push(w[i]);
+            i += 1;
+        }
+        if !run.is_empty() {
+            pieces.push((piece_start, run));
+        }
+        if !cur.is_empty() || pieces.is_empty() {
+            pieces.push((piece_start, cur));
+        }
+        if k == cword {
+            // The piece the point is in (or ends); after a final break
+            // run, a new empty word.
+            let last_brk = pieces
+                .last()
+                .is_some_and(|(_, p)| !p.is_empty() && p.iter().all(|c| breaks.contains(c)));
+            if last_brk && at >= w.len() {
+                pieces.push((w.len(), Vec::new()));
+            }
+            let n = pieces.iter().rposition(|(s, _)| *s <= at).unwrap_or(0);
+            idx = out.len() + n;
+        }
+        out.extend(pieces.into_iter().map(|(_, p)| p));
+    }
+    (out, idx)
+}
+
+/// Completes the word before `point` in `line` as `comp_kind` says: 0
+/// for the usual completion, or only `c`ommands, `f`ile names,
+/// `u`sers, `h`osts or `v`ariables (`M-!`, `M-/`, `M-~`, `M-@`, `M-$`).
+pub fn complete_kind(sh: &mut Shell, line: &[u8], point: usize, kind: u8, comp_kind: u8) -> Found {
+    if comp_kind == 0 {
+        return complete(sh, line, point, kind);
+    }
     let w = words(line, point);
-    let (word, quote) = dequote(&line[w.start..point]);
+    let raw = &line[w.start..point];
+    let (word, quote) = dequote(raw);
     let mut found = Found {
         start: w.start,
         word: word.clone(),
         quote,
-        raw: line[w.start..point].to_vec(),
+        raw: raw.to_vec(),
+        ..Found::default()
+    };
+    match comp_kind {
+        b'c' => found.matches = commands(sh, &word),
+        b'u' => {
+            let name = word.strip_prefix(b"~").unwrap_or(&word);
+            found.matches = action(sh, Action::User, name)
+                .into_iter()
+                .map(|u| {
+                    let mut s = b"~".to_vec();
+                    s.extend_from_slice(&u);
+                    s
+                })
+                .collect();
+            found.noquote = true;
+        }
+        b'h' => {
+            let host = word.rsplit(|&c| c == b'@').next().unwrap_or(&word).to_vec();
+            let skip = word.len() - host.len();
+            found.start += skip;
+            found.word = host.clone();
+            found.raw = found.raw[skip.min(found.raw.len())..].to_vec();
+            found.matches = action(sh, Action::Hostname, &host);
+        }
+        b'v' => {
+            let d = raw.iter().rposition(|&c| c == b'$').map_or(0, |d| d + 1);
+            let brace = raw.get(d) == Some(&b'{');
+            let name = &raw[d + usize::from(brace)..];
+            found.start = w.start + d + usize::from(brace);
+            found.word = name.to_vec();
+            found.raw = name.to_vec();
+            found.quote = None;
+            found.matches = action(sh, Action::Variable, name);
+            found.noquote = true;
+            found.brace = brace;
+        }
+        _ => {
+            found.matches = files(sh, &word, FileKind::All);
+            found.filenames = true;
+        }
+    }
+    finish_matches(&mut found, sh, false);
+    found
+}
+
+/// Every match, quoted and separated by spaces (`insert-completions`).
+pub fn insert_all(found: &Found) -> Option<Vec<u8>> {
+    if found.matches.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for m in &found.matches {
+        if found.filenames && !found.noquote {
+            out.extend_from_slice(&quote(m, None));
+        } else {
+            out.extend_from_slice(m);
+        }
+        out.push(b' ');
+    }
+    Some(out)
+}
+
+/// Completes the word before `point` in `line`.
+pub fn complete(sh: &mut Shell, line: &[u8], point: usize, kind: u8) -> Found {
+    let w = words(line, point);
+    let typed = &line[w.start..point];
+    // Readline's word starts after the last `COMP_WORDBREAKS` character.
+    let breaks = word_breaks(sh);
+    let off = if w.cmd == Some(w.cword) && !typed.contains(&b'=') {
+        0
+    } else {
+        break_offset(typed, &breaks)
+    };
+    let (word, quote) = dequote(&typed[off..]);
+    let mut found = Found {
+        start: w.start + off,
+        word: word.clone(),
+        quote,
+        raw: typed[off..].to_vec(),
+        ignore_case: ignore_case(sh),
+        nomark_dirs: !sh.edit.editor.vars.on("mark-directories"),
         ..Found::default()
     };
     let cmd_pos = w.cmd == Some(w.cword) && !w.redirect;
@@ -1264,18 +1476,21 @@ pub fn complete(sh: &mut Shell, line: &[u8], point: usize, kind: u8) -> Found {
         return found;
     };
     let cmd_name = w.cmd.map(|c| dequote(&w.words[c]).0).unwrap_or_default();
+    let first = w.cmd.unwrap_or(0).min(w.cword);
+    let (cwords, ccword) =
+        split_breaks(&w.words[first..], w.cword - first, point - w.start, &breaks);
     let cx = Context {
         line: line.to_vec(),
         point,
-        words: w.words[w.cmd.unwrap_or(0)..].to_vec(),
-        cword: w.cword - w.cmd.unwrap_or(0).min(w.cword),
-        cmd: cmd_name.clone(),
-        word: word.clone(),
-        prev: if w.cword > 0 {
-            dequote(&w.words[w.cword - 1]).0
+        prev: if ccword > 0 {
+            dequote(&cwords[ccword - 1]).0
         } else {
             Vec::new()
         },
+        words: cwords,
+        cword: ccword,
+        cmd: cmd_name.clone(),
+        word: word.clone(),
         kind,
     };
     let mut tries = 0;
@@ -1321,6 +1536,12 @@ pub fn complete(sh: &mut Shell, line: &[u8], point: usize, kind: u8) -> Found {
 
 /// The longest common prefix of `items`.
 pub fn common_prefix(items: &[Vec<u8>]) -> Vec<u8> {
+    common_prefix_ci(items, false)
+}
+
+/// The longest common prefix of `items`, letters of either case alike
+/// with `ci` (the first item's are kept).
+pub fn common_prefix_ci(items: &[Vec<u8>], ci: bool) -> Vec<u8> {
     let Some(first) = items.first() else {
         return Vec::new();
     };
@@ -1330,7 +1551,13 @@ pub fn common_prefix(items: &[Vec<u8>]) -> Vec<u8> {
         n = first[..n]
             .iter()
             .zip(it.iter())
-            .position(|(a, b)| a != b)
+            .position(|(a, b)| {
+                if ci {
+                    !a.eq_ignore_ascii_case(b)
+                } else {
+                    a != b
+                }
+            })
             .unwrap_or(n);
     }
     // Do not cut a UTF-8 character.
@@ -1350,9 +1577,14 @@ pub fn insertion(found: &Found) -> Option<Vec<u8>> {
     let text = if unique {
         found.matches[0].clone()
     } else {
-        common_prefix(&found.matches)
+        common_prefix_ci(&found.matches, found.ignore_case)
     };
-    if !unique && text.len() <= found.word.len() {
+    // Several matches: the common prefix replaces the word only when it
+    // is longer (or, case aside, different).
+    if !unique
+        && (text.len() < found.word.len()
+            || (text.len() == found.word.len() && (!found.ignore_case || text == found.word)))
+    {
         return None;
     }
     let quoting = found.filenames && !found.noquote;
@@ -1386,7 +1618,10 @@ pub fn insertion(found: &Found) -> Option<Vec<u8>> {
         if found.brace {
             out.push(b'}');
         }
-        if !text.ends_with(b"/") {
+        if text.ends_with(b"/") && found.filenames && found.nomark_dirs {
+            // `mark-directories off`: no `/`, and no space either.
+            out.pop();
+        } else if !text.ends_with(b"/") {
             if let Some(q) = q {
                 out.push(q);
             }

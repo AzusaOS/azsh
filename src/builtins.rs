@@ -76,6 +76,7 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
         b"umask" => umask,
         b"shopt" => crate::shopt::shopt,
         b"history" => crate::builtins_interactive::history,
+        b"bind" => crate::builtins_interactive::bind,
         b"fc" => crate::builtins_interactive::fc,
         b"complete" => crate::builtins_interactive::complete,
         b"compgen" => crate::builtins_interactive::compgen,
@@ -91,6 +92,7 @@ pub const NAMES: &[&str] = &[
     "[",
     "alias",
     "bg",
+    "bind",
     "break",
     "builtin",
     "caller",
@@ -190,6 +192,7 @@ fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.exit_blocked(false) {
         return Ok(1);
     }
+    sh.edit.exit_called = true;
     // In a trap: `$?` from before it.
     let status = sh.default_exit_status();
     let a = if a.get(1).is_some_and(|x| x == b"--") {
@@ -1323,6 +1326,8 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut timeout: Option<std::time::Duration> = None;
     let mut fd = 0i32;
     let mut array: Option<Vec<u8>> = None;
+    let mut editor = false;
+    let mut initial: Vec<u8> = Vec::new();
     let mut i = 1;
     let usage = |_: &Shell| {
         crate::builtins::usage(
@@ -1345,7 +1350,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             match c {
                 b'r' => raw = true,
                 b's' => silent = true,
-                b'e' => {}
+                b'e' => editor = true,
                 b'd' | b'n' | b'N' | b'p' | b't' | b'u' | b'i' | b'a' => {
                     let val = if k < arg.len() {
                         let v = arg[k..].to_vec();
@@ -1410,7 +1415,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                             }
                         },
                         b'a' => array = Some(val),
-                        _ => {} // -i: only with readline
+                        _ => initial = val, // -i: with -e
                     }
                 }
                 _ => {
@@ -1432,6 +1437,18 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             return Ok(1);
         }
     }
+    // `-e`: the line editor reads the line (the prompt is its own).
+    let mut edited: Option<std::collections::VecDeque<u8>> = None;
+    if editor && sys::isatty(fd) && nchars.is_none() {
+        let p = prompt.take().unwrap_or_default();
+        match crate::edit::read_line_edited(sh, fd, &p, &initial) {
+            Ok(l) => edited = Some(l.unwrap_or_default().into()),
+            Err(n) => {
+                crate::trap::set_pending(sys::sig::SIGINT);
+                return Ok(n);
+            }
+        }
+    }
     if let Some(p) = &prompt
         && sys::isatty(fd)
     {
@@ -1451,14 +1468,25 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         return Ok(0);
     }
-    let guard = TermGuard::new(fd, silent, nchars.is_some());
+    let guard = edited
+        .is_none()
+        .then(|| TermGuard::new(fd, silent, nchars.is_some()));
     let deadline = timeout.map(|t| crate::builtins_misc::monotonic_now() + t);
     let mut line = Vec::new();
     let mut got_eof = true;
     let mut timed_out = false;
     let mut count = 0usize;
     let mut b = [0u8; 1];
-    let next = |b: &mut [u8; 1]| -> Option<bool> {
+    let mut next = |b: &mut [u8; 1]| -> Option<bool> {
+        if let Some(q) = edited.as_mut() {
+            return Some(match q.pop_front() {
+                Some(c) => {
+                    b[0] = c;
+                    true
+                }
+                None => false,
+            });
+        }
         if let Some(d) = deadline {
             let left = d.saturating_sub(crate::builtins_misc::monotonic_now());
             if left.is_zero() || !wait_readable(fd, left) {

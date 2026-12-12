@@ -14,6 +14,12 @@ pub struct History {
     /// Entries before this index are already in the history file (for
     /// `history -a`).
     pub saved: usize,
+    /// When each entry was added (seconds since the epoch; 0: unknown),
+    /// as long as `entries`.
+    pub times: Vec<i64>,
+    /// How many entries of the history file this shell has seen (for
+    /// `history -n`).
+    pub file_lines: usize,
 }
 
 impl Default for History {
@@ -22,6 +28,8 @@ impl Default for History {
             entries: Vec::new(),
             base: 1,
             saved: 0,
+            times: Vec::new(),
+            file_lines: 0,
         }
     }
 }
@@ -131,33 +139,50 @@ impl History {
             }
         }
         if filter.erase_dups {
-            let before = self.entries.len();
             let mut i = 0;
             while i < self.entries.len() {
                 if self.entries[i] == line {
-                    self.entries.remove(i);
-                    if i < self.saved {
-                        self.saved -= 1;
-                    }
+                    self.delete(i);
                 } else {
                     i += 1;
                 }
             }
-            // Numbers stay those of a list that never had them.
-            let _ = before;
         }
-        self.entries.push(line.to_vec());
+        self.push(line.to_vec(), crate::tz::now());
         if let Some(n) = filter.size {
             self.trim(n);
         }
         true
     }
 
+    /// Adds an entry as it is, added at time `t`.
+    pub fn push(&mut self, line: Vec<u8>, t: i64) {
+        self.times.resize(self.entries.len(), 0);
+        self.entries.push(line);
+        self.times.push(t);
+    }
+
+    /// Removes the newest entry.
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
+        self.times.resize(self.entries.len(), 0);
+        self.times.pop();
+        let e = self.entries.pop();
+        self.saved = self.saved.min(self.entries.len());
+        e
+    }
+
+    /// When entry `i` was added (0: unknown).
+    pub fn time(&self, i: usize) -> i64 {
+        self.times.get(i).copied().unwrap_or(0)
+    }
+
     /// Keeps the newest `n` entries.
     pub fn trim(&mut self, n: usize) {
         if self.entries.len() > n {
             let drop = self.entries.len() - n;
+            self.times.resize(self.entries.len(), 0);
             self.entries.drain(..drop);
+            self.times.drain(..drop);
             self.base += drop;
             self.saved = self.saved.saturating_sub(drop);
         }
@@ -166,7 +191,9 @@ impl History {
     /// Deletes entry `i`.
     pub fn delete(&mut self, i: usize) {
         if i < self.entries.len() {
+            self.times.resize(self.entries.len(), 0);
             self.entries.remove(i);
+            self.times.remove(i);
             if i < self.saved {
                 self.saved -= 1;
             }
@@ -176,28 +203,72 @@ impl History {
     /// Empties the list.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.times.clear();
         self.saved = 0;
     }
 
-    /// Adds the lines of a history file's contents (timestamp lines,
-    /// `#` followed by digits, are skipped).
-    pub fn read(&mut self, data: &[u8]) {
+    /// Adds the entries of a history file's contents: `#` and digits is
+    /// the time of the entry that follows; with `multiline`, the lines
+    /// between two times are one entry (as `lithist` writes them).
+    /// Returns how many entries it had.
+    pub fn read(&mut self, data: &[u8], multiline: bool) -> usize {
+        let mut count = 0;
+        let mut t = 0i64;
+        let now = crate::tz::now();
+        let mut timed = false;
+        let mut cur: Option<Vec<u8>> = None;
+        let mut flush = |h: &mut History, cur: &mut Option<Vec<u8>>, t: &mut i64| {
+            if let Some(mut e) = cur.take() {
+                while e.ends_with(b"\n") {
+                    e.pop();
+                }
+                if !e.is_empty() {
+                    // An entry without a time gets the time it is read.
+                    h.push(e, if *t == 0 { now } else { *t });
+                    count += 1;
+                }
+                *t = 0;
+            }
+        };
         for line in data.split(|&c| c == b'\n') {
+            if line.len() > 1 && line[0] == b'#' && line[1..].iter().all(u8::is_ascii_digit) {
+                flush(self, &mut cur, &mut t);
+                t = std::str::from_utf8(&line[1..])
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                timed = true;
+                continue;
+            }
+            if multiline
+                && timed
+                && let Some(e) = cur.as_mut()
+            {
+                e.push(b'\n');
+                e.extend_from_slice(line);
+                continue;
+            }
+            flush(self, &mut cur, &mut t);
             if line.is_empty() {
                 continue;
             }
-            if line.len() > 1 && line[0] == b'#' && line[1..].iter().all(u8::is_ascii_digit) {
-                continue;
-            }
-            self.entries.push(line.to_vec());
+            cur = Some(line.to_vec());
         }
+        flush(self, &mut cur, &mut t);
         self.saved = self.entries.len();
+        count
     }
 
-    /// The entries from `from` on, as a history file holds them.
-    pub fn serialize(&self, from: usize) -> Vec<u8> {
+    /// The entries from `from` on, as a history file holds them; with
+    /// `stamps`, each after a `#<time>` line.
+    pub fn serialize(&self, from: usize, stamps: bool) -> Vec<u8> {
         let mut out = Vec::new();
-        for e in &self.entries[from.min(self.entries.len())..] {
+        for (i, e) in self.entries.iter().enumerate().skip(from) {
+            if stamps {
+                let t = self.time(i);
+                let t = if t == 0 { crate::tz::now() } else { t };
+                out.extend_from_slice(format!("#{t}\n").as_bytes());
+            }
             out.extend_from_slice(e);
             out.push(b'\n');
         }
@@ -205,23 +276,44 @@ impl History {
     }
 }
 
-/// Keeps the last `max` lines of a history file's contents.
+/// Keeps the last `max` lines of a history file's contents (timestamp
+/// lines are not counted, and stay with the line they are for).
 pub fn truncate_lines(data: &[u8], max: usize) -> &[u8] {
-    let mut count = 0;
-    let mut i = data.len();
-    if data.ends_with(b"\n") {
-        i -= 1;
-    }
-    while i > 0 {
-        if data[i - 1] == b'\n' {
-            count += 1;
-            if count == max {
-                return &data[i..];
-            }
+    let is_stamp = |l: &[u8]| l.len() > 1 && l[0] == b'#' && l[1..].iter().all(u8::is_ascii_digit);
+    // Starts of the lines.
+    let mut starts = vec![0];
+    for (i, &c) in data.iter().enumerate() {
+        if c == b'\n' && i + 1 < data.len() {
+            starts.push(i + 1);
         }
-        i -= 1;
     }
-    if max == 0 { &[] } else { data }
+    if data.is_empty() {
+        return data;
+    }
+    let line = |k: usize| {
+        let s = starts[k];
+        let e = starts.get(k + 1).map_or(data.len(), |&e| e - 1);
+        &data[s..e]
+    };
+    if max == 0 {
+        return &[];
+    }
+    let mut count = 0;
+    for k in (0..starts.len()).rev() {
+        if is_stamp(line(k)) {
+            continue;
+        }
+        count += 1;
+        if count == max {
+            let k = if k > 0 && is_stamp(line(k - 1)) {
+                k - 1
+            } else {
+                k
+            };
+            return &data[starts[k]..];
+        }
+    }
+    data
 }
 
 /// Splits a command line into the words history expansion counts:
@@ -919,10 +1011,25 @@ mod tests {
     #[test]
     fn file_format() {
         let mut hl = History::default();
-        hl.read(b"#1700000000\nls\necho hi\n\n");
+        assert_eq!(hl.read(b"#1700000000\nls\necho hi\n\n", false), 2);
         assert_eq!(hl.entries, h(&["ls", "echo hi"]));
+        assert_eq!(hl.times[0], 1_700_000_000);
+        assert!(hl.times[1] > 1_700_000_000);
         assert_eq!(hl.saved, 2);
-        assert_eq!(hl.serialize(1), b"echo hi\n");
+        assert_eq!(hl.serialize(1, false), b"echo hi\n");
+        assert!(hl.serialize(0, true).starts_with(b"#1700000000\nls\n#"));
+        // `lithist`: the lines between two times are one entry.
+        let mut hl = History::default();
+        hl.read(b"#1\nfor i in 1\ndo :\ndone\n#2\nls\n", true);
+        assert_eq!(hl.entries, h(&["for i in 1\ndo :\ndone", "ls"]));
+        assert_eq!(hl.times, vec![1, 2]);
+        assert_eq!(
+            truncate_lines(b"#1\na\n#2\nb\n#3\nc\n", 2),
+            b"#2\nb\n#3\nc\n"
+        );
+        let mut hl = History::default();
+        hl.read(b"#1\nfor i in 1\ndo :\n", false);
+        assert_eq!(hl.entries, h(&["for i in 1", "do :"]));
         assert_eq!(truncate_lines(b"a\nb\nc\n", 2), b"b\nc\n");
         assert_eq!(truncate_lines(b"a\nb\n", 5), b"a\nb\n");
     }

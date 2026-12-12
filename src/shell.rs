@@ -491,6 +491,7 @@ impl Shell {
                         buf.clear();
                         continue;
                     }
+                    crate::edit::Read::Exit(n) => return self.finish(n),
                 }
             } else if !read_line(fd, &mut buf) {
                 eof = true;

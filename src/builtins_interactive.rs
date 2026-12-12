@@ -99,11 +99,11 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if flags.contains(&b's') {
         // The `history -s` line itself is replaced.
         if sh.edit.history_on {
-            sh.edit.history.entries.pop();
+            sh.edit.history.pop();
         }
         let line = rest.join(&b' ');
         if !line.is_empty() {
-            sh.edit.history.entries.push(line);
+            sh.edit.history.push(line, crate::tz::now());
         }
         return Ok(0);
     }
@@ -117,24 +117,29 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         };
         let r = match f {
             b'a' => ed::append_history(sh, &file),
-            b'w' => {
-                let data = sh.edit.history.serialize(0);
-                let r = std::fs::write(os(&file), data);
-                sh.edit.history.saved = sh.edit.history.entries.len();
-                r.and_then(|()| ed::truncate_file(sh, &file))
-            }
+            b'w' => ed::write_history(sh, &file),
             b'r' | b'n' => match std::fs::read(os(&file)) {
                 Ok(data) => {
                     let mut extra = history::History::default();
-                    extra.read(&data);
+                    let n = extra.read(&data, sh.shopt.lithist);
                     let h = &mut sh.edit.history;
-                    let skip = if f == b'n' {
-                        h.saved.min(extra.entries.len())
-                    } else {
-                        0
-                    };
-                    h.entries.extend(extra.entries.into_iter().skip(skip));
+                    // `-n`: only the entries added to the file since this
+                    // shell last read or wrote it.
+                    let skip = if f == b'n' { h.file_lines.min(n) } else { 0 };
+                    for (k, e) in extra.entries.into_iter().enumerate().skip(skip) {
+                        h.push(e, extra.times.get(k).copied().unwrap_or(0));
+                    }
                     h.saved = h.entries.len();
+                    if f == b'n' {
+                        h.file_lines = n;
+                    } else {
+                        h.file_lines = h.file_lines.max(n);
+                    }
+                    if let Some(size) =
+                        history::Filter::new(None, None, sh.vars.get(b"HISTSIZE")).size
+                    {
+                        sh.edit.history.trim(size);
+                    }
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -161,9 +166,20 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         None => h.entries.len(),
     };
     let start = h.entries.len().saturating_sub(count);
+    let fmt = sh.vars.get(b"HISTTIMEFORMAT").map(<[u8]>::to_vec);
+    let tz = sh.vars.get(b"TZ").map(<[u8]>::to_vec);
     let mut text = Vec::new();
     for (k, e) in h.entries.iter().enumerate().skip(start) {
         text.extend_from_slice(format!("{:5}  ", h.number(k)).as_bytes());
+        if let Some(f) = &fmt {
+            let t = h.time(k);
+            if t == 0 {
+                text.extend_from_slice(b"?? ");
+            } else {
+                let tm = crate::tz::localtime(t, tz.as_deref());
+                text.extend_from_slice(&crate::tz::strftime(f, &tm));
+            }
+        }
         text.extend_from_slice(e);
         text.push(b'\n');
     }
@@ -375,7 +391,7 @@ fn fc_run(sh: &mut Shell, text: &[u8], skip_self: bool) -> i32 {
         let _ = sys::write_all(2, b"\n");
     }
     if skip_self {
-        sh.edit.history.entries.pop();
+        sh.edit.history.pop();
         ed::record(sh, text);
     }
     match sh.run_source(text) {
@@ -734,5 +750,378 @@ pub fn compopt(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
     }
     out(text.as_bytes());
+    Ok(status)
+}
+
+// ---- bind -----------------------------------------------------------------------------
+
+use crate::edit::inputrc::{self, Target};
+use crate::edit::keymap::{self as km, Binding, Map};
+
+/// The name `bind -v` shows for keymap `m`.
+fn keymap_name(m: Map) -> &'static str {
+    match m {
+        Map::Emacs => "emacs",
+        Map::ViInsert => "vi-insert",
+        Map::ViCommand => "vi-command",
+    }
+}
+
+/// Bindings of `target` to `f`, without the target's prefix.
+fn keys_of(sh: &Shell, t: &Target, f: &str) -> Vec<Vec<u8>> {
+    sh.edit
+        .editor
+        .keys
+        .get(t.map)
+        .keys_of(f)
+        .into_iter()
+        .filter_map(|k| k.strip_prefix(t.prefix.as_slice()).map(<[u8]>::to_vec))
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// `bind -p` (`inputrc`) or `bind -P`.
+fn dump_functions(sh: &Shell, t: &Target, inputrc: bool) -> String {
+    let mut s = String::from("\n");
+    for f in km::FUNCTIONS {
+        let keys = keys_of(sh, t, f);
+        if inputrc {
+            if keys.is_empty() {
+                s.push_str(&format!("# {f} (not bound)\n"));
+            }
+            for k in &keys {
+                s.push_str(&format!("\"{}\": {f}\n", km::keyseq_text(k)));
+            }
+        } else if keys.is_empty() {
+            s.push_str(&format!("{f} is not bound to any keys\n"));
+        } else {
+            s.push_str(&format!("{f} can be found on {}\n", key_list(&keys)));
+        }
+    }
+    s
+}
+
+/// Up to five keys, quoted: `"\C-a", "\eOH".` (`...` after five).
+fn key_list(keys: &[Vec<u8>]) -> String {
+    let mut s = String::new();
+    for (j, k) in keys.iter().take(5).enumerate() {
+        s.push('"');
+        s.push_str(&km::keyseq_text(k));
+        s.push('"');
+        s.push_str(if j + 1 < keys.len() { ", " } else { "." });
+    }
+    if keys.len() > 5 {
+        s.push_str("...");
+    }
+    s
+}
+
+/// `bind -v` (`inputrc`) or `bind -V`.
+fn dump_variables(sh: &Shell, t: &Target, inputrc: bool) -> String {
+    let ed = &sh.edit.editor;
+    let mut s = String::new();
+    let mut line = |name: &str, value: &str| {
+        if inputrc {
+            s.push_str(&format!("set {name} {value}\n"));
+        } else {
+            s.push_str(&format!("{name} is set to `{value}'\n"));
+        }
+    };
+    for (k, v) in &ed.vars.bools {
+        line(k, if *v { "on" } else { "off" });
+    }
+    for (k, v) in &ed.vars.strings {
+        let v = match *k {
+            "editing-mode" => {
+                if ed.vi_mode {
+                    "vi"
+                } else {
+                    "emacs"
+                }
+            }
+            "keymap" => keymap_name(t.map),
+            _ => v.as_str(),
+        };
+        line(k, v);
+    }
+    s
+}
+
+/// `bind -s` (`inputrc`) or `bind -S`.
+fn dump_macros(sh: &Shell, t: &Target, inputrc: bool) -> String {
+    let mut s = String::new();
+    for (k, b) in &sh.edit.editor.keys.get(t.map).map {
+        let Binding::Macro(m) = b else { continue };
+        let Some(k) = k.strip_prefix(t.prefix.as_slice()) else {
+            continue;
+        };
+        if inputrc {
+            s.push_str(&format!(
+                "\"{}\": \"{}\"\n",
+                km::keyseq_text(k),
+                km::macro_text(m)
+            ));
+        } else {
+            s.push_str(&format!(
+                "{} outputs {}\n",
+                km::keyseq_text(k),
+                String::from_utf8_lossy(m)
+            ));
+        }
+    }
+    s
+}
+
+/// What the line editor's `dump-functions` (`f`), `dump-variables`
+/// (`v`), `dump-macros` (`m`) and `print-last-kbd-macro` (`k`) show.
+pub fn dump(sh: &Shell, kind: u8, inputrc: bool) -> String {
+    let t = Target {
+        map: sh.edit.editor.mode,
+        prefix: Vec::new(),
+    };
+    match kind {
+        b'f' => dump_functions(sh, &t, inputrc),
+        b'v' => dump_variables(sh, &t, inputrc),
+        b'm' => dump_macros(sh, &t, inputrc),
+        _ => format!("{}\n", km::macro_text(sh.edit.editor.kbd_macro())),
+    }
+}
+
+/// A message from the inputrc reader, as readline words it.
+fn rl_err(m: String) {
+    let _ = sys::write_all(2, format!("readline: {m}\n").as_bytes());
+}
+
+/// `bind [-lpsvPSVX] [-m keymap] [-f file] [-q name] [-u name] [-r
+/// keyseq] [-x keyseq:command] [keyseq:function ...]`
+pub fn bind(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    const USAGE: &str = "bind: usage: bind [-lpsvPSVX] [-m keymap] [-f filename] [-q name] [-u name] [-r keyseq] [-x keyseq:shell-command] [keyseq:readline-function or readline-command]";
+    if !sh.edit.editing {
+        sh.error("bind: warning: line editing not enabled");
+    }
+    ed::load_inputrc(sh, false);
+    let mut flags: Vec<u8> = Vec::new();
+    let mut keymap: Option<Vec<u8>> = None;
+    let mut files = Vec::new();
+    let mut query = Vec::new();
+    let mut unbind = Vec::new();
+    let mut remove = Vec::new();
+    let mut execs = Vec::new();
+    let mut i = 1;
+    while i < a.len() {
+        let arg = &a[i];
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        let mut k = 1;
+        while k < arg.len() {
+            let c = arg[k];
+            k += 1;
+            match c {
+                b'l' | b'p' | b's' | b'v' | b'P' | b'S' | b'V' | b'X' => flags.push(c),
+                b'm' | b'f' | b'q' | b'u' | b'r' | b'x' => {
+                    let v = if k < arg.len() {
+                        let v = arg[k..].to_vec();
+                        k = arg.len();
+                        v
+                    } else {
+                        i += 1;
+                        match a.get(i) {
+                            Some(v) => v.clone(),
+                            None => {
+                                sh.error(format!(
+                                    "bind: -{}: option requires an argument",
+                                    c as char
+                                ));
+                                crate::builtins::usage(USAGE);
+                                return Ok(2);
+                            }
+                        }
+                    };
+                    match c {
+                        b'm' => keymap = Some(v),
+                        b'f' => files.push(v),
+                        b'q' => query.push(v),
+                        b'u' => unbind.push(v),
+                        b'r' => remove.push(v),
+                        _ => execs.push(v),
+                    }
+                }
+                _ => {
+                    sh.error(format!("bind: -{}: invalid option", c as char));
+                    crate::builtins::usage(USAGE);
+                    return Ok(2);
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut target = Target::current(&sh.edit.editor);
+    if sh.edit.editor.mode != Map::Emacs && sh.edit.editor.vi_mode {
+        target.map = sh.edit.editor.mode;
+    }
+    if let Some(m) = &keymap {
+        match km::keymap_by_name(m) {
+            Some((map, prefix)) => {
+                target = Target {
+                    map,
+                    prefix: prefix.to_vec(),
+                }
+            }
+            None => {
+                sh.error(format!("bind: `{}': invalid keymap name", lossy(m)));
+                return Ok(1);
+            }
+        }
+    }
+    let mut status = 0;
+    let mut text = String::new();
+    if flags.contains(&b'l') {
+        for f in km::FUNCTIONS {
+            text.push_str(f);
+            text.push('\n');
+        }
+    }
+    if flags.contains(&b'v') {
+        text.push_str(&dump_variables(sh, &target, true));
+    }
+    if flags.contains(&b'p') {
+        text.push_str(&dump_functions(sh, &target, true));
+    }
+    if flags.contains(&b's') {
+        text.push_str(&dump_macros(sh, &target, true));
+    }
+    if flags.contains(&b'V') {
+        text.push_str(&dump_variables(sh, &target, false));
+    }
+    if flags.contains(&b'P') {
+        text.push_str(&dump_functions(sh, &target, false));
+    }
+    if flags.contains(&b'S') {
+        text.push_str(&dump_macros(sh, &target, false));
+    }
+    if flags.contains(&b'X') {
+        for (k, b) in &sh.edit.editor.keys.get(target.map).map {
+            if let Binding::Shell(c) = b {
+                text.push_str(&format!(
+                    "\"{}\" \"{}\"\n",
+                    km::keyseq_text(k),
+                    km::macro_text(c)
+                ));
+            }
+        }
+    }
+    if !text.is_empty() && out(text.as_bytes()) != 0 {
+        status = 1;
+    }
+    for f in &files {
+        let path = crate::edit::complete::expand_path(sh, f);
+        match std::fs::read(os(&path)) {
+            Ok(data) => {
+                let term = sh.vars.get(b"TERM").unwrap_or_default().to_vec();
+                let ed = &mut sh.edit.editor;
+                inputrc::parse(ed, &data, &term, &path, 0, rl_err);
+                sh.opts.vi = sh.edit.editor.vi_mode;
+            }
+            Err(e) => {
+                sh.error(format!(
+                    "bind: {}: cannot read: {}",
+                    lossy(f),
+                    e.raw_os_error().map_or_else(
+                        || e.to_string(),
+                        |n| sys::strerror(sys::Error::from_raw_os_error(n))
+                    )
+                ));
+                status = 1;
+            }
+        }
+    }
+    for q in &query {
+        let Some(f) = km::function(q) else {
+            sh.error(format!("bind: `{}': unknown function name", lossy(q)));
+            return Ok(1);
+        };
+        let keys = keys_of(sh, &target, f);
+        if keys.is_empty() {
+            out(format!("{f} is not bound to any keys.\n").as_bytes());
+            status = 1;
+        } else {
+            out(format!("{f} can be invoked via {}\n", key_list(&keys)).as_bytes());
+        }
+    }
+    for u in &unbind {
+        let Some(f) = km::function(u) else {
+            sh.error(format!("bind: `{}': unknown function name", lossy(u)));
+            return Ok(1);
+        };
+        let prefix = target.prefix.clone();
+        sh.edit
+            .editor
+            .keys
+            .get_mut(target.map)
+            .map
+            .retain(|k, b| !(k.starts_with(&prefix) && *b == Binding::Func(f)));
+    }
+    for r in &remove {
+        let mut seq = target.prefix.clone();
+        seq.extend_from_slice(&km::parse_keyseq(r));
+        sh.edit.editor.keys.get_mut(target.map).unbind(&seq);
+    }
+    for x in &execs {
+        // `"keyseq": command` (the command may be quoted).
+        let x = x.trim_ascii();
+        if x.first() != Some(&b'"') {
+            sh.error(format!(
+                "bind: {}: first non-whitespace character is not `\"'",
+                lossy(x)
+            ));
+            status = 1;
+            continue;
+        }
+        let mut k = 1;
+        while k < x.len() && x[k] != b'"' {
+            if x[k] == b'\\' {
+                k += 1;
+            }
+            k += 1;
+        }
+        if k >= x.len() {
+            sh.error(format!(
+                "bind: {}: no closing `\"' in key binding",
+                lossy(x)
+            ));
+            status = 1;
+            continue;
+        }
+        let seq = km::parse_keyseq(&x[1..k]);
+        let rest = x[k + 1..].trim_ascii_start();
+        let Some(rest) = rest.strip_prefix(b":") else {
+            sh.error(format!("bind: {}: missing colon separator", lossy(x)));
+            status = 1;
+            continue;
+        };
+        let mut cmd = rest.trim_ascii().to_vec();
+        if cmd.len() >= 2 && (cmd[0] == b'"' || cmd[0] == b'\'') && cmd.last() == Some(&cmd[0]) {
+            cmd = cmd[1..cmd.len() - 1].to_vec();
+        }
+        let mut full = target.prefix.clone();
+        full.extend_from_slice(&seq);
+        sh.edit
+            .editor
+            .keys
+            .get_mut(target.map)
+            .bind(&full, Binding::Shell(cmd));
+    }
+    for line in &a[i.min(a.len())..] {
+        let ed = &mut sh.edit.editor;
+        if let Err(e) = inputrc::apply_line(ed, &mut target, line) {
+            rl_err(e);
+        }
+        sh.opts.vi = sh.edit.editor.vi_mode;
+    }
     Ok(status)
 }

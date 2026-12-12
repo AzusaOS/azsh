@@ -2,6 +2,8 @@
 //! the startup files of interactive and login shells.
 //!
 //! - [`editor`]: the key bindings, as a state machine over input bytes
+//! - [`keymap`]: readline's keymaps, functions and variables
+//! - [`inputrc`]: the inputrc file (and `bind`'s lines)
 //! - [`display`]: how the line is drawn (widths, wrapping)
 //! - [`terminal`]: raw mode and the terminal's size
 //! - [`history`]: the history list, its file, and `!` expansion
@@ -15,6 +17,8 @@ pub mod complete;
 pub mod display;
 pub mod editor;
 pub mod history;
+pub mod inputrc;
+pub mod keymap;
 pub mod prompt;
 pub mod terminal;
 
@@ -45,6 +49,18 @@ pub struct EditState {
     pub command_number: usize,
     /// End-of-file keys in a row, for `IGNOREEOF`.
     eof_count: usize,
+    /// The inputrc file was read.
+    pub inputrc_done: bool,
+    /// A `menu-complete` in progress.
+    pub menu: Option<Menu>,
+    /// Text the next line starts with (`histverify`, `histreedit`).
+    pub reedit: Vec<u8>,
+    /// The last line was dropped by Ctrl-C.
+    interrupted: bool,
+    /// A login shell (`~/.azsh_logout` when it exits).
+    pub login: bool,
+    /// The `exit` builtin ran (in this process).
+    pub exit_called: bool,
 }
 
 impl Default for EditState {
@@ -59,6 +75,12 @@ impl Default for EditState {
             editing: false,
             command_number: 1,
             eof_count: 0,
+            inputrc_done: false,
+            menu: None,
+            reedit: Vec::new(),
+            interrupted: false,
+            login: false,
+            exit_called: false,
         }
     }
 }
@@ -73,6 +95,8 @@ pub enum Read {
     /// The command being typed is dropped (Ctrl-C, a failed history
     /// expansion, `:p`).
     Discard,
+    /// A trap run at the prompt (Ctrl-C) ran `exit` with this status.
+    Exit(i32),
 }
 
 /// `$HISTFILE`, or `None` when it is unset or empty.
@@ -95,9 +119,10 @@ fn os(p: &[u8]) -> &std::ffi::OsStr {
     <std::ffi::OsStr as crate::shell::FromBytesCompat>::from_bytes_compat(p)
 }
 
-/// Turns history on for an interactive shell: sets `HISTFILE`,
-/// `HISTSIZE` and `HISTFILESIZE` defaults and reads the history file.
-pub fn start(sh: &mut Shell) {
+/// The defaults of an interactive shell, set before the command line's
+/// options and the startup files can change them: line editing,
+/// history and `!` expansion on, `HISTFILE` and `HISTSIZE`.
+pub fn defaults(sh: &mut Shell) {
     // `set -o emacs`: on in interactive shells.
     sh.edit.editing = true;
     sh.edit.history_on = true;
@@ -112,14 +137,24 @@ pub fn start(sh: &mut Shell) {
     if sh.vars.get(b"HISTSIZE").is_none() {
         let _ = sh.vars.set(b"HISTSIZE", b"500".to_vec());
     }
+}
+
+/// After the startup files: `HISTFILESIZE` defaults to `HISTSIZE`, and
+/// the history file is read.
+pub fn start(sh: &mut Shell) {
     if sh.vars.get(b"HISTFILESIZE").is_none() {
         let v = sh.vars.get(b"HISTSIZE").unwrap_or(b"500").to_vec();
         let _ = sh.vars.set(b"HISTFILESIZE", v);
     }
+    if !sh.edit.history_on {
+        return;
+    }
     if let Some(f) = hist_file(sh)
         && let Ok(data) = std::fs::read(os(&f))
     {
-        sh.edit.history.read(&data);
+        let multi = sh.shopt.lithist;
+        let n = sh.edit.history.read(&data, multi);
+        sh.edit.history.file_lines = n;
         if let Some(n) = hist_filter(sh).size {
             sh.edit.history.trim(n);
         }
@@ -127,12 +162,18 @@ pub fn start(sh: &mut Shell) {
     }
 }
 
+/// Whether history files get `#<time>` lines (`HISTTIMEFORMAT` is set).
+pub fn stamps(sh: &Shell) -> bool {
+    sh.vars.get(b"HISTTIMEFORMAT").is_some()
+}
+
 /// Appends the lines entered since the last save to `file`, then cuts
 /// the file to `HISTFILESIZE` lines.
 pub fn append_history(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let h = &sh.edit.history;
-    let new = h.serialize(h.saved);
+    let new = h.serialize(h.saved, stamps(sh));
+    let added = h.entries.len().saturating_sub(h.saved);
     if !new.is_empty() {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -141,11 +182,21 @@ pub fn append_history(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
         f.write_all(&new)?;
     }
     sh.edit.history.saved = sh.edit.history.entries.len();
+    sh.edit.history.file_lines += added;
+    truncate_file(sh, file)
+}
+
+/// Writes the whole list to `file`, then cuts it to `HISTFILESIZE`.
+pub fn write_history(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
+    let data = sh.edit.history.serialize(0, stamps(sh));
+    std::fs::write(os(file), data)?;
+    sh.edit.history.saved = sh.edit.history.entries.len();
+    sh.edit.history.file_lines = sh.edit.history.entries.len();
     truncate_file(sh, file)
 }
 
 /// Cuts the history file to `HISTFILESIZE` lines.
-pub fn truncate_file(sh: &Shell, file: &[u8]) -> std::io::Result<()> {
+pub fn truncate_file(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
     let max = history::parse_size(sh.vars.get(b"HISTFILESIZE"), 500);
     if let Some(max) = max {
         let data = std::fs::read(os(file))?;
@@ -153,17 +204,24 @@ pub fn truncate_file(sh: &Shell, file: &[u8]) -> std::io::Result<()> {
         if kept.len() != data.len() {
             std::fs::write(os(file), kept)?;
         }
+        let h = &mut sh.edit.history;
+        h.file_lines = h.file_lines.min(max);
     }
     Ok(())
 }
 
-/// Saves the history when the shell ends.
+/// Saves the history when the shell ends: appended to the file with
+/// `shopt -s histappend`, else written over it.
 pub fn save(sh: &mut Shell) {
     if !sh.edit.history_on {
         return;
     }
     if let Some(f) = hist_file(sh) {
-        let _ = append_history(sh, &f);
+        let _ = if sh.shopt.histappend {
+            append_history(sh, &f)
+        } else {
+            write_history(sh, &f)
+        };
     }
 }
 
@@ -173,7 +231,12 @@ pub fn record(sh: &mut Shell, text: &[u8]) {
     if !sh.edit.history_on {
         return;
     }
-    let line = history::join_lines(text);
+    // `lithist`: the lines stay lines.
+    let line = if sh.shopt.lithist {
+        text.strip_suffix(b"\n").unwrap_or(text).to_vec()
+    } else {
+        history::join_lines(text)
+    };
     let f = hist_filter(sh);
     sh.edit.history.add(&line, &f);
 }
@@ -191,17 +254,24 @@ pub fn incomplete(buf: &[u8]) -> bool {
 }
 
 /// History expansion of one input line. `None`: the line is dropped
-/// (an error, or `:p`, which prints it).
-pub fn expand_line(sh: &mut Shell, line: &[u8]) -> Option<Vec<u8>> {
+/// (an error, or `:p`, which prints it). With `edited` (the line editor
+/// read it), `histverify` gives an expanded line back for editing, and
+/// `histreedit` a line whose expansion failed.
+pub fn expand_line(sh: &mut Shell, line: &[u8], edited: bool) -> Option<Vec<u8>> {
     if !sh.edit.hist_expand || !(line.contains(&b'!') || line.starts_with(b"^")) {
         return Some(line.to_vec());
     }
     let entries = std::mem::take(&mut sh.edit.history.entries);
     let r = history::expand(line, &entries, sh.edit.history.base, &mut sh.edit.hist_exp);
     sh.edit.history.entries = entries;
+    let strip = |l: &[u8]| l.strip_suffix(b"\n").unwrap_or(l).to_vec();
     match r {
         Ok(Expanded::Unchanged) => Some(line.to_vec()),
         Ok(Expanded::Changed(l)) => {
+            if edited && sh.shopt.histverify {
+                sh.edit.reedit = strip(&l);
+                return None;
+            }
             // bash shows what will run, on standard error.
             let _ = sys::write_all(2, &l);
             if !l.ends_with(b"\n") {
@@ -219,6 +289,9 @@ pub fn expand_line(sh: &mut Shell, line: &[u8]) -> Option<Vec<u8>> {
         }
         Err(e) => {
             sh.error(e);
+            if edited && sh.shopt.histreedit {
+                sh.edit.reedit = strip(line);
+            }
             None
         }
     }
@@ -231,9 +304,14 @@ pub fn read_input(sh: &mut Shell, fd: i32, buf: &mut Vec<u8>) -> Read {
     let which: &[u8] = if buf.is_empty() { b"PS1" } else { b"PS2" };
     let prompt = sh.prompt(which);
     let mut line = Vec::new();
+    let mut edited = false;
     let r = if sh.edit.editing && sys::isatty(fd) {
         match terminal::RawMode::enter(fd) {
-            Ok(raw) => edit_line(sh, fd, &prompt, &mut line, raw),
+            Ok(raw) => {
+                edited = true;
+                let initial = std::mem::take(&mut sh.edit.reedit);
+                edit_line(sh, fd, &prompt, &mut line, Some(raw), &initial)
+            }
             Err(_) => plain(fd, &prompt, &mut line),
         }
     } else {
@@ -246,21 +324,45 @@ pub fn read_input(sh: &mut Shell, fd: i32, buf: &mut Vec<u8>) -> Read {
             }
             return Read::Eof;
         }
-        Read::Discard => return Read::Discard,
+        Read::Discard => {
+            if std::mem::take(&mut sh.edit.interrupted) {
+                return interrupted(sh);
+            }
+            return Read::Discard;
+        }
+        Read::Exit(n) => return Read::Exit(n),
         _ => {}
     }
     sh.edit.eof_count = 0;
-    let Some(line) = expand_line(sh, &line) else {
+    let Some(line) = expand_line(sh, &line, edited) else {
         return Read::Discard;
     };
     let eof = r == Read::Eof;
     buf.extend_from_slice(&line);
-    if !incomplete(buf) {
+    if !sh.shopt.cmdhist {
+        // Each line is an entry of its own.
+        record(sh, &line);
+        if !incomplete(buf) {
+            sh.edit.command_number += 1;
+        }
+    } else if !incomplete(buf) {
         let text = buf.clone();
         record(sh, &text);
         sh.edit.command_number += 1;
     }
     if eof { Read::Eof } else { Read::Line }
+}
+
+/// After Ctrl-C at the prompt: a `SIGINT` trap runs.
+fn interrupted(sh: &mut Shell) -> Read {
+    let sig = sys::sig::SIGINT;
+    if sh.traps.command(sig).is_some_and(|c| !c.is_empty()) {
+        crate::trap::set_pending(sig);
+        if let Err(Flow::Exit(n)) = sh.run_pending_traps() {
+            return Read::Exit(n);
+        }
+    }
+    Read::Discard
 }
 
 /// `IGNOREEOF`: whether this end of file is ignored.
@@ -327,7 +429,7 @@ struct Screen {
 impl Screen {
     fn draw(&mut self, ed: &Editor, prompt: &[u8]) {
         let (p, b, pos) = ed.view(prompt);
-        let d = display::draw(&p, b, pos, self.width, self.row);
+        let d = display::draw(&p, &b, pos, self.width, self.row);
         let _ = sys::write_all(self.fd_out, &d.out);
         self.row = d.cursor_row;
     }
@@ -351,42 +453,93 @@ fn read_byte(fd: i32) -> Option<u8> {
     }
 }
 
-/// Edits one line on terminal `fd` (in raw mode while `raw` lives).
+/// Waits up to `ms` milliseconds (`None`: for ever) for input on `fd`.
+fn wait_input(fd: i32, ms: Option<u64>) -> bool {
+    let Some(ms) = ms else {
+        return true;
+    };
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let mut p = PollFd {
+        fd,
+        events: 1,
+        revents: 0,
+    };
+    let ts = [(ms / 1000) as usize, ((ms % 1000) * 1_000_000) as usize];
+    // SAFETY: ppoll reads one pollfd and a timeout, and writes `revents`.
+    let r = unsafe {
+        oscall::raw::linux::syscall!(PPOLL, &raw mut p, 1usize, ts.as_ptr(), 0usize, 0usize)
+    };
+    !matches!(r, Ok(0))
+}
+
+fn bell(sh: &Shell) {
+    if sh.edit.editor.vars.string("bell-style") == "audible" {
+        let _ = sys::write_all(2, b"\x07");
+    }
+}
+
+/// Edits one line on terminal `fd` (in raw mode while `raw` lives),
+/// starting with `initial`.
 fn edit_line(
     sh: &mut Shell,
     fd: i32,
     prompt: &[u8],
     line: &mut Vec<u8>,
-    raw: terminal::RawMode,
+    mut raw: Option<terminal::RawMode>,
+    initial: &[u8],
 ) -> Read {
-    let mut ed = std::mem::take(&mut sh.edit.editor);
-    ed.reset(&sh.edit.history.entries);
+    load_inputrc(sh, false);
+    sh.edit.editor.vi_mode = sh.opts.vi;
+    {
+        let hist = &sh.edit.history.entries;
+        let ed = &mut sh.edit.editor;
+        ed.reset(hist);
+        if !initial.is_empty() {
+            ed.preload(initial);
+        }
+    }
     let mut scr = Screen {
         fd_out: 2,
         width: terminal::columns(sh.vars.get(b"COLUMNS")),
         row: 0,
     };
-    scr.draw(&ed, prompt);
+    scr.draw(&sh.edit.editor, prompt);
     let result = loop {
-        let Some(b) = read_byte(fd) else {
-            scr.leave(&ed, prompt, b"");
+        let hist = std::mem::take(&mut sh.edit.history.entries);
+        let ed = &mut sh.edit.editor;
+        let out = if let Some(b) = ed.queued() {
+            Some(ed.feed(b, &hist))
+        } else if ed.is_pending() && !wait_input(fd, ed.keyseq_timeout()) {
+            Some(ed.timeout(&hist))
+        } else {
+            read_byte(fd).map(|b| ed.feed(b, &hist))
+        };
+        sh.edit.history.entries = hist;
+        let Some(out) = out else {
+            let ed = &sh.edit.editor;
+            scr.leave(ed, prompt, b"");
             line.extend_from_slice(&ed.buf);
             break Read::Eof;
         };
-        let out = ed.feed(b, &sh.edit.history.entries);
         match out {
-            Outcome::Nothing => {}
+            Outcome::Nothing | Outcome::Pending => {}
             Outcome::Redraw => {
                 if !input_pending(fd) {
-                    scr.draw(&ed, prompt);
+                    scr.draw(&sh.edit.editor, prompt);
                 }
             }
             Outcome::Bell => {
-                let _ = sys::write_all(2, b"\x07");
-                scr.draw(&ed, prompt);
+                bell(sh);
+                scr.draw(&sh.edit.editor, prompt);
             }
             Outcome::Accept => {
-                scr.leave(&ed, prompt, b"");
+                let ed = &sh.edit.editor;
+                scr.leave(ed, prompt, b"");
                 line.extend_from_slice(&ed.buf);
                 line.push(b'\n');
                 break Read::Line;
@@ -395,44 +548,162 @@ fn edit_line(
                 break Read::Eof;
             }
             Outcome::Interrupt => {
-                scr.leave(&ed, prompt, b"^C");
+                scr.leave(&sh.edit.editor, prompt, b"^C");
                 sh.status = 130;
+                sh.edit.interrupted = true;
                 break Read::Discard;
             }
             Outcome::ClearScreen => {
                 let _ = sys::write_all(2, b"\x1b[H\x1b[2J");
                 scr.row = 0;
-                scr.draw(&ed, prompt);
+                scr.draw(&sh.edit.editor, prompt);
             }
             Outcome::Complete => {
-                let found = complete::complete(sh, &ed.buf, ed.pos, b'\t');
-                match complete::insertion(&found) {
-                    Some(text) => {
-                        let pos = ed.pos;
-                        ed.replace(found.start, pos, &text);
-                        ed.completed();
-                    }
-                    None => {
-                        let _ = sys::write_all(2, b"\x07");
+                let (buf, pos, kind) = {
+                    let ed = &sh.edit.editor;
+                    (ed.buf.clone(), ed.pos, ed.comp_kind)
+                };
+                let found = complete::complete_kind(sh, &buf, pos, b'\t', kind);
+                let vars = &sh.edit.editor.vars;
+                let show_all = vars.on("show-all-if-ambiguous");
+                let show_unmodified = vars.on("show-all-if-unmodified");
+                let vi = sh.edit.editor.mode != keymap::Map::Emacs;
+                // As readline: the common prefix goes in; with several
+                // matches the bell rings (not in vi mode), and the next
+                // Tab lists them only if this one changed nothing.
+                let mut changed = false;
+                if let Some(text) = complete::insertion(&found)
+                    && text[..] != buf[found.start..pos]
+                {
+                    sh.edit.editor.replace(found.start, pos, &text);
+                    changed = true;
+                }
+                if found.matches.is_empty() {
+                    bell(sh);
+                } else if found.matches.len() > 1 {
+                    if show_all || (show_unmodified && !changed) {
+                        scr.leave(&sh.edit.editor, prompt, b"");
+                        list(fd, &complete::display_names(&found), scr.width);
+                    } else if !vi {
+                        bell(sh);
                     }
                 }
-                scr.draw(&ed, prompt);
+                let ed = &mut sh.edit.editor;
+                if changed {
+                    ed.completion_changed();
+                } else {
+                    ed.completed();
+                }
+                if !found.matches.is_empty() {
+                    ed.after_vi_complete();
+                }
+                scr.draw(&sh.edit.editor, prompt);
             }
             Outcome::List => {
-                let found = complete::complete(sh, &ed.buf, ed.pos, b'?');
+                let (buf, pos, kind) = {
+                    let ed = &sh.edit.editor;
+                    (ed.buf.clone(), ed.pos, ed.comp_kind)
+                };
+                let found = complete::complete_kind(sh, &buf, pos, b'?', kind);
                 if found.matches.is_empty() {
-                    let _ = sys::write_all(2, b"\x07");
+                    bell(sh);
                 } else {
-                    scr.leave(&ed, prompt, b"");
+                    scr.leave(&sh.edit.editor, prompt, b"");
                     list(fd, &complete::display_names(&found), scr.width);
                 }
-                scr.draw(&ed, prompt);
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::InsertCompletions => {
+                let (buf, pos) = (sh.edit.editor.buf.clone(), sh.edit.editor.pos);
+                let found = complete::complete(sh, &buf, pos, b'*');
+                match complete::insert_all(&found) {
+                    Some(text) => {
+                        let ed = &mut sh.edit.editor;
+                        ed.replace(found.start, pos, &text);
+                        ed.after_vi_complete();
+                    }
+                    None => bell(sh),
+                }
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::MenuComplete(back) => {
+                if !menu_complete(sh, back) {
+                    bell(sh);
+                }
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::Shell => {
+                scr.leave(&sh.edit.editor, prompt, b"");
+                drop(raw.take());
+                run_bound_command(sh);
+                raw = terminal::RawMode::enter(fd).ok();
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::HistoryExpand(space) => {
+                let buf = sh.edit.editor.buf.clone();
+                let entries = std::mem::take(&mut sh.edit.history.entries);
+                let mut st = sh.edit.hist_exp.clone();
+                let r = history::expand(&buf, &entries, sh.edit.history.base, &mut st);
+                sh.edit.history.entries = entries;
+                let ed = &mut sh.edit.editor;
+                match r {
+                    Ok(Expanded::Changed(l) | Expanded::Print(l)) => {
+                        let len = ed.buf.len();
+                        ed.replace(0, len, &l);
+                    }
+                    Ok(Expanded::Unchanged) => {}
+                    Err(_) if !space => bell(sh),
+                    Err(_) => {}
+                }
+                let ed = &mut sh.edit.editor;
+                if space {
+                    let p = ed.pos;
+                    ed.replace(p, p, b" ");
+                }
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::AliasExpand(with_history) => {
+                if with_history {
+                    let buf = sh.edit.editor.buf.clone();
+                    let entries = std::mem::take(&mut sh.edit.history.entries);
+                    let mut st = sh.edit.hist_exp.clone();
+                    let r = history::expand(&buf, &entries, sh.edit.history.base, &mut st);
+                    sh.edit.history.entries = entries;
+                    if let Ok(Expanded::Changed(l)) = r {
+                        let ed = &mut sh.edit.editor;
+                        let len = ed.buf.len();
+                        ed.replace(0, len, &l);
+                    }
+                }
+                alias_expand_line(sh);
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::TildeExpand => {
+                tilde_expand_word(sh);
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::ReReadInit => {
+                load_inputrc(sh, true);
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::Dump(kind, rc) => {
+                scr.leave(&sh.edit.editor, prompt, b"");
+                let text = crate::builtins_interactive::dump(sh, kind, rc);
+                let _ = sys::write_all(2, &text.replace('\n', "\r\n").into_bytes());
+                scr.draw(&sh.edit.editor, prompt);
+            }
+            Outcome::Version => {
+                scr.leave(&sh.edit.editor, prompt, b"");
+                let _ = sys::write_all(
+                    2,
+                    format!("azsh, version {}\r\n", crate::VERSION).as_bytes(),
+                );
+                scr.draw(&sh.edit.editor, prompt);
             }
             Outcome::EditExternal => {
-                scr.leave(&ed, prompt, b"");
-                drop(raw);
-                let text = ed.buf.clone();
-                sh.edit.editor = ed;
+                scr.leave(&sh.edit.editor, prompt, b"");
+                drop(raw.take());
+                let text = sh.edit.editor.buf.clone();
                 return match edit_in_editor(sh, &text, None) {
                     Some(t) => {
                         let _ = sys::write_all(2, &t);
@@ -447,9 +718,230 @@ fn edit_line(
             }
         }
     };
-    sh.edit.editor = ed;
+    sh.opts.vi = sh.edit.editor.vi_mode;
     drop(raw);
     result
+}
+
+/// Runs the command of a `bind -x` binding, with the line in
+/// `READLINE_LINE` and the cursor in `READLINE_POINT`, and takes back
+/// what it left there.
+fn run_bound_command(sh: &mut Shell) {
+    let cmd = sh.edit.editor.shell_command.clone();
+    let (buf, pos) = (sh.edit.editor.buf.clone(), sh.edit.editor.pos);
+    let _ = sh.vars.set(b"READLINE_LINE", buf);
+    let _ = sh.vars.set(b"READLINE_POINT", pos.to_string().into_bytes());
+    let _ = sh.vars.set(b"READLINE_MARK", b"0".to_vec());
+    let saved = sh.status;
+    let _ = sh.run_source(&cmd);
+    sh.status = saved;
+    let line = sh.vars.get(b"READLINE_LINE").unwrap_or_default().to_vec();
+    let point = sh
+        .vars
+        .get(b"READLINE_POINT")
+        .and_then(|p| std::str::from_utf8(p).ok()?.trim().parse::<usize>().ok())
+        .unwrap_or(line.len());
+    let _ = sh.vars.unset(b"READLINE_LINE");
+    let _ = sh.vars.unset(b"READLINE_POINT");
+    let _ = sh.vars.unset(b"READLINE_MARK");
+    let ed = &mut sh.edit.editor;
+    if line != ed.buf {
+        let len = ed.buf.len();
+        ed.replace(0, len, &line);
+    }
+    let mut p = point.min(ed.buf.len());
+    while p > 0 && p < ed.buf.len() && (ed.buf[p] & 0xc0) == 0x80 {
+        p -= 1;
+    }
+    ed.pos = p;
+}
+
+/// `alias-expand-line`: the command words that are aliases are replaced
+/// by their values.
+fn alias_expand_line(sh: &mut Shell) {
+    let buf = sh.edit.editor.buf.clone();
+    // The first word of the line (and after a separator).
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut at_cmd = true;
+    while i < buf.len() {
+        let c = buf[i];
+        if c.is_ascii_whitespace() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if b";&|(".contains(&c) {
+            out.push(c);
+            at_cmd = true;
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < buf.len() && !buf[i].is_ascii_whitespace() && !b";&|()".contains(&buf[i]) {
+            i += 1;
+        }
+        let word = &buf[s..i];
+        match sh.misc.aliases.get(word) {
+            Some(v) if at_cmd => out.extend_from_slice(v),
+            _ => out.extend_from_slice(word),
+        }
+        at_cmd = false;
+    }
+    if out != buf {
+        let ed = &mut sh.edit.editor;
+        let len = ed.buf.len();
+        ed.replace(0, len, &out);
+    }
+}
+
+/// `tilde-expand`: a `~` or `~user` word at the cursor is expanded.
+fn tilde_expand_word(sh: &mut Shell) {
+    let (buf, pos) = (sh.edit.editor.buf.clone(), sh.edit.editor.pos);
+    let mut s = pos.min(buf.len());
+    while s > 0 && !buf[s - 1].is_ascii_whitespace() {
+        s -= 1;
+    }
+    let mut e = s;
+    while e < buf.len() && !buf[e].is_ascii_whitespace() {
+        e += 1;
+    }
+    let word = &buf[s..e];
+    if !word.starts_with(b"~") {
+        return;
+    }
+    let x = complete::expand_path(sh, word);
+    if x != word {
+        let ed = &mut sh.edit.editor;
+        ed.replace(s, e, &x);
+    }
+}
+
+/// `menu-complete`: replaces the word with the next candidate in turn.
+/// Returns `false` when there is none.
+fn menu_complete(sh: &mut Shell, back: bool) -> bool {
+    let continuing = sh.edit.editor.after_menu() && sh.edit.menu.is_some();
+    if !continuing {
+        let (buf, pos) = (sh.edit.editor.buf.clone(), sh.edit.editor.pos);
+        let found = complete::complete(sh, &buf, pos, b'%');
+        if found.matches.is_empty() {
+            sh.edit.menu = None;
+            return false;
+        }
+        let items: Vec<Vec<u8>> = found
+            .matches
+            .iter()
+            .map(|m| {
+                let one = complete::Found {
+                    matches: vec![m.clone()],
+                    ..found.clone()
+                };
+                complete::insertion(&one).unwrap_or_default()
+            })
+            .collect();
+        sh.edit.menu = Some(Menu {
+            start: found.start,
+            end: pos,
+            items,
+            idx: None,
+            orig: buf[found.start..pos].to_vec(),
+        });
+    }
+    let Some(m) = sh.edit.menu.as_mut() else {
+        return false;
+    };
+    let n = m.items.len();
+    // After the last candidate, the word as typed; then around again.
+    let next = match (m.idx, back) {
+        (None, false) => Some(0),
+        (None, true) => Some(n - 1),
+        (Some(i), false) if i + 1 < n => Some(i + 1),
+        (Some(i), true) if i > 0 => Some(i - 1),
+        _ => None,
+    };
+    m.idx = next;
+    let text = match next {
+        Some(i) => m.items[i].clone(),
+        None => m.orig.clone(),
+    };
+    let (start, end) = (m.start, m.end);
+    m.end = start + text.len();
+    let ed = &mut sh.edit.editor;
+    ed.replace(start, end, &text);
+    ed.menu_completed();
+    true
+}
+
+/// A `menu-complete` in progress.
+#[derive(Clone, Debug, Default)]
+pub struct Menu {
+    start: usize,
+    end: usize,
+    items: Vec<Vec<u8>>,
+    idx: Option<usize>,
+    orig: Vec<u8>,
+}
+
+/// `$INPUTRC`, or `~/.inputrc`, or `/etc/inputrc`.
+pub fn inputrc_path(sh: &Shell) -> Option<Vec<u8>> {
+    if let Some(p) = sh.vars.get(b"INPUTRC").filter(|p| !p.is_empty()) {
+        return Some(complete::expand_path(sh, p));
+    }
+    if let Some(p) = home_file(sh, b".inputrc")
+        && oscall::fs::metadata(&p[..]).is_ok()
+    {
+        return Some(p);
+    }
+    Some(b"/etc/inputrc".to_vec())
+}
+
+/// Reads the inputrc file, the first time a line is edited or `bind`
+/// runs (or again, with `again`).
+pub fn load_inputrc(sh: &mut Shell, again: bool) {
+    if sh.edit.inputrc_done && !again {
+        return;
+    }
+    sh.edit.inputrc_done = true;
+    sh.edit.editor.vi_mode = sh.opts.vi;
+    if let Some(p) = inputrc_path(sh)
+        && let Ok(data) = std::fs::read(os(&p))
+    {
+        let term = sh.vars.get(b"TERM").unwrap_or_default().to_vec();
+        inputrc::parse(&mut sh.edit.editor, &data, &term, &p, 0, |msg| {
+            let _ = sys::write_all(2, format!("readline: {msg}\n").as_bytes());
+        });
+    }
+    sh.opts.vi = sh.edit.editor.vi_mode;
+}
+
+/// `read -e`: reads a line with the line editor from terminal `fd`,
+/// showing `prompt` and starting with `initial`. `Err(130)` after
+/// Ctrl-C; `Ok(None)` at end of file.
+pub fn read_line_edited(
+    sh: &mut Shell,
+    fd: i32,
+    prompt: &[u8],
+    initial: &[u8],
+) -> Result<Option<Vec<u8>>, i32> {
+    let raw = terminal::RawMode::enter(fd).ok();
+    if raw.is_none() {
+        return Ok(None);
+    }
+    // The shell's own line, if any, is kept.
+    let saved = std::mem::take(&mut sh.edit.editor.buf);
+    let saved_pos = sh.edit.editor.pos;
+    let mut line = Vec::new();
+    let r = edit_line(sh, fd, prompt, &mut line, raw, initial);
+    sh.edit.interrupted = false;
+    sh.edit.editor.buf = saved;
+    sh.edit.editor.pos = saved_pos;
+    match r {
+        Read::Line => Ok(Some(line)),
+        Read::Eof if !line.is_empty() => Ok(Some(line)),
+        Read::Eof => Ok(None),
+        Read::Discard => Err(130),
+        Read::Exit(n) => Err(n),
+    }
 }
 
 /// How many completions are shown without asking first
@@ -633,11 +1125,60 @@ pub fn run_startup(sh: &mut Shell, s: &Startup) -> Option<i32> {
 /// What runs when an interactive shell ends: `~/.azsh_logout` for a login
 /// shell, then the history is saved.
 pub fn on_exit(sh: &mut Shell, s: &Startup) {
-    if s.login
-        && s.interactive
-        && let Some(p) = home_file(sh, b".azsh_logout")
-    {
-        let _ = source_if_exists(sh, &p);
+    if s.login && s.interactive {
+        logout(sh);
     }
     save(sh);
+}
+
+/// A non-interactive login shell that ran `exit` sources
+/// `~/.azsh_logout`, as bash does.
+pub fn logout_after_exit(sh: &mut Shell) {
+    if sh.edit.login && !sh.opts.interactive && sh.edit.exit_called {
+        logout(sh);
+    }
+}
+
+/// Sources `~/.azsh_logout` (a login shell is leaving).
+pub fn logout(sh: &mut Shell) {
+    if let Some(p) = home_file(sh, b".azsh_logout") {
+        let _ = source_if_exists(sh, &p);
+    }
+}
+
+/// `$BASH_ENV`, expanded, which a non-interactive shell sources before
+/// its script (not in POSIX mode). Returns the status if it ran `exit`.
+pub fn run_bash_env(sh: &mut Shell) -> Option<i32> {
+    let v = sh.vars.get(b"BASH_ENV")?.to_vec();
+    if v.is_empty() {
+        return None;
+    }
+    let mut src = b"_=\"".to_vec();
+    for &c in &v {
+        if c == b'"' || c == b'\\' {
+            src.push(b'\\');
+        }
+        src.push(c);
+    }
+    src.push(b'"');
+    let path = crate::parser::Parser::parse_all(&src)
+        .ok()
+        .and_then(|prog| {
+            let item = prog.first()?;
+            let crate::ast::Command::Simple(cmd) = item.and_or.first.commands.first()? else {
+                return None;
+            };
+            let crate::ast::AssignValue::Scalar(word) = &cmd.assigns.first()?.value else {
+                return None;
+            };
+            sh.expand_string(word).ok()
+        })
+        .unwrap_or(v);
+    if !oscall::fs::metadata(&path[..]).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    match sh.source_file(&path, None) {
+        Err(Flow::Exit(n)) => Some(n),
+        _ => None,
+    }
 }
