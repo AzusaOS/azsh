@@ -15,6 +15,7 @@ const BRKINT: u32 = 0o2;
 const INPCK: u32 = 0o20;
 const ISTRIP: u32 = 0o40;
 const ICRNL: u32 = 0o400;
+#[cfg(test)]
 const IXON: u32 = 0o2000;
 // c_lflag
 const ISIG: u32 = 0o1;
@@ -62,7 +63,9 @@ pub fn set(fd: i32, t: &Termios) -> sys::Result<()> {
 /// start of the next line).
 pub fn raw(t: &Termios) -> Termios {
     let mut r = *t;
-    r.iflag &= !(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+    // Flow control (`IXON`: C-s, C-q) stays as the terminal has it, as
+    // readline leaves it.
+    r.iflag &= !(BRKINT | ICRNL | INPCK | ISTRIP);
     r.lflag &= !(ECHO | ICANON | IEXTEN | ISIG);
     r.cc[VMIN] = 1;
     r.cc[VTIME] = 0;
@@ -140,7 +143,7 @@ mod tests {
         };
         let r = raw(&t);
         assert_eq!(r.lflag, 0);
-        assert_eq!(r.iflag, 0);
+        assert_eq!(r.iflag, IXON);
         assert_eq!(r.cc[VMIN], 1);
     }
 }

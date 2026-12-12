@@ -156,7 +156,22 @@ fn session(home: &Path, o: &Opts, keys: &[&[u8]]) -> Option<Session> {
     settle(0);
     for k in keys.iter().chain([&&b"\x15exit\r"[..]]) {
         let before = out.lock().unwrap().len();
-        master.write_all(k).unwrap();
+        if let Some(size) = k.strip_prefix(b"\0resize ") {
+            // The terminal changes size: `cols rows`.
+            use oscall::raw::linux::syscall;
+            use std::os::fd::AsRawFd;
+            let t = String::from_utf8_lossy(size).into_owned();
+            let mut it = t.split(' ').map(|n| n.parse::<u16>().unwrap());
+            let ws: [u16; 4] = [it.next().unwrap(), it.next().unwrap(), 0, 0];
+            let ws = [ws[1], ws[0], 0, 0];
+            // SAFETY: TIOCSWINSZ reads one winsize; kill sends a signal.
+            unsafe {
+                let _ = syscall!(IOCTL, master.as_raw_fd(), 0x5414usize, ws.as_ptr());
+                let _ = syscall!(KILL, child.id() as usize, 28usize);
+            }
+        } else {
+            master.write_all(k).unwrap();
+        }
         settle(before);
     }
     // A shell that does not leave is killed (and the test fails).
@@ -530,4 +545,24 @@ fn completion_variables() {
         "{}",
         s.out
     );
+}
+
+/// A change of the terminal's size redraws the line at once, from its
+/// last row, as readline does.
+#[test]
+fn resize_redraws() {
+    let d = scratch("resize");
+    let Some(s) = session(
+        &d,
+        &Opts {
+            cols: 40,
+            ..Opts::default()
+        },
+        &[b"echo abcdef\x01", b"\0resize 10 12", b"X\x05\r"],
+    ) else {
+        return;
+    };
+    let at = s.out.find("\r\x1b[K").expect(&s.out);
+    assert!(s.out[at..].contains("P> echo abcdef"), "{:?}", s.out);
+    assert_eq!(s.history[0], "Xecho abcdef");
 }

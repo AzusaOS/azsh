@@ -479,6 +479,18 @@ struct Screen {
     fd_out: i32,
     width: usize,
     row: usize,
+    /// Last row of the line as last drawn (from its first).
+    end: usize,
+}
+
+/// `SIGWINCH` came while a line was read.
+static WINCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `SIGWINCH`.
+const SIGWINCH: i32 = 28;
+
+extern "C" fn on_winch(_: i32) {
+    WINCH.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 impl Screen {
@@ -499,6 +511,21 @@ impl Screen {
         let d = display::draw_highlighted(&p, &b, pos, self.width, self.row, hl);
         let _ = sys::write_all(self.fd_out, &d.out);
         self.row = d.cursor_row;
+        self.end = d.end_row;
+    }
+
+    /// The terminal changed size: as readline, the line's last row is
+    /// cleared and the line drawn again from there, `width` wide.
+    fn resized(&mut self, ed: &Editor, prompt: &[u8], width: usize) {
+        let mut out = Vec::new();
+        if self.end > self.row {
+            out.extend_from_slice(format!("\x1b[{}B", self.end - self.row).as_bytes());
+        }
+        out.extend_from_slice(b"\r\x1b[K");
+        let _ = sys::write_all(self.fd_out, &out);
+        self.row = 0;
+        self.width = width;
+        self.draw(ed, prompt);
     }
 
     /// Draws the line with the cursor at its end, and moves below it.
@@ -602,7 +629,15 @@ fn edit_line(
         fd_out: 2,
         width: terminal::columns(sh.vars.get(b"COLUMNS")),
         row: 0,
+        end: 0,
     };
+    // A change of the terminal's size redraws the line (unless a trap
+    // takes the signal).
+    let own_winch = sh.traps.command(SIGWINCH).is_none() && !sys::signal_ignored(SIGWINCH);
+    if own_winch {
+        WINCH.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = sys::catch_signal(SIGWINCH, on_winch);
+    }
     // Bracketed paste, as readline: on while the line is read, when the
     // terminal is known.
     let paste = sh.edit.editor.vars.on("enable-bracketed-paste")
@@ -637,7 +672,12 @@ fn edit_line(
                     continue;
                 }
                 crate::jobs::InputWait::Interrupted => {
-                    scr.width = terminal::columns(sh.vars.get(b"COLUMNS"));
+                    let width = terminal::columns(sh.vars.get(b"COLUMNS"));
+                    if WINCH.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        scr.resized(&sh.edit.editor, prompt, width);
+                        continue;
+                    }
+                    scr.width = width;
                     if crate::trap::any_pending() {
                         scr.leave(&sh.edit.editor, prompt, b"");
                         drop(raw.take());
@@ -902,6 +942,9 @@ fn edit_line(
             }
         }
     };
+    if own_winch {
+        let _ = oscall::process::unix::default_signal(SIGWINCH);
+    }
     paste_off(result == Read::Eof && sh.edit.editor.buf.is_empty());
     sh.opts.vi = sh.edit.editor.vi_mode;
     drop(raw);
