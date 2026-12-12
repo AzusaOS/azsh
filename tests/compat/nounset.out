@@ -1,0 +1,4 @@
+default
+count 0
+nounset.sh: line 6: really_unset: unbound variable
+[exit 1]

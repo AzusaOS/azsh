@@ -338,11 +338,14 @@ impl Shell {
         if self.specials.interactive_shell {
             return self.discard(false);
         }
-        Flow::Exit(if self.misc.command_string && !self.is_child {
-            127
-        } else {
-            1
-        })
+        // bash's `-c` quirk: 127, but 1 under `set -e`.
+        Flow::Exit(
+            if self.misc.command_string && !self.is_child && !self.opts.errexit {
+                127
+            } else {
+                1
+            },
+        )
     }
 
     /// An error that abandons the command line, or in POSIX mode ends a
