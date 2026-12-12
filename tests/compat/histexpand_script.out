@@ -1,0 +1,67 @@
+a b c d e
+histexpand_script.sh: line 6: z: unrecognized history modifier
+histexpand_script.sh: line 6: : unrecognized history modifier
+after errors
+echo d
+d
+xwhix.c xwhix.html xwhix.h
+echo xwhix.h
+xwhix.h
+bracket ok
+ok
+a b c d
+echo shopt -q
+shopt -q
+echo -q nosuch 2> /dev/null ; echo a b c d 2> /dev/null
+-q nosuch
+a b c d
+3
+echo $((1+2))
+3
+! ! !
+! \!
+!
+two four
+echo four ; echo four
+x y
+histexpand_script.sh: line 24: 1: unrecognized history modifier
+echo xwhix.h !!
+xwhix.h !!
+!! stays in a here-document
+!-1
+!-1
+    1  set -H
+    2  echo a b c d e
+    3  echo after errors
+    4  echo d
+    5  echo xwhix.c xwhix.html xwhix.h
+    6  echo xwhix.h
+    7  case p in [!A-Z]) echo bracket ok;; esac
+    8  echo ok # !1200
+    9  shopt -q nosuch 2>/dev/null; echo a b c d 2>/dev/null
+   10  echo shopt -q
+   11  echo -q nosuch 2> /dev/null ; echo a b c d 2> /dev/null
+   12  echo $((1+2))
+   13  echo $((1+2))
+   14  echo "$( echo '!' )" "$( echo "!" )" $( echo ! )
+   15  echo '!' "\!"
+   16  (echo !)
+   17  echo !>/dev/null
+   18  echo two four
+   19  echo four ; echo four
+   20  histchars='%^#'
+   21  echo x y
+   22  echo xwhix.h !!
+   23  histchars=
+   24  while read -r l; do echo "$l"; done <<END
+!! stays in a here-document
+END
+
+   25  for f in 1 2; do 	echo !-1; done
+   26  HISTIGNORE='history*'
+   24  for f in 1 2; do 	echo !-1; done
+   25  HISTIGNORE='history*'
+   26  HISTSIZE=3
+y
+    1  echo y
+[exit 0]

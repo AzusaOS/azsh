@@ -681,7 +681,7 @@ const LONG_OPTIONS: &[ShellOption] = &[
         "history",
         0,
         |s| s.edit.history_on,
-        |s, on| s.edit.history_on = on,
+        crate::edit::set_history,
     ),
     (
         "ignoreeof",

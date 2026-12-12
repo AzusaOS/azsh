@@ -108,12 +108,15 @@ fn interactive_errors() {
     .unwrap();
     let (out, status) = run_in(&dir, &["--norc", "-i", "+m"], Stdio::from(input));
     let _ = std::fs::remove_dir_all(&dir);
+    // Each line is shown after its prompt (empty), as bash's readline
+    // does when input is not a terminal.
     assert_eq!(
         out,
-        "azsh: r: readonly variable\nb\nazsh: x: oops\nd\n\
-         azsh: x: parameter null or not set\nf 1\n\
-         azsh: 1/0: division by 0 (error token is \"0\")\n\
-         azsh: foo: command not found\nexit\n"
+        "readonly r=1; r=2; echo a\nazsh: r: readonly variable\necho b\nb\n\
+         echo ${x:?oops}; echo c\nazsh: x: oops\necho d\nd\n\
+         (echo ${x:?}; echo e); echo f $?\nazsh: x: parameter null or not set\nf 1\n\
+         echo $((1/0)); echo g\nazsh: 1/0: division by 0 (error token is \"0\")\n\
+         foo\nazsh: foo: command not found\nexit\n"
     );
     assert_eq!(status, 127);
 }
