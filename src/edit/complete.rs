@@ -781,12 +781,21 @@ fn files(sh: &Shell, word: &[u8], kind: FileKind) -> Vec<Vec<u8>> {
         None => (&word[..0], word),
     };
     let real = expand_path(sh, dir);
+    let hidden = sh.edit.editor.vars.on("match-hidden-files");
     let mut out = Vec::new();
-    for name in read_dir_names(&real) {
-        if !starts(&name, base, ci) || name == b"." || name == b".." {
+    let mut names = read_dir_names(&real);
+    if base.starts_with(b".") {
+        names.push(b".".to_vec());
+        names.push(b"..".to_vec());
+    }
+    for name in names {
+        // As readline: `.` and `..` only for a word that starts with a
+        // dot; other hidden files also for an empty one
+        // (`match-hidden-files`).
+        if !starts(&name, base, ci) || ((name == b"." || name == b"..") && base.is_empty()) {
             continue;
         }
-        if name.starts_with(b".") && !base.starts_with(b".") {
+        if name.starts_with(b".") && base.is_empty() && !hidden {
             continue;
         }
         let mut full = real.clone();
@@ -1348,6 +1357,13 @@ pub struct Found {
     pub ignore_case: bool,
     /// `mark-directories off`: a directory gets no `/`.
     pub nomark_dirs: bool,
+    /// File name matches that are directories (completed alone, they
+    /// get a `/`).
+    pub dirs: Vec<Vec<u8>>,
+    /// Those that are symbolic links to directories, when
+    /// `mark-symlinked-directories` is off: completed, they get neither
+    /// `/` nor space.
+    pub link_dirs: Vec<Vec<u8>>,
 }
 
 fn finish_matches(found: &mut Found, sh: &Shell, nosort: bool) {
@@ -1356,10 +1372,18 @@ fn finish_matches(found: &mut Found, sh: &Shell, nosort: bool) {
     }
     let mut seen = std::collections::HashSet::new();
     found.matches.retain(|m| seen.insert(m.clone()));
+    found.nomark_dirs = !sh.edit.editor.vars.on("mark-directories");
     if found.filenames {
-        for m in &mut found.matches {
-            if !m.ends_with(b"/") && is_dir(&expand_path(sh, m)) {
-                m.push(b'/');
+        let mark_links = sh.edit.editor.vars.on("mark-symlinked-directories");
+        for m in &found.matches {
+            let path = expand_path(sh, m);
+            if !m.ends_with(b"/") && is_dir(&path) {
+                found.dirs.push(m.clone());
+                if !mark_links
+                    && oscall::fs::symlink_metadata(&path[..]).is_ok_and(|md| md.is_symlink())
+                {
+                    found.link_dirs.push(m.clone());
+                }
             }
         }
     }
@@ -1588,6 +1612,16 @@ pub fn complete_kind(sh: &mut Shell, line: &[u8], point: usize, kind: u8, comp_k
             found.noquote = true;
             found.brace = brace;
         }
+        // `glob-complete-word` (a `*` is added), `glob-expand-word` and
+        // `glob-list-expansions`: the word is a pattern.
+        b'g' | b'x' => {
+            let mut pat = word.clone();
+            if comp_kind == b'g' {
+                pat.push(b'*');
+            }
+            found.matches = crate::glob::glob_with(&pat, &sh.glob_opts());
+            found.filenames = true;
+        }
         _ => {
             found.matches = files(sh, &word, FileKind::All);
             found.filenames = true;
@@ -1632,7 +1666,6 @@ pub fn complete(sh: &mut Shell, line: &[u8], point: usize, kind: u8) -> Found {
         quote,
         raw: typed[off..].to_vec(),
         ignore_case: ignore_case(sh),
-        nomark_dirs: !sh.edit.editor.vars.on("mark-directories"),
         ..Found::default()
     };
     let cmd_pos = w.cmd == Some(w.cword) && !w.redirect;
@@ -1794,9 +1827,14 @@ pub fn insertion(found: &Found) -> Option<Vec<u8>> {
         if found.brace {
             out.push(b'}');
         }
-        if text.ends_with(b"/") && found.filenames && found.nomark_dirs {
-            // `mark-directories off`: no `/`, and no space either.
-            out.pop();
+        if found.filenames && found.dirs.contains(&text) {
+            // A directory gets a `/`, and no space; with
+            // `mark-directories off` (or a link to one, completed), not
+            // even the `/`.
+            let link = found.link_dirs.contains(&text) && text != found.word;
+            if !found.nomark_dirs && !link {
+                out.push(b'/');
+            }
         } else if !text.ends_with(b"/") {
             if let Some(q) = q {
                 out.push(q);
@@ -1838,23 +1876,39 @@ fn raw_prefix(raw: &[u8], n: usize) -> (usize, Option<u8>) {
     (i, q)
 }
 
-/// How the candidates are listed: file names by their last component.
-pub fn display_names(found: &Found) -> Vec<Vec<u8>> {
+/// What a listing shows of each candidate (file names by their last
+/// component), and the path to look at for marks and colors.
+pub fn list_entries(sh: &Shell, found: &Found) -> Vec<super::listing::Entry> {
     found
         .matches
         .iter()
         .map(|m| {
             if !found.filenames {
-                return m.clone();
+                return super::listing::Entry {
+                    shown: m.clone(),
+                    path: None,
+                };
             }
-            let trimmed = m.strip_suffix(b"/").unwrap_or(m);
-            let base = match trimmed.iter().rposition(|&c| c == b'/') {
-                Some(p) => &m[p + 1..],
-                None => &m[..],
-            };
-            base.to_vec()
+            let shown = printable_part(m).to_vec();
+            super::listing::Entry {
+                shown,
+                path: Some(expand_path(sh, m)),
+            }
         })
         .collect()
+}
+
+/// readline's `printable_part`: a file name's last component (for
+/// `dir/`, `dir/`).
+pub fn printable_part(m: &[u8]) -> &[u8] {
+    match m.iter().rposition(|&c| c == b'/') {
+        None => m,
+        Some(p) if p + 1 < m.len() => &m[p + 1..],
+        Some(p) => match m[..p].iter().rposition(|&c| c == b'/') {
+            Some(q) => &m[q + 1..],
+            None => m,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1932,8 +1986,10 @@ mod tests {
         f.quote = Some(b'"');
         assert_eq!(insertion(&f).unwrap(), b"\"foo bar\" ");
         f.quote = None;
-        f.matches = v(&["dir/"]);
+        f.matches = v(&["dir"]);
+        f.dirs = v(&["dir"]);
         assert_eq!(insertion(&f).unwrap(), b"dir/");
+        f.dirs.clear();
         f.matches = v(&["fox", "foy"]);
         assert_eq!(insertion(&f), None);
         f.matches = v(&["foox", "fooy"]);
@@ -1968,12 +2024,10 @@ mod tests {
 
     #[test]
     fn display() {
-        let f = Found {
-            matches: v(&["src/a.rs", "src/edit/"]),
-            filenames: true,
-            ..Found::default()
-        };
-        assert_eq!(display_names(&f), v(&["a.rs", "edit/"]));
+        assert_eq!(printable_part(b"src/a.rs"), b"a.rs");
+        assert_eq!(printable_part(b"src/edit/"), b"edit/");
+        assert_eq!(printable_part(b"edit/"), b"edit/");
+        assert_eq!(printable_part(b"plain"), b"plain");
     }
 
     #[test]
@@ -2028,7 +2082,8 @@ mod tests {
         let f = Found {
             word: b"di".to_vec(),
             raw: b"di".to_vec(),
-            matches: v(&["dir/"]),
+            matches: v(&["dir"]),
+            dirs: v(&["dir"]),
             filenames: true,
             nomark_dirs: true,
             ..Found::default()

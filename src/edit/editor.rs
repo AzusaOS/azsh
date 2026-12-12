@@ -1518,6 +1518,23 @@ impl Editor {
                 Outcome::List
             }
             "insert-completions" => Outcome::InsertCompletions,
+            "glob-complete-word" => {
+                self.comp_kind = b'g';
+                now = Last::Tab;
+                if last == Some(Last::Tab) && self.last_func == f {
+                    Outcome::List
+                } else {
+                    Outcome::Complete
+                }
+            }
+            "glob-expand-word" => {
+                self.comp_kind = b'x';
+                Outcome::InsertCompletions
+            }
+            "glob-list-expansions" => {
+                self.comp_kind = b'x';
+                Outcome::List
+            }
             "menu-complete" | "old-menu-complete" | "menu-complete-backward" => {
                 now = Last::Menu;
                 Outcome::MenuComplete((f == "menu-complete-backward") != (count < 0))

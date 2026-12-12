@@ -1,0 +1,310 @@
+//! The line editor on a pseudo-terminal: readline functions, variables
+//! and completion listings, checked against what bash 5.3 does with the
+//! same keys.
+//!
+//! Each session types its keys in chunks, waiting for the output to
+//! settle after each; what is checked is what was run (the history file
+//! written at exit) or text bash also writes, not the timing.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// A scratch directory, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
+    let d = std::env::temp_dir().join(format!("azsh-rl-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    Scratch(d)
+}
+
+/// A pseudo-terminal `cols` wide and `rows` high: (master, slave), or
+/// `None` where there is none.
+fn open_pty(cols: u16, rows: u16) -> Option<(std::fs::File, std::fs::File)> {
+    use oscall::raw::linux::syscall;
+    use std::os::fd::AsRawFd;
+    const TIOCGPTN: usize = 0x8004_5430;
+    const TIOCSPTLCK: usize = 0x4004_5431;
+    const TIOCSWINSZ: usize = 0x5414;
+    let master = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .ok()?;
+    let fd = master.as_raw_fd();
+    let mut unlock: i32 = 0;
+    let mut n: u32 = 0;
+    let ws: [u16; 4] = [rows, cols, 0, 0];
+    // SAFETY: each ioctl reads or writes the one integer (or winsize)
+    // passed.
+    unsafe {
+        syscall!(IOCTL, fd, TIOCSPTLCK, &raw mut unlock).ok()?;
+        syscall!(IOCTL, fd, TIOCGPTN, &raw mut n).ok()?;
+        syscall!(IOCTL, fd, TIOCSWINSZ, ws.as_ptr()).ok()?;
+    }
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/dev/pts/{n}"))
+        .ok()?;
+    Some((master, slave))
+}
+
+/// What a session gave: everything written to the terminal, and the
+/// lines of the history file at exit.
+struct Session {
+    out: String,
+    history: Vec<String>,
+}
+
+/// Options of a session.
+#[derive(Default)]
+struct Opts<'a> {
+    inputrc: &'a str,
+    env: &'a [(&'a str, &'a str)],
+    cols: u16,
+    rows: u16,
+}
+
+/// Runs an interactive azsh in `home/w` on a terminal, typing each of
+/// `keys` once the output has settled, then `exit`.
+fn session(home: &Path, o: &Opts, keys: &[&[u8]]) -> Option<Session> {
+    use std::io::{Read, Write};
+    let (cols, rows) = (
+        if o.cols == 0 { 80 } else { o.cols },
+        if o.rows == 0 { 24 } else { o.rows },
+    );
+    let (mut master, slave) = open_pty(cols, rows)?;
+    let _ = std::fs::create_dir(home.join("w"));
+    let rc = home.join(".inputrc-test");
+    std::fs::write(&rc, o.inputrc).unwrap();
+    let hist = home.join(".hist-test");
+    let _ = std::fs::remove_file(&hist);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_azsh"));
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm")
+        .env("PS1", "P> ")
+        .env("INPUTRC", &rc)
+        .env("HISTFILE", &hist)
+        .envs(o.env.iter().copied())
+        .current_dir(home.join("w"))
+        .args(["-i", "--norc"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    // SAFETY: only system calls run between fork and exec.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            use oscall::raw::linux::syscall;
+            const TIOCSCTTY: usize = 0x540E;
+            let _ = syscall!(SETSID);
+            let _ = syscall!(IOCTL, 0usize, TIOCSCTTY, 0usize);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("start azsh");
+    drop(cmd);
+    let mut reader = master.try_clone().unwrap();
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let t = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    // Waits for some output, then for none for a while.
+    let settle = |before: usize| {
+        let start = Instant::now();
+        let mut last = before;
+        let mut since = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+            let n = out.lock().unwrap().len();
+            if n != last {
+                last = n;
+                since = Instant::now();
+            } else if (n > before && since.elapsed() > Duration::from_millis(120))
+                || since.elapsed() > Duration::from_millis(600)
+            {
+                return;
+            }
+        }
+    };
+    settle(0);
+    for k in keys.iter().chain([&&b"\x15exit\r"[..]]) {
+        let before = out.lock().unwrap().len();
+        master.write_all(k).unwrap();
+        settle(before);
+    }
+    // A shell that does not leave is killed (and the test fails).
+    let start = Instant::now();
+    while child.try_wait().ok().flatten().is_none() {
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(master);
+    let _ = t.join();
+    // (`\r\n` written with the terminal's `onlcr` on is `\r\r\n`.)
+    let text = String::from_utf8_lossy(&out.lock().unwrap()).replace("\r\r\n", "\r\n");
+    let history = std::fs::read_to_string(&hist)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    Some(Session { out: text, history })
+}
+
+/// Files to complete, in `d/w`.
+fn files(d: &Path) {
+    let d = &d.join("w");
+    std::fs::create_dir(d).unwrap();
+    std::fs::create_dir(d.join("dir1")).unwrap();
+    std::fs::create_dir(d.join("dir2")).unwrap();
+    for f in ["foo.c", "foo.h", "bar.c", "sp ace.txt"] {
+        std::fs::write(d.join(f), "").unwrap();
+    }
+    std::os::unix::fs::symlink("dir1", d.join("linkdir")).unwrap();
+}
+
+/// `glob-complete-word` (`M-g`), `glob-expand-word` (`C-x *`),
+/// `glob-list-expansions` (`C-x g`), `insert-completions` (`M-*`).
+#[test]
+fn glob_words() {
+    let d = scratch("glob");
+    files(&d);
+    let Some(s) = session(
+        &d,
+        &Opts::default(),
+        &[
+            b": f*\x1bg\x01#\r",
+            b": b*\x1bg\x01#\r",
+            b": d\x1bg\x01#\r",
+            b": *.c\x18*\x01#\r",
+            b": d*\x18*\x01#\r",
+            b": sp*\x18*\x01#\r",
+            b": nomatch*\x18*\x01#\r",
+            b": d\x1b*\x01#\r",
+            b": d*\x18g",
+            b"\x15\r",
+        ],
+    ) else {
+        return;
+    };
+    assert_eq!(
+        s.history,
+        [
+            "#: foo.",
+            "#: bar.c ",
+            "#: dir",
+            "#: bar.c foo.c ",
+            "#: dir1 dir2 ",
+            "#: sp\\ ace.txt ",
+            "#: nomatch*",
+            "#: dir1 dir2 ",
+            "exit",
+        ],
+        "{}",
+        s.out
+    );
+    // The list shows marks; its columns are as wide as the names
+    // without them.
+    assert!(s.out.contains("\r\ndir1/ dir2/ \r\n"), "{}", s.out);
+}
+
+/// Completion listings: hidden files and `.`/`..`, `mark-directories`,
+/// links to directories, `visible-stats`, colors, the common prefix.
+#[test]
+fn listings() {
+    let d = scratch("listing");
+    files(&d);
+    std::fs::write(d.join("w/.hidden"), "").unwrap();
+    let Some(s) = session(
+        &d,
+        &Opts {
+            cols: 40,
+            ..Opts::default()
+        },
+        &[b": \t\t", b"\x15: .\t\t", b"\x15: linkd\t\x01#\r"],
+    ) else {
+        return;
+    };
+    let want = ".hidden     dir2/       linkdir/\r\nbar.c       foo.c       sp ace.txt\r\n\
+                dir1/       foo.h       \r\n";
+    assert!(s.out.contains(want), "{}", s.out);
+    assert!(
+        s.out.contains("./       ../      .hidden  \r\n"),
+        "{}",
+        s.out
+    );
+    // A link to a directory, completed: neither `/` nor space.
+    assert_eq!(s.history[0], "#: linkdir");
+    let Some(s) = session(
+        &d,
+        &Opts {
+            cols: 40,
+            inputrc: "set colored-stats on\nset colored-completion-prefix on\n\
+                      set visible-stats on\n",
+            env: &[("LS_COLORS", "di=01;34:*.c=33")],
+            ..Opts::default()
+        },
+        &[b": foo.\t\t", b"\x15: \t\t"],
+    ) else {
+        return;
+    };
+    assert!(
+        s.out.contains(
+            "\x1b[01;35mfoo.\x1b[0m\x1b[K\x1b[33mc\x1b[0m\x1b[K  \
+             \x1b[01;35mfoo.\x1b[0m\x1b[Kh\x1b[0m\x1b[K  \r\n"
+        ),
+        "{}",
+        s.out
+    );
+    let want = ".hidden\x1b[0m\x1b[K     \x1b[01;34mdir2\x1b[0m\x1b[K/       \
+                \x1b[01;36mlinkdir\x1b[0m\x1b[K@\r\n\x1b[33mbar.c\x1b[0m\x1b[K       \
+                \x1b[33mfoo.c\x1b[0m\x1b[K       sp ace.txt\x1b[0m\x1b[K\r\n\
+                \x1b[01;34mdir1\x1b[0m\x1b[K/       foo.h\x1b[0m\x1b[K       \r\n";
+    assert!(s.out.contains(want), "{}", s.out);
+    let Some(s) = session(
+        &d,
+        &Opts {
+            cols: 40,
+            inputrc: "set completion-prefix-display-length 2\n\
+                      set completion-query-items 3\n",
+            ..Opts::default()
+        },
+        &[b": foo.\t\t", b"\x15: \t\t", b"n"],
+    ) else {
+        return;
+    };
+    assert!(s.out.contains("\r\n...c  ...h  \r\n"), "{}", s.out);
+    assert!(
+        s.out.contains("Display all 8 possibilities? (y or n)"),
+        "{}",
+        s.out
+    );
+}

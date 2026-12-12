@@ -1026,7 +1026,7 @@ impl Shell {
 
 impl Shell {
     /// The file name generation options from `shopt` and `GLOBIGNORE`.
-    fn glob_opts(&self) -> glob::GlobOpts {
+    pub(crate) fn glob_opts(&self) -> glob::GlobOpts {
         let o = &self.shopt;
         let ignore = self
             .vars

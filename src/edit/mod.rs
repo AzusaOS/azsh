@@ -19,6 +19,7 @@ pub mod editor;
 pub mod history;
 pub mod inputrc;
 pub mod keymap;
+pub mod listing;
 pub mod prompt;
 pub mod terminal;
 
@@ -668,7 +669,7 @@ fn edit_line(
                 } else if found.matches.len() > 1 {
                     if show_all || (show_unmodified && !changed) {
                         scr.leave(&sh.edit.editor, prompt, b"");
-                        list(fd, &complete::display_names(&found), scr.width);
+                        list(sh, fd, &found, scr.width);
                     } else if !vi {
                         bell(sh);
                     }
@@ -694,13 +695,16 @@ fn edit_line(
                     bell(sh);
                 } else {
                     scr.leave(&sh.edit.editor, prompt, b"");
-                    list(fd, &complete::display_names(&found), scr.width);
+                    list(sh, fd, &found, scr.width);
                 }
                 scr.draw(&sh.edit.editor, prompt);
             }
             Outcome::InsertCompletions => {
-                let (buf, pos) = (sh.edit.editor.buf.clone(), sh.edit.editor.pos);
-                let found = complete::complete(sh, &buf, pos, b'*');
+                let (buf, pos, kind) = {
+                    let ed = &sh.edit.editor;
+                    (ed.buf.clone(), ed.pos, ed.comp_kind)
+                };
+                let found = complete::complete_kind(sh, &buf, pos, b'*', kind);
                 match complete::insert_all(&found) {
                     Some(text) => {
                         let ed = &mut sh.edit.editor;
@@ -1029,48 +1033,77 @@ pub fn read_line_edited(
     }
 }
 
-/// How many completions are shown without asking first
-/// (readline's `completion-query-items`).
-const QUERY_ITEMS: usize = 100;
+/// readline's `get_y_or_n`: `Some(true)` for `y`, `Y` or space,
+/// `Some(false)` for `n`, `N` or Delete (and, for the pager, `q`, `Q`),
+/// `None` for Enter (the pager's one more line); Ctrl-G or Ctrl-C (or
+/// end of input) abort, as `n`. Other keys ring the bell.
+fn y_or_n(sh: &Shell, fd: i32, pager: bool) -> Option<bool> {
+    loop {
+        match read_byte(fd) {
+            Some(b'y' | b'Y' | b' ') => return Some(true),
+            Some(b'n' | b'N' | 0x7f) => return Some(false),
+            Some(7 | 3) | None => return Some(false),
+            Some(b'\r' | b'\n') if pager => return None,
+            Some(b'q' | b'Q') if pager => return Some(false),
+            _ => bell(sh),
+        }
+    }
+}
 
-/// Lists completions in columns below the line, asking first when there
-/// are many, and paging with `--More--`.
-fn list(fd: i32, items: &[Vec<u8>], width: usize) {
-    if items.len() >= QUERY_ITEMS {
+/// Lists the candidates of `found` below the line as readline does:
+/// asks first when there are `completion-query-items` or more, and
+/// pages with `--More--` (`page-completions`).
+fn list(sh: &Shell, fd: i32, found: &complete::Found, width: usize) {
+    let vars = &sh.edit.editor.vars;
+    let entries = complete::list_entries(sh, found);
+    let query = vars.number("completion-query-items", 100);
+    if query > 0 && entries.len() as i64 >= query {
         let _ = sys::write_all(
             2,
-            format!("Display all {} possibilities? (y or n)", items.len()).as_bytes(),
+            format!("Display all {} possibilities? (y or n)", entries.len()).as_bytes(),
         );
-        let yes = loop {
-            match read_byte(fd) {
-                Some(b'y' | b'Y' | b' ') => break true,
-                Some(b'n' | b'N' | 0x7f | 3 | 7) | None => break false,
-                _ => {}
-            }
-        };
+        let yes = y_or_n(sh, fd, false) == Some(true);
         let _ = sys::write_all(2, b"\r\n");
         if !yes {
             return;
         }
     }
-    let text = display::columns(items, width);
-    let lines: Vec<&[u8]> = text.split_inclusive(|&c| c == b'\n').collect();
-    let page = terminal::rows().saturating_sub(1).max(1);
+    let lcd = complete::common_prefix(&found.matches);
+    let lcd = if found.filenames {
+        complete::printable_part(&lcd).to_vec()
+    } else {
+        lcd
+    };
+    let o = listing::Opts {
+        width,
+        display_width: vars.number("completion-display-width", -1),
+        horizontal: vars.on("print-completions-horizontally"),
+        mark_dirs: vars.on("mark-directories"),
+        visible_stats: vars.on("visible-stats"),
+        colored_stats: vars.on("colored-stats"),
+        colored_prefix: vars.on("colored-completion-prefix"),
+        prefix_len: vars.number("completion-prefix-display-length", 0),
+        ls_colors: sh.vars.get(b"LS_COLORS").map(<[u8]>::to_vec),
+    };
+    let lines = listing::lines(&entries, &lcd, &o);
+    let page = vars.on("page-completions");
+    let height = terminal::rows();
     let mut shown = 0;
-    let mut until = page;
-    while shown < lines.len() {
-        if shown == until {
+    for (i, l) in lines.iter().enumerate() {
+        let mut text = l.clone();
+        text.extend_from_slice(b"\r\n");
+        let _ = sys::write_all(2, &text);
+        shown += 1;
+        if page && shown >= height.saturating_sub(1) && i + 1 < lines.len() {
             let _ = sys::write_all(2, b"--More--");
-            let k = read_byte(fd);
+            let k = y_or_n(sh, fd, true);
             let _ = sys::write_all(2, b"\r\x1b[K");
             match k {
-                Some(b' ') => until += page,
-                Some(b'\r' | b'\n') => until += 1,
-                _ => return,
+                Some(true) => shown = 0,
+                None => shown -= 1,
+                Some(false) => return,
             }
         }
-        let _ = sys::write_all(2, lines[shown]);
-        shown += 1;
     }
 }
 
