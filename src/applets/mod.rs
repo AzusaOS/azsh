@@ -162,6 +162,25 @@ fn self_as_shell(name: &[u8]) -> Option<Vec<u8>> {
 /// else an applet. Returns its status (127: not found, 126: not
 /// executable).
 fn spawn(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>]) -> i32 {
+    match start(who, argv, env, "") {
+        Started::Child(pid) => wait_child(pid).code(),
+        Started::Done(st) => st.code(),
+    }
+}
+
+/// What [`start`] did.
+enum Started {
+    /// A process runs the command.
+    Child(u32),
+    /// It is over: an applet ran, or the command could not be run
+    /// (exit 127 or 126).
+    Done(sys::WaitStatus),
+}
+
+/// Starts a command with `env` without waiting for it: a program from
+/// the `PATH` of `env`, else an applet (run at once). A failure is
+/// reported as `who: WHAT‘name’: error`.
+fn start(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>], what: &str) -> Started {
     let path = env
         .iter()
         .find_map(|e| e.strip_prefix(b"PATH=").map(<[u8]>::to_vec));
@@ -169,18 +188,22 @@ fn spawn(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>]) -> i32 {
     if found.is_none()
         && let Some(applet) = find(&argv[0])
     {
-        return run_with_env(applet, argv, env.to_vec());
+        return Started::Done(sys::WaitStatus::Exited(run_with_env(
+            applet,
+            argv,
+            env.to_vec(),
+        )));
     }
     let Some(path) = found.or_else(|| self_as_shell(&argv[0])) else {
         err(
             who,
             format!(
-                "{}: {}",
+                "{what}{}: {}",
                 quote(&argv[0]),
                 sys::strerror(sys::Error::from_raw_os_error(2))
             ),
         );
-        return 127;
+        return Started::Done(sys::WaitStatus::Exited(127));
     };
     let nul = |v: &[Vec<u8>]| -> Vec<Vec<u8>> {
         v.iter()
@@ -205,20 +228,45 @@ fn spawn(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>]) -> i32 {
             ] {
                 sys::default_signal(s);
             }
-            let e = sys::execve(&path, &argvz, &envz);
-            err(who, format!("{}: {}", quote(&argv[0]), sys::strerror(e)));
+            let mut e = sys::execve(&path, &argvz, &envz);
+            if e.raw_os_error() == 8 {
+                // ENOEXEC: a script without `#!`, run by sh as execvp does.
+                let mut sh_argv = vec![b"sh\0".to_vec()];
+                let mut p = path.clone();
+                p.push(0);
+                sh_argv.push(p);
+                sh_argv.extend(argvz[1..].iter().cloned());
+                if let Some(sh) = which_in(b"sh", Some(b"/bin:/usr/bin".to_vec()))
+                    .or_else(|| self_as_shell(b"sh"))
+                {
+                    e = sys::execve(&sh, &sh_argv, &envz);
+                }
+            }
+            err(
+                who,
+                format!("{what}{}: {}", quote(&argv[0]), sys::strerror(e)),
+            );
             sys::exit(if e.raw_os_error() == 2 { 127 } else { 126 })
         }
-        Ok(Some(pid)) => loop {
-            match sys::wait(pid as i32, false) {
-                Ok(Some((_, st))) => return st.code(),
-                Ok(None) => {}
-                Err(_) => return 1,
-            }
-        },
+        Ok(Some(pid)) => Started::Child(pid),
         Err(e) => {
             err(who, sys::strerror(e));
-            126
+            Started::Done(sys::WaitStatus::Exited(126))
+        }
+    }
+}
+
+/// Waits for child `pid` to end.
+fn wait_child(pid: u32) -> sys::WaitStatus {
+    loop {
+        match sys::wait(pid as i32, false) {
+            Ok(Some((_, st)))
+                if !matches!(st, sys::WaitStatus::Stopped(_) | sys::WaitStatus::Continued) =>
+            {
+                return st;
+            }
+            Ok(_) => {}
+            Err(_) => return sys::WaitStatus::Exited(1),
         }
     }
 }

@@ -502,3 +502,17 @@ fn tail_follows() {
         "tail: cannot open 'h' for reading: No such file or directory\na\nb\n==> g <==\nx\n\n==> g <==\ny\n",
     );
 }
+
+#[test]
+fn xargs_gnu() {
+    check(
+        "",
+        "(echo a b c | xargs -s 10 echo; echo aaaaaaaaaaaaa | xargs -s 12 echo; echo \"rc=$?\"; echo a | xargs -n 0 echo; echo \"a 'b\" | xargs echo; echo rc=$?; echo a | xargs nosuch; echo rc=$?; echo a b | xargs -n1 false; echo rc=$?) 2>&1",
+        "a b\nc\nxargs: argument line too long\nrc=1\nxargs: value 0 for -n option should be >= 1\nTry 'xargs --help' for more information.\nxargs: unmatched single quote; by default quotes are special to xargs unless you use the -0 option\na\nrc=1\nxargs: failed to run command 'nosuch': No such file or directory\nrc=127\nrc=123\n",
+    );
+    check(
+        "",
+        "(printf \"a b\\nc\\n\" | xargs -t -n1 echo; printf \"a\\n\\n b \\n\" | xargs -I{} echo \"[{}]\"; printf \"a b \\nc\\nd\\n\" | xargs -L1 echo; printf \"x\\nEND\\ny\\n\" | xargs -E END echo; printf \"a:b:c\" | xargs -d: -n1 echo; echo | xargs -r echo x; printf \"a\\0b c\\0\" | xargs -0 -n1 echo; seq 4 | xargs -P 2 -n1 echo | sort) 2>&1",
+        "echo a\na\necho b\nb\necho c\nc\n[a]\n[b ]\na b c\nd\nx\na\nb\nc\na\nb c\n1\n2\n3\n4\n",
+    );
+}
