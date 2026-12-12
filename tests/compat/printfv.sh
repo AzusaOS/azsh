@@ -39,3 +39,8 @@ declare -Z; echo $?
 f() { local -Z; }; f; echo $?
 export -Z; readonly -Z; unset -Z; echo $?
 declare -n u=x; unset u; declare -p u x; echo $?
+printf '[%#q]\n' "it's" '' -1 'a b' '\101' $'\t'
+printf '[%#a][%#.0e][%#.0f][%#g][%#A]\n' 0 1 2 3 1
+printf '[%.Q][%.0Q][%.q][%.0q][%.1Q][%.3Q][%.2q][%#Q]\n' abc abc abc abc ab 'a b c' 'a b' 'a b'
+printf '%- .0E|' 'a\tb' '010' '$v'; echo " [$?]"
+printf '%d|%d|\n' 1 x 2 y

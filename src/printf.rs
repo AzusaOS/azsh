@@ -332,6 +332,8 @@ struct Spec {
     zero: bool,
     width: usize,
     prec: Option<usize>,
+    /// The precision was a `.` alone (no digits).
+    prec_bare: bool,
 }
 
 /// Pads `body` (with its `sign` and `prefix` kept in front of zeros).
@@ -556,7 +558,14 @@ fn fmt_float(spec: &Spec, conv: u8, v: Ld) -> Vec<u8> {
             s
         }
         _ => {
-            let s = hex_float(m, e, spec.prec, upper);
+            let mut s = hex_float(m, e, spec.prec, upper);
+            // `#`: a point even without digits after it.
+            if spec.alt
+                && !s.contains('.')
+                && let Some(k) = s.find(['p', 'P'])
+            {
+                s.insert(k, '.');
+            }
             return pad_num(spec, sign, &s[..2], &s[2..], true);
         }
     };
@@ -645,13 +654,18 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
     format_to(sh, fmt, args, buf, false)
 }
 
-/// Writes an error message.
-fn perr(sh: &Shell, _buf: &mut Vec<u8>, _stream: bool, msg: impl AsRef<str>) {
+/// Writes an error message. With `stream`, the complete lines formatted
+/// so far are written first: bash's standard output is line-buffered.
+fn perr(sh: &Shell, buf: &mut Vec<u8>, stream: bool, msg: impl AsRef<str>) {
+    if stream && let Some(nl) = buf.iter().rposition(|&c| c == b'\n') {
+        let _ = sys::write_all(1, &buf[..=nl]);
+        buf.drain(..=nl);
+    }
     sh.error(msg);
 }
 
-/// [`format`]; with `stream`, the output of each pass over the format is
-/// written out as it ends.
+/// [`format`]; with `stream`, complete lines are written out before an
+/// error message.
 fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, stream: bool) -> i32 {
     let mut ai = 0;
     let mut status = 0;
@@ -777,6 +791,7 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
                     spec.prec = (p >= 0).then_some(p.min(1 << 20) as usize);
                 } else {
                     let mut p = 0usize;
+                    spec.prec_bare = !fmt.get(i).is_some_and(u8::is_ascii_digit);
                     while let Some(d) = fmt.get(i).filter(|d| d.is_ascii_digit()) {
                         p = (p * 10 + usize::from(d - b'0')).min(1 << 20);
                         i += 1;
@@ -843,17 +858,33 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
                     }
                     continue;
                 }
+                // `%#q`: in single quotes, as `${v@Q}`.
                 b'q' => {
                     ai += 1;
-                    pad_str(&spec, &quote(arg.map_or(&[][..], Vec::as_slice)))
+                    let s = arg.map_or(&[][..], Vec::as_slice);
+                    let q = if spec.alt {
+                        crate::params::quote_q(s)
+                    } else {
+                        quote(s)
+                    };
+                    pad_str(&spec, &q)
                 }
                 b'Q' => {
                     ai += 1;
                     let mut s = arg.map_or(&[][..], Vec::as_slice);
-                    if let Some(p) = spec.prec.take() {
+                    // A precision cuts the argument before quoting; bash
+                    // applies a bare `.` to the result (nothing is left).
+                    if !spec.prec_bare
+                        && let Some(p) = spec.prec.take()
+                    {
                         s = &s[..p.min(s.len())];
                     }
-                    pad_str(&spec, &quote(s))
+                    let q = if spec.alt {
+                        crate::params::quote_q(s)
+                    } else {
+                        quote(s)
+                    };
+                    pad_str(&spec, &q)
                 }
                 // `%n` stores nothing here.
                 b'n' => continue,
@@ -944,16 +975,6 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
                 }
             };
             buf.extend_from_slice(&formatted);
-        }
-        // bash writes the output of each pass over the format (errors
-        // come before what their pass prints).
-        if stream && !buf.is_empty() {
-            let r = sys::write_all(1, buf);
-            buf.clear();
-            if let Err(e) = r {
-                sh.error(format!("printf: write error: {}", sys::strerror(e)));
-                return 1;
-            }
         }
         if ai == start_ai || ai >= args.len() {
             break;
