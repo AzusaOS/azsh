@@ -179,6 +179,9 @@ pub struct Var {
     pub lower: bool,
     /// `-u`: assignments are uppercased.
     pub upper: bool,
+    /// `-c`: assignments are capitalized (first character upper, the
+    /// rest lower).
+    pub cap: bool,
     /// `-n`: a reference to the variable named by its value.
     pub nameref: bool,
     /// `-t`: kept for `declare -p`, otherwise ignored.
@@ -186,6 +189,9 @@ pub struct Var {
     /// A special variable (`RANDOM`, `SECONDS`...) whose value the shell
     /// computes; loses its meaning when unset.
     pub dynamic: bool,
+    /// An array declared without a value (`declare -a e`) and not
+    /// assigned since: `declare -p` shows it without `=()`.
+    pub empty_decl: bool,
 }
 
 impl Var {
@@ -217,6 +223,7 @@ impl Var {
             (self.exported, 'x'),
             (self.lower, 'l'),
             (self.upper, 'u'),
+            (self.cap, 'c'),
         ] {
             if on {
                 s.push(c);
@@ -360,6 +367,7 @@ impl Vars {
         if v.readonly {
             return Err(ReadOnly);
         }
+        v.empty_decl = false;
         let value = value.into();
         match &mut v.value {
             Some(Value::Indexed(m)) => {
@@ -378,6 +386,7 @@ impl Vars {
         if v.readonly {
             return Err(ReadOnly);
         }
+        v.empty_decl = false;
         v.value = Some(value);
         Ok(())
     }
@@ -447,6 +456,7 @@ impl Vars {
         if v.readonly {
             return Err(VarError::ReadOnly);
         }
+        v.empty_decl = false;
         let m = match &mut v.value {
             Some(Value::Indexed(m)) => m,
             Some(Value::Assoc(a)) => {
@@ -537,6 +547,7 @@ impl Vars {
         if v.readonly {
             return Err(VarError::ReadOnly);
         }
+        v.empty_decl = false;
         match &mut v.value {
             Some(Value::Assoc(a)) => a.insert(key, value),
             other => {
@@ -666,6 +677,13 @@ impl Vars {
     /// Makes `name` local to the current function. Returns `false` outside
     /// of one. A name already local keeps its value.
     pub fn make_local(&mut self, name: &[u8]) -> bool {
+        self.make_local_with(name, false)
+    }
+
+    /// [`Vars::make_local`]; with `inherit` (`shopt localvar_inherit`)
+    /// the local starts with the value and attributes of what it hides,
+    /// except the nameref attribute.
+    pub fn make_local_with(&mut self, name: &[u8], inherit: bool) -> bool {
         let Some(scope) = self.scopes.last_mut() else {
             return false;
         };
@@ -673,17 +691,47 @@ impl Vars {
             return true;
         }
         let old = self.map.get(name).cloned();
-        scope.insert(name.to_vec(), old);
-        // A local starts unset, but keeps the export flag of what it hides.
-        let exported = self.map.get(name).is_some_and(|v| v.exported);
-        self.map.insert(
-            name.to_vec(),
-            Var {
-                exported,
+        scope.insert(name.to_vec(), old.clone());
+        let new = match old {
+            Some(v) if inherit => Var {
+                readonly: false,
+                nameref: false,
+                ..v
+            },
+            // A local starts unset, but keeps the export flag of what it
+            // hides.
+            old => Var {
+                exported: old.is_some_and(|v| v.exported),
                 ..Var::default()
             },
-        );
+        };
+        self.map.insert(name.to_vec(), new);
         true
+    }
+
+    /// `unset name` with bash's dynamic scoping: a local of the current
+    /// function stays local (and unset), while a local of a calling
+    /// function is removed, which shows the variable it hid, unless
+    /// `localvar_unset` (then it is unset like a local of the current
+    /// function).
+    pub fn unset_scoped(&mut self, name: &[u8], localvar_unset: bool) -> Result<(), ReadOnly> {
+        if self.map.get(name).is_some_and(|v| v.readonly) {
+            return Err(ReadOnly);
+        }
+        let current = self.scopes.len().wrapping_sub(1);
+        let owner = self.scopes.iter().rposition(|s| s.contains_key(name));
+        match owner {
+            Some(i) if i != current && !localvar_unset => {
+                match self.scopes[i].remove(name).flatten() {
+                    Some(v) => self.map.insert(name.to_vec(), v),
+                    None => self.map.remove(name),
+                };
+            }
+            _ => {
+                self.map.remove(name);
+            }
+        }
+        Ok(())
     }
 
     /// Runs `f` on the global `name` (`declare -g`): the value outside

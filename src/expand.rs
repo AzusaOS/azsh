@@ -618,7 +618,8 @@ impl Shell {
                 }
                 let pat = self.expand_pattern(w)?;
                 let prefix = matches!(p.op, ParamOp::TrimPrefix(..));
-                map_pval(val, |v| trim(v, &pat, prefix, *longest).to_vec())
+                let o = self.op_opts(false);
+                map_pval(val, |v| trim(v, &pat, prefix, *longest, o).to_vec())
             }
             ParamOp::Replace(mode, pw, rw) => {
                 if matches!(val, PVal::One(None)) && self.opts.nounset {
@@ -629,7 +630,8 @@ impl Shell {
                     Some(w) => self.replacement(w)?,
                     None => Vec::new(),
                 };
-                map_pval(val, |v| replace(v, &pat, &rep, *mode))
+                let o = self.op_opts(self.shopt.nocasematch);
+                map_pval(val, |v| replace(v, &pat, &rep, *mode, o))
             }
             ParamOp::Case(op, all, w) => {
                 if matches!(val, PVal::One(None)) && self.opts.nounset {
@@ -1046,14 +1048,8 @@ impl Shell {
 
 /// Removes the shortest or longest prefix or suffix of `v` matching `pat`.
 /// Cuts only between characters.
-fn trim<'a>(v: &'a [u8], pat: &[u8], prefix: bool, longest: bool) -> &'a [u8] {
-    let p = glob::Pattern::new(
-        pat,
-        glob::MatchOpts {
-            extglob: true,
-            ..glob::MatchOpts::default()
-        },
-    );
+fn trim<'a>(v: &'a [u8], pat: &[u8], prefix: bool, longest: bool, o: glob::MatchOpts) -> &'a [u8] {
+    let p = glob::Pattern::new(pat, o);
     let (chars, offs) = glob::decode(v);
     if prefix {
         let ends = p.prefix_ends(&chars);
@@ -1076,18 +1072,30 @@ fn trim<'a>(v: &'a [u8], pat: &[u8], prefix: bool, longest: bool) -> &'a [u8] {
 }
 
 /// A pattern of a `${...}` operator, compiled.
-fn op_pattern(pat: &[u8]) -> glob::Pattern {
-    glob::Pattern::new(
-        pat,
+fn op_pattern(pat: &[u8], o: glob::MatchOpts) -> glob::Pattern {
+    glob::Pattern::new(pat, o)
+}
+
+impl Shell {
+    /// How the pattern of a `${...}` operator matches: extglob only with
+    /// `shopt extglob` (the syntax is literal otherwise, as bash).
+    fn op_opts(&self, nocase: bool) -> glob::MatchOpts {
         glob::MatchOpts {
-            extglob: true,
+            extglob: self.shopt.extglob,
+            nocase,
             ..glob::MatchOpts::default()
-        },
-    )
+        }
+    }
 }
 
 /// `${v/pat/rep}` on one value.
-fn replace(v: &[u8], pat: &[u8], rep: &[RepPiece], mode: ReplaceMode) -> Vec<u8> {
+fn replace(
+    v: &[u8],
+    pat: &[u8],
+    rep: &[RepPiece],
+    mode: ReplaceMode,
+    o: glob::MatchOpts,
+) -> Vec<u8> {
     let render = |out: &mut Vec<u8>, m: &[u8]| {
         for p in rep {
             match p {
@@ -1099,7 +1107,7 @@ fn replace(v: &[u8], pat: &[u8], rep: &[RepPiece], mode: ReplaceMode) -> Vec<u8>
     if pat.is_empty() && matches!(mode, ReplaceMode::First | ReplaceMode::All) {
         return v.to_vec();
     }
-    let p = op_pattern(pat);
+    let p = op_pattern(pat, o);
     let mut out = Vec::new();
     match mode {
         ReplaceMode::Prefix | ReplaceMode::Suffix => {
@@ -1170,7 +1178,12 @@ fn char_bounds(v: &[u8]) -> Vec<usize> {
 /// first character unless `all`.
 pub(crate) fn case_map(v: &[u8], op: CaseOp, all: bool, pat: &[u8]) -> Vec<u8> {
     let bounds = char_bounds(v);
-    let p = (!pat.is_empty()).then(|| op_pattern(pat));
+    // As bash, the pattern is always extglob here.
+    let o = glob::MatchOpts {
+        extglob: true,
+        ..glob::MatchOpts::default()
+    };
+    let p = (!pat.is_empty()).then(|| op_pattern(pat, o));
     let mut out = Vec::with_capacity(v.len());
     for (k, w) in bounds.windows(2).enumerate() {
         let ch = &v[w[0]..w[1]];
@@ -1288,13 +1301,19 @@ fn home_of(user: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    const EXT: glob::MatchOpts = glob::MatchOpts {
+        extglob: true,
+        nocase: false,
+        period: false,
+    };
+
     #[test]
     fn trimming() {
-        assert_eq!(trim(b"a.b.c", b"*.", true, false), b"b.c");
-        assert_eq!(trim(b"a.b.c", b"*.", true, true), b"c");
-        assert_eq!(trim(b"a.b.c", b".*", false, false), b"a.b");
-        assert_eq!(trim(b"a.b.c", b".*", false, true), b"a");
-        assert_eq!(trim(b"abc", b"x", true, false), b"abc");
+        assert_eq!(trim(b"a.b.c", b"*.", true, false, EXT), b"b.c");
+        assert_eq!(trim(b"a.b.c", b"*.", true, true, EXT), b"c");
+        assert_eq!(trim(b"a.b.c", b".*", false, false, EXT), b"a.b");
+        assert_eq!(trim(b"a.b.c", b".*", false, true, EXT), b"a");
+        assert_eq!(trim(b"abc", b"x", true, false, EXT), b"abc");
     }
 
     #[test]

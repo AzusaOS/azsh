@@ -828,22 +828,12 @@ pub fn enable(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     Ok(status)
 }
 
-/// The elements of an array variable (or the one of a scalar).
-fn list_of(sh: &Shell, name: &[u8]) -> Vec<Vec<u8>> {
-    use crate::vars::Value;
-    sh.with_value(name, |v| match v {
-        Some(Value::Indexed(m)) => m.values().cloned().collect(),
-        Some(Value::Str(s)) => vec![s.clone()],
-        _ => Vec::new(),
-    })
-}
-
 /// `caller [expr]`: `line file` of the current call, or `line function
 /// file` of frame `expr`.
 pub fn caller(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let funcs = list_of(sh, b"FUNCNAME");
-    let lines = list_of(sh, b"BASH_LINENO");
-    let sources = list_of(sh, b"BASH_SOURCE");
+    let funcs = sh.call_stack(b"FUNCNAME");
+    let lines = sh.call_stack(b"BASH_LINENO");
+    let sources = sh.call_stack(b"BASH_SOURCE");
     if funcs.is_empty() {
         return Ok(1);
     }

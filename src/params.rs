@@ -34,6 +34,8 @@ pub struct Frame {
     pub source: Vec<u8>,
     /// The line it was called from.
     pub line: usize,
+    /// A `source`d file rather than a function call.
+    pub sourced: bool,
 }
 
 /// State behind the special variables.
@@ -67,6 +69,9 @@ pub struct Specials {
     /// when it is the name messages start with (a script, standard
     /// input).
     pub input_name: Option<Vec<u8>>,
+    /// The file each function was defined in (`$BASH_SOURCE` while it
+    /// runs).
+    pub func_source: std::collections::HashMap<Vec<u8>, Vec<u8>>,
 }
 
 impl Default for Specials {
@@ -84,6 +89,7 @@ impl Default for Specials {
             shell_name: b"azsh".to_vec(),
             interactive_shell: false,
             input_name: None,
+            func_source: std::collections::HashMap::new(),
         }
     }
 }
@@ -204,6 +210,8 @@ impl Shell {
             b"GROUPS",
             groups.iter().map(|g| g.to_string().into_bytes()).collect(),
         );
+        // Assignments to `GROUPS` are ignored until it is unset.
+        self.vars.entry(b"GROUPS").dynamic = true;
         let lvl = self
             .vars
             .get(b"SHLVL")
@@ -274,27 +282,15 @@ impl Shell {
                 v.extend(self.misc.dirstack.iter().cloned());
                 list(v)
             }
+            b"GROUPS" => self.vars.var(name).and_then(|v| v.value.clone()),
             b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO" => {
-                if sp.frames.is_empty() {
+                // As bash, `FUNCNAME` exists only while a function runs.
+                if name == b"FUNCNAME" && sp.frames.iter().all(|f| f.sourced) {
                     return None;
                 }
-                let mut v: Vec<Vec<u8>> = Vec::new();
-                for (i, f) in sp.frames.iter().enumerate().rev() {
-                    v.push(match name {
-                        b"FUNCNAME" => f.func.clone(),
-                        b"BASH_SOURCE" => sp
-                            .frames
-                            .get(i + 1)
-                            .map_or_else(|| sp.source.clone(), |n| n.source.clone()),
-                        _ => f.line.to_string().into_bytes(),
-                    });
-                }
-                if !self.opts_command_string() {
-                    v.push(match name {
-                        b"FUNCNAME" => b"main".to_vec(),
-                        b"BASH_SOURCE" => sp.frames[0].source.clone(),
-                        _ => b"0".to_vec(),
-                    });
+                let v = self.call_stack(name);
+                if v.is_empty() {
+                    return None;
                 }
                 list(v)
             }
@@ -302,25 +298,74 @@ impl Shell {
         }
     }
 
-    /// Running `-c`: bash then has no `main` frame.
-    fn opts_command_string(&self) -> bool {
-        self.specials.source.is_empty()
+    /// One of `FUNCNAME`, `BASH_SOURCE`, `BASH_LINENO` as the call stack
+    /// holds it, innermost first, `main` included (a script, not `-c`).
+    pub(crate) fn call_stack(&self, name: &[u8]) -> Vec<Vec<u8>> {
+        let sp = &self.specials;
+        let mut v: Vec<Vec<u8>> = Vec::new();
+        for (i, f) in sp.frames.iter().enumerate().rev() {
+            v.push(match name {
+                b"FUNCNAME" => f.func.clone(),
+                b"BASH_SOURCE" => sp
+                    .frames
+                    .get(i + 1)
+                    .map_or_else(|| sp.source.clone(), |n| n.source.clone()),
+                _ => f.line.to_string().into_bytes(),
+            });
+        }
+        if !self.opts_command_string() {
+            v.push(match name {
+                b"FUNCNAME" => b"main".to_vec(),
+                b"BASH_SOURCE" => sp
+                    .frames
+                    .first()
+                    .map_or_else(|| sp.source.clone(), |f| f.source.clone()),
+                _ => b"0".to_vec(),
+            });
+        }
+        v
     }
 
-    /// Enters a function call (for `$FUNCNAME`...).
+    /// Running `-c`: bash then has no `main` frame.
+    fn opts_command_string(&self) -> bool {
+        self.specials
+            .frames
+            .first()
+            .map_or(&self.specials.source, |f| &f.source)
+            .is_empty()
+    }
+
+    /// Enters a function call (for `$FUNCNAME`...): `$BASH_SOURCE` is
+    /// then the file the function was defined in.
     pub(crate) fn push_frame(&mut self, func: &[u8]) {
         let f = Frame {
             func: func.to_vec(),
             source: self.specials.source.clone(),
             line: self.specials.lineno,
+            sourced: false,
+        };
+        self.specials.frames.push(f);
+        if let Some(src) = self.specials.func_source.get(func) {
+            self.specials.source = src.clone();
+        }
+    }
+
+    /// Enters a `source`d file (a `source` frame, as bash).
+    pub(crate) fn push_source_frame(&mut self, path: &[u8]) {
+        let f = Frame {
+            func: b"source".to_vec(),
+            source: std::mem::replace(&mut self.specials.source, path.to_vec()),
+            line: self.specials.lineno,
+            sourced: true,
         };
         self.specials.frames.push(f);
     }
 
-    /// Leaves a function call.
+    /// Leaves a function call or `source`d file.
     pub(crate) fn pop_frame(&mut self) {
         if let Some(f) = self.specials.frames.pop() {
             self.specials.lineno = f.line;
+            self.specials.source = f.source;
         }
     }
 
@@ -455,9 +500,9 @@ impl Shell {
     ) -> Result<Vec<u8>, Flow> {
         let n = self.vars.resolve(name);
         let n = split_subscript(n).map_or(n, |(b, _)| b);
-        let (integer, lower, upper) = match self.vars.var(n) {
-            Some(v) => (v.integer, v.lower, v.upper),
-            None => (false, false, false),
+        let (integer, lower, upper, cap) = match self.vars.var(n) {
+            Some(v) => (v.integer, v.lower, v.upper, v.cap),
+            None => (false, false, false, false),
         };
         let mut value = if integer {
             let mut v = match self.arith(&value) {
@@ -482,6 +527,9 @@ impl Shell {
             value = crate::expand::case_map(&value, crate::ast::CaseOp::Upper, true, &[]);
         } else if lower {
             value = crate::expand::case_map(&value, crate::ast::CaseOp::Lower, true, &[]);
+        } else if cap {
+            value = crate::expand::case_map(&value, crate::ast::CaseOp::Lower, true, &[]);
+            value = crate::expand::case_map(&value, crate::ast::CaseOp::Upper, false, &[]);
         }
         Ok(value)
     }
@@ -513,6 +561,8 @@ impl Shell {
                     self.specials.seconds_at = now().0;
                     return Ok(());
                 }
+                // Element 0 of these: ignored.
+                b"GROUPS" | b"DIRSTACK" => return Ok(()),
                 _ => {}
             }
         }
@@ -547,6 +597,13 @@ impl Shell {
         if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
             return Err(self.readonly_error(&resolved));
         }
+        if self.is_dynamic(&resolved) && matches!(&resolved[..], b"GROUPS" | b"DIRSTACK") {
+            let i = self.arith_subscript(sub)?;
+            if resolved == b"DIRSTACK" {
+                self.set_dirstack(i, value, append);
+            }
+            return Ok(());
+        }
         if self.is_assoc(name) {
             if sub.is_empty() {
                 return Err(self.var_error(&resolved, VarError::BadSubscript, sub));
@@ -574,6 +631,23 @@ impl Shell {
             .map_err(|e| self.var_error(&resolved, e, sub))
     }
 
+    /// `DIRSTACK[i]=value` (`+=` with `append`): changes entry `i` of
+    /// the directory stack. As bash, entry 0 (the current directory) and
+    /// indices past the end are left alone.
+    fn set_dirstack(&mut self, i: i64, value: Vec<u8>, append: bool) {
+        let len = self.misc.dirstack.len() as i64 + 1;
+        let i = if i < 0 { len + i } else { i };
+        if i >= 1
+            && let Some(slot) = self.misc.dirstack.get_mut(i as usize - 1)
+        {
+            if append {
+                slot.extend_from_slice(&value);
+            } else {
+                *slot = value;
+            }
+        }
+    }
+
     /// Makes `name` an indexed array of `values` (attributes applied).
     pub fn set_array_var(&mut self, name: &[u8], values: Vec<Vec<u8>>) -> Result<(), Flow> {
         let items = values.into_iter().map(|v| (None, v, false)).collect();
@@ -591,6 +665,27 @@ impl Shell {
         let resolved = self.vars.resolve(name).to_vec();
         if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
             return Err(self.readonly_error(&resolved));
+        }
+        if let Some(v) = self.vars.var_mut(&resolved) {
+            v.empty_decl = false;
+        }
+        if self.is_dynamic(&resolved) && matches!(&resolved[..], b"GROUPS" | b"DIRSTACK") {
+            if resolved == b"DIRSTACK" {
+                let mut next = if append {
+                    self.misc.dirstack.len() as i64 + 1
+                } else {
+                    0
+                };
+                for (key, value, app) in items {
+                    let i = match key {
+                        Some(k) => self.arith_subscript(&k)?,
+                        None => next,
+                    };
+                    next = i + 1;
+                    self.set_dirstack(i, value, app);
+                }
+            }
+            return Ok(());
         }
         if self.is_assoc(name) {
             if !append {
@@ -828,7 +923,12 @@ impl Shell {
                 .map_err(|e| self.var_error(&resolved, e, sub));
         }
         let resolved = self.vars.resolve(arg).to_vec();
-        if self.vars.unset(arg).is_err() {
+        let r = if split_subscript(&resolved).is_some() {
+            self.vars.unset(arg)
+        } else {
+            self.vars.unset_scoped(&resolved, self.shopt.localvar_unset)
+        };
+        if r.is_err() {
             self.error(format!(
                 "unset: {}: cannot unset: readonly variable",
                 lossy(&resolved)

@@ -900,6 +900,8 @@ impl Shell {
                     return Ok(2);
                 }
                 self.funcs.insert(name.clone(), body.clone());
+                let src = self.specials.source.clone();
+                self.specials.func_source.insert(name.clone(), src);
                 Ok(0)
             }
             Command::Compound(c, redirs) => {
@@ -1863,8 +1865,7 @@ impl Shell {
             }
         };
         let old_pos = args.map(|a| std::mem::replace(&mut self.positional, a));
-        let old_source = std::mem::replace(&mut self.specials.source, path.to_vec());
-        let old_line = self.specials.lineno;
+        self.push_source_frame(path);
         self.source_depth += 1;
         let old_input = self.specials.input_name.take();
         let r = self.run_source(&src);
@@ -1881,8 +1882,7 @@ impl Shell {
             (r, _) => r,
         };
         self.source_depth -= 1;
-        self.specials.source = old_source;
-        self.specials.lineno = old_line;
+        self.pop_frame();
         if let Some(p) = old_pos {
             self.positional = p;
         }

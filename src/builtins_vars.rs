@@ -42,6 +42,7 @@ struct Attrs {
     integer: Option<bool>,
     lower: Option<bool>,
     upper: Option<bool>,
+    cap: Option<bool>,
     nameref: Option<bool>,
     readonly: Option<bool>,
     exported: Option<bool>,
@@ -56,6 +57,7 @@ impl Attrs {
             && (self.integer != Some(true) || v.integer)
             && (self.lower != Some(true) || v.lower)
             && (self.upper != Some(true) || v.upper)
+            && (self.cap != Some(true) || v.cap)
             && (self.nameref != Some(true) || v.nameref)
             && (self.readonly != Some(true) || v.readonly)
             && (self.exported != Some(true) || v.exported)
@@ -68,6 +70,7 @@ impl Attrs {
             || self.integer.is_some()
             || self.lower.is_some()
             || self.upper.is_some()
+            || self.cap.is_some()
             || self.nameref.is_some()
             || self.readonly.is_some()
             || self.exported.is_some()
@@ -124,6 +127,7 @@ pub fn declare_line(sh: &Shell, name: &[u8], var: &Var) -> Vec<u8> {
     line.extend_from_slice(name);
     match &value {
         None => {}
+        Some(v) if var.empty_decl && v.is_empty() => {}
         Some(Value::Str(s)) => {
             line.push(b'=');
             line.extend_from_slice(&quote_dq(s));
@@ -314,18 +318,9 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
                 (_, b'a') => attrs.indexed = true,
                 (_, b'A') => attrs.assoc = true,
                 (Mode::Declare | Mode::Local, b'i') => attrs.integer = Some(on),
-                (Mode::Declare | Mode::Local, b'l') => {
-                    attrs.lower = Some(on);
-                    if on {
-                        attrs.upper = Some(false);
-                    }
-                }
-                (Mode::Declare | Mode::Local, b'u') => {
-                    attrs.upper = Some(on);
-                    if on {
-                        attrs.lower = Some(false);
-                    }
-                }
+                (Mode::Declare | Mode::Local, b'l') => attrs.lower = Some(on),
+                (Mode::Declare | Mode::Local, b'u') => attrs.upper = Some(on),
+                (Mode::Declare | Mode::Local, b'c') => attrs.cap = Some(on),
                 (Mode::Declare | Mode::Local, b'n') => attrs.nameref = Some(on),
                 (Mode::Declare | Mode::Local, b'r') => attrs.readonly = Some(on),
                 (Mode::Declare | Mode::Local, b'x') => attrs.exported = Some(on),
@@ -338,6 +333,26 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
             }
         }
         i += 1;
+    }
+    // -l, -u and -c exclude each other: one turns the others off; two
+    // or more together are all ignored (as bash).
+    let cases = [&mut attrs.lower, &mut attrs.upper, &mut attrs.cap];
+    match cases.iter().filter(|c| ***c == Some(true)).count() {
+        0 => {}
+        1 => {
+            for c in cases {
+                if c.is_none() {
+                    *c = Some(false);
+                }
+            }
+        }
+        _ => {
+            for c in cases {
+                if *c == Some(true) {
+                    *c = None;
+                }
+            }
+        }
     }
     let args = &a[i..];
     let compound = std::mem::take(&mut sh.specials.compound_args);
@@ -465,7 +480,8 @@ fn declare_one(
         _ => false,
     };
     if make_local && !sh.vars.is_local(name) {
-        sh.vars.make_local(name);
+        let inherit = sh.shopt.localvar_inherit;
+        sh.vars.make_local_with(name, inherit);
     }
     if global && in_func && sh.vars.is_shadowed(name) {
         // `declare -g` under a local of the same name: set the global
@@ -505,6 +521,9 @@ fn declare_one(
     // x=1+1` stores 2.
     {
         let v = sh.vars.entry(&target);
+        if v.value.is_none() && value.is_none() && (attrs.assoc || attrs.indexed) {
+            v.empty_decl = true;
+        }
         if attrs.assoc && !v.is_assoc() {
             if v.is_indexed() && v.value.as_ref().is_some_and(|x| !x.is_empty()) {
                 sh.error(format!(
@@ -536,6 +555,9 @@ fn declare_one(
         }
         if let Some(on) = attrs.upper {
             v.upper = on;
+        }
+        if let Some(on) = attrs.cap {
+            v.cap = on;
         }
         if let Some(on) = attrs.trace {
             v.trace = on;
