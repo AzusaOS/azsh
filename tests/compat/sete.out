@@ -6,6 +6,7 @@ x=subst continues
 subshell +e continues
 subshell status 1
 test || ok
+command substitutions do not inherit set -e
 before failing command
 cleanup ran: 1
 [exit 1]

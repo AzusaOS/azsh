@@ -944,6 +944,11 @@ impl Shell {
             Ok(None) => {
                 self.enter_child();
                 self.trace_level += 1;
+                // `set -e` is not inherited, unless `inherit_errexit` or
+                // POSIX mode says so.
+                if !self.shopt.inherit_errexit && !self.opts.posix {
+                    self.opts.errexit = false;
+                }
                 sys::close(r);
                 let _ = sys::dup2(w, 1);
                 sys::close(w);

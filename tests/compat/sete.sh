@@ -19,6 +19,8 @@ trap cleanup EXIT
 v=1
 case $v in 1) true ;; esac
 [ "$v" = 2 ] || echo "test || ok"
+y=$(false; echo "command substitutions do not inherit set -e")
+echo "$y"
 echo "before failing command"
 false
 echo "not reached"
