@@ -198,6 +198,14 @@ pub struct Shell {
     /// The coprocesses running: once one is reaped, its variables are
     /// unset and its descriptors closed, as in bash.
     pub(crate) coprocs: Vec<Coproc>,
+    /// Somewhere in a command substitution: jobs killed by signals are
+    /// not reported, as in bash.
+    pub(crate) under_comsub: bool,
+    /// Background jobs a signal killed, to report (`line N: pid Killed
+    /// cmd`) when the next command starts, as a script's bash does.
+    pub(crate) killed_reports: Vec<String>,
+    /// A command started: the reports are shown at its line.
+    reports_armed: bool,
     /// The line each function's definition starts on.
     pub(crate) func_lines: HashMap<Vec<u8>, usize>,
     /// `$BASH_SUBSHELL`: how many subshells deep this process is.
@@ -295,6 +303,9 @@ impl Shell {
             in_comsub: false,
             job_notes: Vec::new(),
             coprocs: Vec::new(),
+            under_comsub: false,
+            killed_reports: Vec::new(),
+            reports_armed: false,
             func_lines: HashMap::new(),
             subshell_level: 0,
             subshell_pending: false,
@@ -441,7 +452,18 @@ impl Shell {
                     if self.opts.noexec {
                         continue;
                     }
-                    match self.run_program(&prog) {
+                    // The last command of `-c` may replace the shell.
+                    let ending = kind == TextKind::CommandString
+                        && !self.is_child
+                        && src[parser.offset().min(src.len())..]
+                            .iter()
+                            .all(u8::is_ascii_whitespace);
+                    let r = if ending {
+                        self.run_program_ending(&prog, false)
+                    } else {
+                        self.run_program(&prog)
+                    };
+                    match r {
                         Ok(_) => {}
                         Err(Flow::Discard(hard)) => {
                             let caught = match kind {
@@ -650,6 +672,11 @@ impl Shell {
                 crate::trap::take_pending(sys::sig::SIGINT);
             }
         }
+        // A script hears of background jobs killed as a command starts.
+        if self.traps.depth == 0 && !self.jobs.is_empty() && !self.specials.interactive_shell {
+            self.update_jobs();
+            self.reports_armed = !self.killed_reports.is_empty();
+        }
         self.traps.depth += 1;
         let r = self.run_list(prog);
         self.traps.depth -= 1;
@@ -842,6 +869,9 @@ impl Shell {
         // until the child makes a job of its own or is a `( )` subshell.
         self.jobs_inherited = !self.jobs.is_empty();
         self.in_comsub = false;
+        // The parent's to report.
+        self.killed_reports.clear();
+        self.reports_armed = false;
         if self.opts.interactive {
             self.opts.interactive = false;
         }
@@ -892,6 +922,8 @@ impl Shell {
     }
 
     fn run_multi(&mut self, cmds: &[Command]) -> Exec {
+        // The pipeline's line, for what is said of it.
+        self.set_lineno(cmds.first().map_or(0, command_line));
         if self.shopt.lastpipe && !self.job_control() {
             return self.run_lastpipe(cmds);
         }
@@ -1106,7 +1138,7 @@ impl Shell {
                 self.set_bash_command(&crate::print::command(cmd));
                 self.forget_inherited_jobs();
                 match self.apply_redirects(redirs, false) {
-                    Ok(_) => self.run_program(p),
+                    Ok(_) => self.run_program_ending(p, true),
                     Err(f) => flow_status(f),
                 }
             }
@@ -1149,6 +1181,17 @@ impl Shell {
                 self.func_lines.insert(name.clone(), *line);
                 Ok(0)
             }
+            // A subshell forks first: its redirections are its own, and
+            // the job's text shows them.
+            Command::Compound(c, redirs) if matches!(**c, Compound::Subshell(_)) => {
+                let Compound::Subshell(p) = &**c else {
+                    unreachable!()
+                };
+                self.set_bash_command(&format!("( {} )", crate::print::program(p)));
+                // Reports of the job are at the line it starts on.
+                self.set_lineno(program_line(p));
+                self.run_subshell(p, crate::print::command(cmd), redirs)
+            }
             Command::Compound(c, redirs) => {
                 let saved = match self.apply_redirects(redirs, true) {
                     Ok(s) => s,
@@ -1167,7 +1210,7 @@ impl Shell {
             Compound::Subshell(p) => {
                 let text = format!("( {} )", crate::print::program(p));
                 self.set_bash_command(&text);
-                self.run_subshell(p, text)
+                self.run_subshell(p, text, &[])
             }
             Compound::If {
                 branches,
@@ -1382,8 +1425,9 @@ impl Shell {
         }
     }
 
-    /// Runs `( p )` in a forked child; `text` is the job's command.
-    fn run_subshell(&mut self, p: &Program, text: String) -> Exec {
+    /// Runs `( p )` in a forked child, which applies `redirs`; `text` is
+    /// the job's command.
+    fn run_subshell(&mut self, p: &Program, text: String, redirs: &[Redirect]) -> Exec {
         match self.fork_foreground(|| text) {
             Err(e) => {
                 self.error(format!("fork: {}", sys::strerror(e)));
@@ -1392,7 +1436,14 @@ impl Shell {
             Ok(Some(status)) => Ok(status),
             Ok(None) => {
                 self.forget_inherited_jobs();
-                let status = match self.run_program(p) {
+                if let Err(f) = self.apply_redirects(redirs, false) {
+                    let status = match f {
+                        Flow::Error(n) | Flow::Exit(n) => n,
+                        _ => 1,
+                    };
+                    self.exit_child(status)
+                }
+                let status = match self.run_program_ending(p, true) {
                     Ok(s) => s,
                     Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
                     Err(Flow::Discard(_)) => 1,
@@ -1401,6 +1452,53 @@ impl Shell {
                 self.exit_child(status)
             }
         }
+    }
+
+    /// Runs `prog` in a process that ends after it: its last command, a
+    /// simple one, replaces the process when nothing is left to run after
+    /// it (no trap set), as bash's fork optimization does. `redirs_ok`: the
+    /// command may have redirections (in a subshell; not for `-c`).
+    pub(crate) fn run_program_ending(&mut self, prog: &Program, redirs_ok: bool) -> Exec {
+        let Some((last, rest)) = prog.split_last() else {
+            return self.run_program(prog);
+        };
+        let lone = !last.background
+            && last.and_or.rest.is_empty()
+            && !last.and_or.first.negate
+            && last.and_or.first.commands.len() == 1;
+        // A simple command, or in a subshell a subshell (which then needs
+        // no fork).
+        let simple = match &last.and_or.first.commands[..] {
+            [cmd @ Command::Simple(s)] if lone && (redirs_ok || s.redirects.is_empty()) => cmd,
+            [cmd @ Command::Compound(c, r)]
+                if lone
+                    && self.is_child
+                    && matches!(**c, Compound::Subshell(_))
+                    && (redirs_ok || r.is_empty()) =>
+            {
+                cmd
+            }
+            _ => return self.run_program(prog),
+        };
+        if !rest.is_empty() {
+            self.run_program(&rest.to_vec())?;
+        }
+        let traps_set = self.traps.running > 0
+            || self.traps.err.is_some()
+            || self.traps.sig.iter().any(Option::is_some);
+        if traps_set || self.opts.noexec {
+            return self.run_program(&vec![last.clone()]);
+        }
+        self.run_pending_traps()?;
+        if matches!(simple, Command::Compound(..)) {
+            // A subshell all the same, without the fork.
+            self.subshell_level += 1;
+        }
+        let status = self.run_command_last(simple);
+        self.status = status;
+        // A builtin may have signalled the shell (`kill -INT $$`).
+        self.run_pending_traps()?;
+        Ok(status)
     }
 
     /// Runs a pipeline: for `time`.
@@ -1546,6 +1644,10 @@ impl Shell {
     fn set_lineno(&mut self, line: usize) {
         if line > 0 {
             self.specials.lineno = line;
+        }
+        if self.reports_armed {
+            self.reports_armed = false;
+            self.show_killed_reports();
         }
     }
 
@@ -2487,6 +2589,37 @@ fn defers_errors(cmd: &Command) -> bool {
 }
 
 /// Turns a flow that ends only the current command into its status.
+/// The line `p` starts on, as far as its commands say (0 when unknown).
+fn program_line(p: &Program) -> usize {
+    p.first()
+        .and_then(|i| i.and_or.first.commands.first())
+        .map_or(0, command_line)
+}
+
+/// The line `cmd` starts on (0 when unknown).
+fn command_line(cmd: &Command) -> usize {
+    match cmd {
+        Command::Simple(s) => s.line,
+        Command::FuncDef(_, _, line) => *line,
+        Command::Compound(c, _) => match &**c {
+            Compound::Brace(p) | Compound::Subshell(p) => program_line(p),
+            Compound::If { branches, .. } => branches.first().map_or(0, |(c, _)| program_line(c)),
+            Compound::Loop { cond, .. } => program_line(cond),
+            Compound::For { line, .. }
+            | Compound::Case { line, .. }
+            | Compound::Cond(_, line)
+            | Compound::Arith(_, line)
+            | Compound::ArithFor { line, .. }
+            | Compound::Select { line, .. } => *line,
+            Compound::Time { pipeline, .. } => pipeline
+                .as_ref()
+                .and_then(|pl| pl.commands.first())
+                .map_or(0, command_line),
+            Compound::Coproc { body, .. } => command_line(body),
+        },
+    }
+}
+
 pub fn flow_status(f: Flow) -> Exec {
     match f {
         Flow::Error(n) => Ok(n),

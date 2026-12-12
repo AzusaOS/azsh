@@ -995,3 +995,45 @@ fn kill_stopped_job() {
     line(&mut t, "kill -9 %1");
     t.send("exit\n");
 }
+
+#[test]
+fn jobs_killed_by_signals_reported() {
+    // As bash 5.3 reports them from a script: `line N: pid State  cmd`
+    // (per process) for a signal not trapped, `State  cmd` for SIGTERM or
+    // a trapped one, nothing for SIGINT, SIGPIPE or in `$( )`; background
+    // jobs as the next command starts, or at `wait`.
+    let script = "( kill -USR1 $BASHPID )
+( kill -TERM $BASHPID )
+( kill -USR1 $BASHPID ) | ( kill -USR2 $BASHPID )
+( kill -USR1 $BASHPID ) 2>/dev/null; echo r
+x=$( ( kill -USR1 $BASHPID ) ); echo \"c=$?\"
+trap 'echo t' USR2; ( trap - USR2; kill -USR2 $BASHPID ); trap - USR2
+( kill -PIPE $BASHPID ); echo \"p=$?\"
+( kill -USR1 $BASHPID ) & read -t 0.3 <> <(:); echo next
+echo after
+( kill -KILL $BASHPID ) & wait $!; echo \"w=$?\"";
+    let (o, e, _) = run_args(script, &[]);
+    let mut masked = String::new();
+    let mut digits = String::new();
+    for c in e.chars().chain(std::iter::once('\n')) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        masked.push_str(if digits.len() >= 4 { "PID" } else { &digits });
+        digits.clear();
+        masked.push(c);
+    }
+    let expected = "sh: line 1: PID User defined signal 1      ( kill -USR1 $BASHPID )
+Terminated                 ( kill -TERM $BASHPID )
+sh: line 3: PID User defined signal 1      ( kill -USR1 $BASHPID )
+     PID User defined signal 2      | ( kill -USR2 $BASHPID )
+sh: line 4: PID User defined signal 1      ( kill -USR1 $BASHPID ) 2> /dev/null
+User defined signal 2      ( trap - USR2; kill -USR2 $BASHPID )
+sh: line 9: PID User defined signal 1      ( kill -USR1 $BASHPID )
+sh: line 10: PID Killed                     ( kill -KILL $BASHPID )
+
+";
+    assert_eq!(masked, expected);
+    assert_eq!(o, "r\nc=138\np=141\nnext\nafter\nw=137\n");
+}

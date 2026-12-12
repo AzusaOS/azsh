@@ -417,6 +417,17 @@ pub fn state_text(job: &Job, long: bool) -> String {
     }
 }
 
+/// The state of one process that ended, as a job report shows it.
+fn proc_state_text(ws: WaitStatus) -> String {
+    match ws {
+        WaitStatus::Exited(0) => "Done".into(),
+        WaitStatus::Exited(n) => format!("Exit {n}"),
+        WaitStatus::Signaled(s) => crate::trap::description(s),
+        WaitStatus::Dumped(s) => format!("{} (core dumped)", crate::trap::description(s)),
+        _ => "Done".into(),
+    }
+}
+
 /// Width of the state column of `jobs`.
 const STATE_WIDTH: usize = 27;
 
@@ -799,22 +810,14 @@ impl Shell {
     /// What follows a foreground job that ended: the message for a signal
     /// that killed it, and Ctrl-C handling.
     fn after_foreground(&mut self, job: &Job) {
-        let Some(last) = job.last_wait_status() else {
+        if job.last_wait_status().is_none() {
             return;
-        };
+        }
         let any_int = job
             .procs
             .iter()
             .any(|p| matches!(p.state, ProcState::Done(st) if st.signal() == Some(sig::SIGINT)));
-        if let Some(s) = last.signal()
-            && s != sig::SIGINT
-            && s != sig::SIGPIPE
-        {
-            let mut msg = crate::trap::description(s);
-            if matches!(last, WaitStatus::Dumped(_)) {
-                msg.push_str(" (core dumped)");
-            }
-            msg.push('\n');
+        if let Some(msg) = self.signal_report(job, true) {
             let _ = sys::write_all(2, msg.as_bytes());
         }
         if any_int {
@@ -907,11 +910,25 @@ impl Shell {
     /// Records what `wait4` said of `pid`. A job that stops becomes the
     /// current job, as in bash.
     pub fn record_status(&mut self, pid: u32, st: WaitStatus) -> bool {
+        let was_done = self
+            .jobs
+            .find_pid(pid)
+            .and_then(|id| self.jobs.get(id))
+            .is_some_and(|j| j.state() == JobState::Done);
         if !self.jobs.update(pid, st) {
             return false;
         }
         if !matches!(st, WaitStatus::Stopped(_) | WaitStatus::Continued) {
             self.coproc_ended(pid);
+            if !self.specials.interactive_shell
+                && !was_done
+                && let Some(job) = self.jobs.find_pid(pid).and_then(|id| self.jobs.get(id))
+                && job.background
+                && job.state() == JobState::Done
+                && let Some(r) = self.signal_report(job, false)
+            {
+                self.killed_reports.push(r);
+            }
         }
         if matches!(st, WaitStatus::Stopped(_))
             && let Some(id) = self.jobs.find_pid(pid)
@@ -920,6 +937,65 @@ impl Shell {
             self.jobs.set_current(id);
         }
         true
+    }
+
+    /// What bash says of `job`, which a signal may have killed (`fg`: in
+    /// the foreground): nothing, `Killed<pad>cmd`, or, from a script and
+    /// for a signal not trapped (but `SIGTERM`), `pid Killed<pad>cmd` per
+    /// process (after `name: line N: `, which a background job's report
+    /// gets when shown; see `killed_reports`).
+    pub(crate) fn signal_report(&self, job: &Job, fg: bool) -> Option<String> {
+        let last = job.last_wait_status()?;
+        let s = last.signal()?;
+        if self.under_comsub || s == sig::SIGINT || s == sig::SIGPIPE {
+            return None;
+        }
+        let short = || format!("{:<STATE_WIDTH$}{}\n", state_text(job, false), job.text());
+        if self.specials.interactive_shell {
+            return (fg && self.job_control()).then(short);
+        }
+        let trapped = self.traps.sig[s as usize].is_some();
+        if !trapped && s != sig::SIGTERM {
+            let mut out = String::new();
+            let mut prev = String::new();
+            for (i, p) in job.procs.iter().enumerate() {
+                let st = match p.state {
+                    ProcState::Done(ws) => proc_state_text(ws),
+                    _ => String::new(),
+                };
+                let shown = if i == 0 || st != prev {
+                    st.as_str()
+                } else {
+                    ""
+                };
+                if i == 0 {
+                    out.push_str(&format!("{:>5} {shown:<STATE_WIDTH$}{}\n", p.pid, p.text));
+                } else {
+                    out.push_str(&format!(
+                        "     {:>5} {shown:<STATE_WIDTH$}| {}\n",
+                        p.pid, p.text
+                    ));
+                }
+                prev = st;
+            }
+            if fg {
+                let mut line = self.error_prefix();
+                line.extend_from_slice(out.as_bytes());
+                return Some(String::from_utf8_lossy(&line).into_owned());
+            }
+            return Some(out);
+        }
+        fg.then(short)
+    }
+
+    /// Shows the reports of background jobs killed (see
+    /// `signal_report`), at the current line.
+    pub(crate) fn show_killed_reports(&mut self) {
+        for r in std::mem::take(&mut self.killed_reports) {
+            let mut line = self.error_prefix();
+            line.extend_from_slice(r.as_bytes());
+            let _ = sys::write_all(2, &line);
+        }
     }
 
     /// A coprocess that ended: its descriptors are closed, `NAME` and

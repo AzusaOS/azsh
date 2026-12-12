@@ -424,6 +424,15 @@ impl Shell {
 
 /// `wait [-fn] [-p var] [id...]`
 pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let r = wait_for(sh, a);
+    // Jobs it found killed are reported at its line.
+    if !sh.killed_reports.is_empty() {
+        sh.show_killed_reports();
+    }
+    r
+}
+
+fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut any = false;
     let mut force = false;
     let mut pvar: Option<Vec<u8>> = None;

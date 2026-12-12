@@ -912,6 +912,7 @@ impl Shell {
             Ok(None) => {
                 self.enter_child();
                 self.in_comsub = true;
+                self.under_comsub = true;
                 self.trace_level += 1;
                 // `set -e` is not inherited, unless `inherit_errexit` or
                 // POSIX mode says so.

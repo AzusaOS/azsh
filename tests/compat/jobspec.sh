@@ -15,8 +15,9 @@ kill $p1 $p2 $p3 2>/dev/null; wait
 jobs %1; echo "gone: $?"
 coproc { read -r l; echo "got $l"; }
 echo "fds: ${COPROC[*]}"
+p=$COPROC_PID
 echo hello >&"${COPROC[1]}"; read -r r <&"${COPROC[0]}"; echo "$r"
-wait "$COPROC_PID"; echo "st=$? after: ${COPROC_PID-unset} ${COPROC[*]-unset}"
+wait "$p"; echo "st=$? after: ${COPROC_PID-unset} ${COPROC[*]-unset}"
 coproc A { read -t 1 <> <(:); }; coproc B { read -t 1 <> <(:); }
 echo "A=${A[*]} B=${B[*]}"
 kill "$A_PID" "$B_PID"; wait; echo "A=${A_PID-unset} B=${B_PID-unset}"
