@@ -1,0 +1,13 @@
+LIBS= -lm -lz
+as_val=42
+status=3
+ECHO_N=-n
+#define HAVE_STDIO_H 1
+args: '--prefix=/usr' 'CFLAGS=-O2 -g' 'it'\''s'
+[--prefix=/usr][CFLAGS=-O2 -g][it's]
+S["exec_prefix"]="${prefix}"
+S["prefix"]="/usr"
+S["CFLAGS"]="-O2"
+empty ${1+"$@"} is fine
+skip status kept
+[exit 0]
