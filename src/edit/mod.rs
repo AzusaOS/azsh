@@ -140,8 +140,9 @@ pub fn defaults(sh: &mut Shell) {
 }
 
 /// After the startup files: the inputrc file is read, `HISTFILESIZE`
-/// defaults to `HISTSIZE`, and the history file is read.
-pub fn start(sh: &mut Shell) {
+/// defaults to `HISTSIZE`, and the history file is read (if
+/// `read_history`).
+pub fn start(sh: &mut Shell, read_history: bool) {
     if sh.vars.get(b"HISTFILESIZE").is_none() {
         let v = sh.vars.get(b"HISTSIZE").unwrap_or(b"500").to_vec();
         let _ = sh.vars.set(b"HISTFILESIZE", v);
@@ -149,7 +150,7 @@ pub fn start(sh: &mut Shell) {
     if sh.edit.editing {
         load_inputrc(sh, false);
     }
-    if !sh.edit.history_on {
+    if !sh.edit.history_on || !read_history {
         return;
     }
     if let Some(f) = hist_file(sh)
@@ -248,7 +249,7 @@ pub fn record(sh: &mut Shell, text: &[u8]) {
         history::join_lines(text)
     };
     let f = hist_filter(sh);
-    sh.edit.history.add(&line, &f);
+    sh.edit.history.last_added = sh.edit.history.add(&line, &f);
 }
 
 /// Whether `buf` holds a command that goes on past its end.

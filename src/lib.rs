@@ -76,6 +76,7 @@ options:
   -l, --login   a login shell: read /etc/profile and ~/.azsh_profile or ~/.profile
   --noprofile   read no profile files
   --norc        do not read ~/.azshrc
+  --noediting   do not use the line editor in an interactive shell
   --rcfile FILE read FILE instead of ~/.azshrc
   --posix       interactive shells read $ENV instead of ~/.azshrc
   --system-path keep the host's /bin, /usr/bin... in PATH (no @/bin rewrite)
@@ -108,6 +109,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     let mut stdin_mode = false;
     let mut force_interactive = false;
     let mut keep_path = false;
+    let mut no_editing = false;
     let mut set_opts: Vec<StartOpt> = Vec::new();
     let mut startup = edit::Startup {
         login: arg0.starts_with(b"-"),
@@ -135,6 +137,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             b"--login" => startup.login = true,
             b"--norc" => startup.no_rc = true,
             b"--noprofile" => startup.no_profile = true,
+            b"--noediting" => no_editing = true,
             b"--posix" => startup.posix = true,
             b"--rcfile" | b"--init-file" => {
                 i += 1;
@@ -241,6 +244,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     startup.interactive = force_interactive || (reads_stdin && sys::isatty(0) && sys::isatty(2));
     if startup.interactive {
         edit::defaults(&mut sh);
+        if no_editing {
+            sh.edit.editing = false;
+        }
     }
     sh.edit.login = startup.login;
 
@@ -278,7 +284,8 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             return sh.finish(n);
         }
         if startup.interactive {
-            edit::start(&mut sh);
+            // As bash, `-c` does not read the history file.
+            edit::start(&mut sh, !use_c);
         }
     }
     // A non-interactive shell (not POSIX) sources `$BASH_ENV` first, once

@@ -123,6 +123,9 @@ pub struct CompOpts {
     pub dirnames: bool,
     /// `filenames`
     pub filenames: bool,
+    /// `fullquote`: quote every character that needs it, not only
+    /// those of the completed part.
+    pub fullquote: bool,
     /// `noquote`
     pub noquote: bool,
     /// `nosort`
@@ -138,6 +141,7 @@ const OPT_NAMES: &[&str] = &[
     "default",
     "dirnames",
     "filenames",
+    "fullquote",
     "noquote",
     "nosort",
     "nospace",
@@ -151,6 +155,7 @@ impl CompOpts {
             b"default" => &mut self.default,
             b"dirnames" => &mut self.dirnames,
             b"filenames" => &mut self.filenames,
+            b"fullquote" => &mut self.fullquote,
             b"noquote" => &mut self.noquote,
             b"nosort" => &mut self.nosort,
             b"nospace" => &mut self.nospace,
@@ -207,58 +212,171 @@ pub struct CompSpec {
     /// `-X filterpat`
     pub filter: Option<Vec<u8>>,
     /// `-P prefix`
-    pub prefix: Vec<u8>,
+    pub prefix: Option<Vec<u8>>,
     /// `-S suffix`
-    pub suffix: Vec<u8>,
+    pub suffix: Option<Vec<u8>>,
     /// `-o` options.
     pub opts: CompOpts,
 }
 
-fn sh_quote(s: &[u8]) -> String {
-    let s = String::from_utf8_lossy(s);
-    if !s.is_empty()
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_./=:,+@%".contains(&c))
-    {
-        return s.into_owned();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
+/// `s` in single quotes, as bash's `sh_single_quote`.
+fn single_quote(s: &[u8]) -> String {
+    format!("'{}'", String::from_utf8_lossy(s).replace('\'', "'\\''"))
 }
 
+/// The actions with a one-letter option, in the order `complete -p`
+/// shows them, then the others.
+const PRINT_ORDER: &[Action] = &[
+    Action::Alias,
+    Action::Builtin,
+    Action::Command,
+    Action::Directory,
+    Action::Export,
+    Action::File,
+    Action::Group,
+    Action::Job,
+    Action::Keyword,
+    Action::Service,
+    Action::User,
+    Action::Variable,
+    Action::ArrayVar,
+    Action::Binding,
+    Action::Disabled,
+    Action::Enabled,
+    Action::Function,
+    Action::HelpTopic,
+    Action::Hostname,
+    Action::Running,
+    Action::SetOpt,
+    Action::Shopt,
+    Action::Signal,
+    Action::Stopped,
+];
+
 impl CompSpec {
-    /// The `complete` command that makes this spec, for `complete -p`.
+    /// The `complete` command that makes this spec, for `complete -p`
+    /// (in bash's order: options, actions, then `-G -W -P -S -X -C -F`;
+    /// arguments in single quotes but the function name).
     pub fn print(&self, target: &str) -> String {
         let mut s = String::from("complete");
         for o in self.opts.on() {
             s.push_str(" -o ");
             s.push_str(o);
         }
-        for a in &self.actions {
-            s.push(' ');
-            s.push_str(&a.describe());
+        for a in PRINT_ORDER {
+            if self.actions.contains(a) {
+                s.push(' ');
+                s.push_str(&a.describe());
+            }
         }
         for (flag, v) in [
             ("-G", &self.glob),
             ("-W", &self.wordlist),
-            ("-C", &self.command),
-            ("-F", &self.function),
+            ("-P", &self.prefix),
+            ("-S", &self.suffix),
             ("-X", &self.filter),
+            ("-C", &self.command),
         ] {
             if let Some(v) = v {
-                s.push_str(&format!(" {flag} {}", sh_quote(v)));
+                s.push_str(&format!(" {flag} {}", single_quote(v)));
             }
         }
-        if !self.prefix.is_empty() {
-            s.push_str(&format!(" -P {}", sh_quote(&self.prefix)));
-        }
-        if !self.suffix.is_empty() {
-            s.push_str(&format!(" -S {}", sh_quote(&self.suffix)));
+        if let Some(f) = &self.function {
+            s.push_str(&format!(" -F {}", String::from_utf8_lossy(f)));
         }
         s.push(' ');
         s.push_str(target);
         s
     }
 }
+
+/// The order bash keeps completion specs in: its hash table (FNV-1
+/// hashes, 512 buckets growing fourfold past two entries a bucket, new
+/// entries first in their bucket), which `complete -p` walks.
+#[derive(Clone, Debug, Default)]
+pub struct SpecOrder {
+    buckets: Vec<Vec<(u32, Vec<u8>)>>,
+    count: usize,
+}
+
+/// bash's `hash_string`.
+fn bash_hash(s: &[u8]) -> u32 {
+    let mut i: u32 = 2_166_136_261;
+    for &c in s {
+        i = i
+            .wrapping_add(i << 1)
+            .wrapping_add(i << 4)
+            .wrapping_add(i << 7)
+            .wrapping_add(i << 8)
+            .wrapping_add(i << 24);
+        i ^= u32::from(c);
+    }
+    i
+}
+
+impl SpecOrder {
+    /// Whether the table exists (a spec was ever defined).
+    pub fn created(&self) -> bool {
+        !self.buckets.is_empty()
+    }
+
+    /// Adds `name`, if it is not there.
+    pub fn insert(&mut self, name: &[u8]) {
+        if self.buckets.is_empty() {
+            self.buckets = vec![Vec::new(); 512];
+        }
+        if self.buckets.iter().flatten().any(|(_, n)| n == name) {
+            return;
+        }
+        if self.count >= self.buckets.len() * 2 {
+            let old = std::mem::take(&mut self.buckets);
+            self.buckets = vec![Vec::new(); old.len() * 4];
+            let mask = self.buckets.len() - 1;
+            for (h, n) in old.into_iter().flatten() {
+                self.buckets[h as usize & mask].insert(0, (h, n));
+            }
+        }
+        let h = bash_hash(name);
+        let mask = self.buckets.len() - 1;
+        self.buckets[h as usize & mask].insert(0, (h, name.to_vec()));
+        self.count += 1;
+    }
+
+    /// Removes `name`.
+    pub fn remove(&mut self, name: &[u8]) {
+        for b in &mut self.buckets {
+            if let Some(i) = b.iter().position(|(_, n)| n == name) {
+                b.remove(i);
+                self.count -= 1;
+                return;
+            }
+        }
+    }
+
+    /// Removes every name (the table stays).
+    pub fn clear(&mut self) {
+        for b in &mut self.buckets {
+            b.clear();
+        }
+        self.count = 0;
+    }
+
+    /// The names, in the table's order.
+    pub fn names(&self) -> Vec<Vec<u8>> {
+        self.buckets
+            .iter()
+            .flatten()
+            .map(|(_, n)| n.clone())
+            .collect()
+    }
+}
+
+/// The names bash files the `-D`, `-E` and `-I` specs under.
+pub const DEFAULT_KEY: &[u8] = b"_DefaultCmD_";
+/// See [`DEFAULT_KEY`].
+pub const EMPTY_KEY: &[u8] = b"_EmptycmD_";
+/// See [`DEFAULT_KEY`].
+pub const INITIAL_KEY: &[u8] = b"_InitialWorD_";
 
 /// How long an apkg listing is reused.
 const APKG_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -280,6 +398,8 @@ pub struct CompState {
     /// Options of the completion being computed (`compopt` without a
     /// name changes them).
     pub current: Option<CompOpts>,
+    /// The order of the specs, `-D`/`-E`/`-I` included.
+    pub order: SpecOrder,
     /// apkg listings: for a `@/` directory, when it was asked, the typed
     /// start it was asked for, and the names.
     apkg_cache: HashMap<Vec<u8>, ApkgListing>,
@@ -910,10 +1030,11 @@ fn action(sh: &mut Shell, a: Action, word: &[u8]) -> Vec<Vec<u8>> {
             .vars
             .iter()
             .filter(|(_, v)| {
-                matches!(
-                    v.value,
-                    Some(crate::vars::Value::Indexed(_) | crate::vars::Value::Assoc(_))
-                )
+                !v.empty_decl
+                    && matches!(
+                        v.value,
+                        Some(crate::vars::Value::Indexed(_) | crate::vars::Value::Assoc(_))
+                    )
             })
             .map(|(k, _)| k.clone())
             .collect(),
@@ -949,10 +1070,16 @@ fn action(sh: &mut Shell, a: Action, word: &[u8]) -> Vec<Vec<u8>> {
         Action::Export => sh
             .vars
             .iter()
-            .filter(|(_, v)| v.exported)
+            .filter(|(_, v)| v.exported && v.value.is_some() && !v.empty_decl)
             .map(|(k, _)| k.clone())
             .collect(),
-        Action::Variable => sh.vars.iter().map(|(k, _)| k.clone()).collect(),
+        // As bash: not the variables declared without a value.
+        Action::Variable => sh
+            .vars
+            .iter()
+            .filter(|(_, v)| v.value.is_some() && !v.empty_decl)
+            .map(|(k, _)| k.clone())
+            .collect(),
         Action::Function => sh.funcs.keys().cloned().collect(),
         Action::User => lines_field("/etc/passwd", 0),
         Action::Group => lines_field("/etc/group", 0),
@@ -1117,10 +1244,7 @@ fn run_command(sh: &mut Shell, c: &[u8], cx: &Context) -> Vec<Vec<u8>> {
     let mut src = c.to_vec();
     for a in [&cx.cmd, &cx.word, &cx.prev] {
         src.push(b' ');
-        src.extend_from_slice(sh_quote(a).as_bytes());
-        if a.is_empty() {
-            src.extend_from_slice(b"''");
-        }
+        src.extend_from_slice(single_quote(a).as_bytes());
     }
     let Ok(prog) = crate::parser::Parser::parse_all(&src) else {
         return Vec::new();
@@ -1182,11 +1306,11 @@ pub fn generate(sh: &mut Shell, spec: &CompSpec, cx: &Context) -> (Vec<Vec<u8>>,
         }
         out.retain(|w| crate::glob::matches(&p, w) == neg);
     }
-    if !spec.prefix.is_empty() || !spec.suffix.is_empty() {
+    if spec.prefix.is_some() || spec.suffix.is_some() {
         for w in &mut out {
-            let mut n = spec.prefix.clone();
+            let mut n = spec.prefix.clone().unwrap_or_default();
             n.extend_from_slice(w);
-            n.extend_from_slice(&spec.suffix);
+            n.extend_from_slice(spec.suffix.as_deref().unwrap_or_default());
             *w = n;
         }
     }

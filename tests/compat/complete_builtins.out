@@ -1,0 +1,59 @@
+r on no table: 0
+complete -o nospace -a -A function -G '*.c' -W 'a b' -P 'pre' -S 'suf' -X '!*.x' -C 'my cmd' -F fn foo
+complete -o nospace -a -A function -G '*.c' -W 'a b' -P 'pre' -S 'suf' -X '!*.x' -C 'my cmd' -F fn foo
+complete -C 'ls' bar
+complete -W 'w' -I
+complete -o bashdefault -o default -o dirnames -o filenames -o fullquote -o noquote -o nosort -o nospace -o plusdirs -a -b -c -d -e -f -g -j -k -s -u -v -A arrayvar -A binding -A disabled -A enabled -A function -A helptopic -A hostname -A running -A setopt -A shopt -A signal -A stopped all
+complete -F f 'x*'
+complete -F f -D
+complete -W 'it'\''s' -P '' y
+complete -F f 'a b'
+complete -E
+complete_builtins.sh: line 15: complete: a: no completion specification
+complete_builtins.sh: line 15: complete: nosuch: no completion specification
+r: 1
+complete_builtins.sh: line 16: complete: nosuch: no completion specification
+p: 1
+compopt +o bashdefault +o default +o dirnames +o filenames +o fullquote +o noquote +o nosort -o nospace +o plusdirs 'a b'
+compopt +o bashdefault +o default +o dirnames +o filenames +o fullquote +o noquote +o nosort +o nospace +o plusdirs -D
+compopt -D: 0
+complete -o default -D
+complete -E
+after -r: 0
+complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]
+no name: 2
+complete_builtins.sh: line 22: complete: -z: invalid option
+complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]
+2
+complete_builtins.sh: line 23: complete: -A: option requires an argument
+complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]
+2
+complete_builtins.sh: line 24: complete: bad: invalid option name
+2
+complete_builtins.sh: line 25: compgen: bogus: invalid action name
+2
+complete_builtins.sh: line 26: compgen: -p: invalid option
+compgen: usage: compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]
+2
+complete_builtins.sh: line 27: compgen: -o: option requires an argument
+compgen: usage: compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]
+2
+complete_builtins.sh: line 28: compopt: -a: invalid option
+compopt: usage: compopt [-o|+o option] [-DEI] [name ...]
+2
+complete_builtins.sh: line 29: compopt: -o: option requires an argument
+compopt: usage: compopt [-o|+o option] [-DEI] [name ...]
+2
+complete_builtins.sh: line 30: compopt: not currently executing completion function
+1
+declare -a arr=([0]="x" [1]="y")
+complete_builtins.sh: line 32: compgen: `1x': not a valid identifier
+2
+ll
+lx
+arr2q
+vq
+arr2q
+arr2q
+vq
+[exit 0]

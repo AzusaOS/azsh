@@ -24,6 +24,9 @@ pub struct History {
     /// Entries not saved yet were dropped (`HISTSIZE`): saving rewrites
     /// the file rather than appending.
     pub stifled: bool,
+    /// The line being run was added to the list (it is the newest
+    /// entry): `history -s` and `fc` take its place.
+    pub last_added: bool,
 }
 
 impl Default for History {
@@ -35,6 +38,7 @@ impl Default for History {
             times: Vec::new(),
             file_lines: 0,
             stifled: false,
+            last_added: false,
         }
     }
 }

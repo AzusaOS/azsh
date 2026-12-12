@@ -14,10 +14,6 @@ fn out(s: &[u8]) -> i32 {
     }
 }
 
-fn err(msg: String) {
-    let _ = sys::write_all(2, format!("azsh: {msg}\n").as_bytes());
-}
-
 fn os(p: &[u8]) -> &std::ffi::OsStr {
     <std::ffi::OsStr as crate::shell::FromBytesCompat>::from_bytes_compat(p)
 }
@@ -25,6 +21,10 @@ fn os(p: &[u8]) -> &std::ffi::OsStr {
 fn parse_i64(s: &[u8]) -> Option<i64> {
     std::str::from_utf8(s).ok()?.parse().ok()
 }
+
+const HISTORY_USAGE: &str = "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]";
+const FC_USAGE: &str =
+    "fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]";
 
 // ---- history ------------------------------------------------------------------
 
@@ -40,7 +40,7 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             i += 1;
             break;
         }
-        if arg.len() < 2 || arg[0] != b'-' || parse_i64(arg).is_some() {
+        if arg.len() < 2 || arg[0] != b'-' {
             break;
         }
         for &c in &arg[1..] {
@@ -52,15 +52,14 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                         Some(v) => delete = Some(v.clone()),
                         None => {
                             sh.error("history: -d: option requires an argument");
+                            crate::builtins::usage(HISTORY_USAGE);
                             return Ok(2);
                         }
                     }
                 }
                 _ => {
                     sh.error(format!("history: -{}: invalid option", c as char));
-                    crate::builtins::usage(
-                        "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]",
-                    );
+                    crate::builtins::usage(HISTORY_USAGE);
                     return Ok(2);
                 }
             }
@@ -68,13 +67,32 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         i += 1;
     }
     let rest = &a[i.min(a.len())..];
+    if flags.iter().filter(|f| b"anrw".contains(f)).count() > 1 {
+        sh.error("history: cannot use more than one of -anrw");
+        return Ok(1);
+    }
     let h = &mut sh.edit.history;
     if flags.contains(&b'c') {
         h.clear();
-        return Ok(0);
+        h.last_added = false;
+        if !flags.contains(&b's') {
+            return Ok(0);
+        }
     }
     if let Some(d) = delete {
         return Ok(history_delete(sh, &d));
+    }
+    if flags.contains(&b's') {
+        // The `history -s` line itself is replaced.
+        let h = &mut sh.edit.history;
+        if std::mem::take(&mut h.last_added) {
+            h.pop();
+        }
+        let line = rest.join(&b' ');
+        if !line.is_empty() {
+            h.push(line, crate::tz::now());
+        }
+        return Ok(0);
     }
     if flags.contains(&b'p') {
         let mut st = sh.edit.hist_exp.clone();
@@ -89,25 +107,14 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     out(&l);
                     out(b"\n");
                 }
-                Err(e) => {
-                    sh.error(format!("history: {e}"));
+                Err(_) => {
+                    sh.error(format!("history: {}: history expansion failed", lossy(arg)));
                     status = 1;
                 }
             }
         }
         sh.edit.hist_exp = st;
         return Ok(status);
-    }
-    if flags.contains(&b's') {
-        // The `history -s` line itself is replaced.
-        if sh.edit.history_on {
-            sh.edit.history.pop();
-        }
-        let line = rest.join(&b' ');
-        if !line.is_empty() {
-            sh.edit.history.push(line, crate::tz::now());
-        }
-        return Ok(0);
     }
     if let Some(&f) = flags.iter().find(|f| b"anrw".contains(f)) {
         let file = match rest.first() {
@@ -147,18 +154,21 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             },
             _ => Ok(()),
         };
+        // As bash: no message; a failed `-a` is not even an error.
         return Ok(match r {
             Ok(()) => 0,
-            Err(e) => {
-                sh.error(format!("history: {}: {e}", lossy(&file)));
-                1
-            }
+            Err(_) if f == b'a' => 0,
+            Err(_) => 1,
         });
+    }
+    if rest.len() > 1 {
+        sh.error("history: too many arguments");
+        return Ok(1);
     }
     let h = &sh.edit.history;
     let count = match rest.first() {
         Some(n) => match parse_i64(n) {
-            Some(n) if n >= 0 => n as usize,
+            Some(n) => n.unsigned_abs() as usize,
             _ => {
                 sh.error(format!("history: {}: numeric argument required", lossy(n)));
                 return Ok(2);
@@ -190,62 +200,122 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 fn history_delete(sh: &mut Shell, spec: &[u8]) -> i32 {
     let h = &mut sh.edit.history;
     let len = h.entries.len() as i64;
-    let to_index = |n: i64| -> Option<usize> {
-        if n < 0 {
-            let i = len + n;
-            (i >= 0).then_some(i as usize)
+    let base = h.base as i64;
+    let erange = |sh: &Shell, s: &[u8]| {
+        sh.error(format!(
+            "history: {}: history position out of range",
+            lossy(s)
+        ));
+        1
+    };
+    // An index from an operand, as bash: a negative one counts from the
+    // end (and must stay at or above the base).
+    let to_index = |s: &[u8], n: i64| -> Option<i64> {
+        let i = if s.starts_with(b"-") && n < 0 {
+            n + len
+        } else if n > 0 {
+            n - base
         } else {
-            h.index(n as usize)
-        }
+            n
+        };
+        (0..len).contains(&i).then_some(i)
     };
-    // `start-end` ranges.
-    let (lo, hi) = match spec[1..].iter().position(|&c| c == b'-') {
-        Some(p) => {
-            let (a, b) = spec.split_at(p + 1);
-            (parse_i64(a), parse_i64(&b[1..]))
-        }
-        None => {
-            let n = parse_i64(spec);
-            (n, n)
-        }
-    };
-    let range = match (lo.and_then(to_index), hi.and_then(to_index)) {
-        (Some(a), Some(b)) if a <= b => a..=b,
-        _ => {
-            sh.error(format!(
-                "history: {}: history position out of range",
-                lossy(spec)
-            ));
+    let dash = spec.iter().skip(1).position(|&c| c == b'-').map(|p| p + 1);
+    if let Some(p) = dash {
+        let (a, b) = (&spec[..p], &spec[p + 1..]);
+        let (Some(lo), Some(hi)) = (parse_i64(a), parse_i64(b)) else {
+            return erange(sh, spec);
+        };
+        let Some(lo) = to_index(a, lo) else {
+            return erange(sh, a);
+        };
+        let Some(hi) = to_index(b, hi) else {
+            return erange(sh, b);
+        };
+        if lo > hi {
             return 1;
         }
-    };
-    for k in range.rev() {
-        h.delete(k);
+        let h = &mut sh.edit.history;
+        for k in (lo..=hi).rev() {
+            h.delete(k as usize);
+        }
+        return 0;
     }
-    0
+    let Some(n) = parse_i64(spec) else {
+        sh.error(format!("history: {}: invalid number", lossy(spec)));
+        return 1;
+    };
+    let idx = if spec.starts_with(b"-") && n < 0 {
+        let i = len + n;
+        (i >= 0).then_some(i)
+    } else {
+        (n >= base && n < base + len).then_some(n - base)
+    };
+    match idx {
+        Some(i) => {
+            sh.edit.history.delete(i as usize);
+            0
+        }
+        None => erange(sh, spec),
+    }
 }
 
 // ---- fc -------------------------------------------------------------------------
 
-/// Finds the history entry a `fc` operand names: a number, a negative
-/// offset, or the start of a command.
-fn fc_find(h: &history::History, spec: &[u8], skip_last: bool) -> Option<usize> {
-    let len = h.entries.len() - usize::from(skip_last && !h.entries.is_empty());
-    if len == 0 {
-        return None;
+/// What a `fc` operand names, as bash's `fc_gethnum`: a history
+/// number, an offset from the end, or the start of a command. `last` is
+/// the newest entry before the `fc` command; out of range, a number is
+/// the oldest entry for the `first` operand and the newest for the
+/// other. `Err(true)` when no command starts so; `Err(false)` when out
+/// of range.
+fn fc_find(
+    h: &history::History,
+    spec: &[u8],
+    last: Option<usize>,
+    first: bool,
+    listing: bool,
+) -> Result<usize, bool> {
+    let Some(last) = last else {
+        return Err(false);
+    };
+    let (neg, digits) = match spec.strip_prefix(b"-") {
+        Some(r) => (true, r),
+        None => (false, spec),
+    };
+    if digits.first().is_some_and(u8::is_ascii_digit) {
+        let lead: Vec<u8> = digits
+            .iter()
+            .copied()
+            .take_while(u8::is_ascii_digit)
+            .collect();
+        let n = parse_i64(&lead).unwrap_or(i64::MAX / 2);
+        let n = if neg { -n } else { n };
+        let last_i = last as i64;
+        return if n < 0 {
+            Ok((n + last_i + 1).max(0) as usize)
+        } else if n == 0 {
+            if !neg {
+                Ok(last)
+            } else if listing && last + 1 < h.entries.len() {
+                Ok(last + 1)
+            } else if listing {
+                Ok(last)
+            } else {
+                Err(false)
+            }
+        } else {
+            let n = n - h.base as i64;
+            if n < 0 || n >= last_i {
+                Ok(if first { 0 } else { last })
+            } else {
+                Ok(n as usize)
+            }
+        };
     }
-    if let Some(n) = parse_i64(spec) {
-        if n < 0 {
-            return Some(len.saturating_sub(n.unsigned_abs() as usize));
-        }
-        let n = n as usize;
-        return Some(match h.index(n) {
-            Some(i) => i.min(len - 1),
-            None if n < h.base => 0,
-            None => len - 1,
-        });
-    }
-    (0..len).rev().find(|&i| h.entries[i].starts_with(spec))
+    (0..=last)
+        .rev()
+        .find(|&i| h.entries[i].starts_with(spec))
+        .ok_or(true)
 }
 
 /// `fc -l [-nr] [first [last]]`, `fc -s [old=new] [command]`,
@@ -278,15 +348,14 @@ pub fn fc(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                         Some(e) => editor = Some(e.clone()),
                         None => {
                             sh.error("fc: -e: option requires an argument");
+                            crate::builtins::usage(FC_USAGE);
                             return Ok(2);
                         }
                     }
                 }
                 _ => {
                     sh.error(format!("fc: -{}: invalid option", c as char));
-                    crate::builtins::usage(
-                        "fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]",
-                    );
+                    crate::builtins::usage(FC_USAGE);
                     return Ok(2);
                 }
             }
@@ -294,9 +363,11 @@ pub fn fc(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         i += 1;
     }
     let rest: Vec<Vec<u8>> = a[i.min(a.len())..].to_vec();
-    // The `fc` command itself is the newest entry: it is not offered,
-    // and is replaced by what runs.
-    let skip_self = sh.edit.history_on;
+    // The `fc` command itself is the newest entry (when it was added):
+    // it is not offered, and is replaced by what runs.
+    let skip_self = sh.edit.history.last_added;
+    let h = &sh.edit.history;
+    let newest = h.entries.len().checked_sub(1 + usize::from(skip_self));
     if redo || editor.as_deref() == Some(b"-") {
         let mut subs = Vec::new();
         let mut cmd = None;
@@ -306,12 +377,11 @@ pub fn fc(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 _ => cmd = Some(r.clone()),
             }
         }
-        let h = &sh.edit.history;
         let idx = match &cmd {
-            Some(c) => fc_find(h, c, skip_self),
-            None => fc_find(h, b"-1", skip_self),
+            Some(c) => fc_find(h, c, newest, false, false),
+            None => newest.ok_or(true),
         };
-        let Some(idx) = idx else {
+        let Ok(idx) = idx else {
             sh.error("fc: no command found");
             return Ok(1);
         };
@@ -335,24 +405,38 @@ pub fn fc(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         return Ok(fc_run(sh, &line, skip_self));
     }
-    let h = &sh.edit.history;
-    if h.entries.len() <= usize::from(skip_self) {
+    let Some(newest) = newest else {
+        if list {
+            return Ok(0);
+        }
         sh.error("fc: history specification out of range");
         return Ok(1);
-    }
-    let default_first: &[u8] = if list { b"-16" } else { b"-1" };
+    };
+    let found = |spec: &[u8], first: bool| fc_find(h, spec, Some(newest), first, list);
     let first = match rest.first() {
-        Some(f) => fc_find(h, f, skip_self),
-        None => fc_find(h, default_first, skip_self),
+        Some(f) => found(f, true),
+        None if list => Ok(newest.saturating_sub(15)),
+        None => Ok(newest),
     };
     let last = match rest.get(1) {
-        Some(l) => fc_find(h, l, skip_self),
-        None if list => fc_find(h, b"-1", skip_self),
+        Some(l) => found(l, false),
+        // `-0`: the `fc` command itself, alone.
+        None if list => Ok(match first {
+            Ok(f) if f > newest => f,
+            _ => newest,
+        }),
         None => first,
     };
-    let (Some(mut first), Some(mut last)) = (first, last) else {
-        sh.error("fc: history specification out of range");
-        return Ok(1);
+    let (mut first, mut last) = match (first, last) {
+        (Ok(f), Ok(l)) => (f, l),
+        (Err(true), _) | (_, Err(true)) => {
+            sh.error("fc: no command found");
+            return Ok(1);
+        }
+        _ => {
+            sh.error("fc: history specification out of range");
+            return Ok(1);
+        }
     };
     if first > last {
         std::mem::swap(&mut first, &mut last);
@@ -409,6 +493,10 @@ fn fc_run(sh: &mut Shell, text: &[u8], skip_self: bool) -> i32 {
 
 // ---- complete, compgen, compopt ---------------------------------------------------
 
+const COMPLETE_USAGE: &str = "complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]";
+const COMPGEN_USAGE: &str = "compgen: usage: compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]";
+const COMPOPT_USAGE: &str = "compopt: usage: compopt [-o|+o option] [-DEI] [name ...]";
+
 #[derive(Default)]
 struct SpecArgs {
     spec: CompSpec,
@@ -417,17 +505,33 @@ struct SpecArgs {
     default: bool,
     empty: bool,
     initial: bool,
+    /// `compgen -V name`
+    var: Option<Vec<u8>>,
+    /// `compopt`: the options named, turned on (`-o`) or off (`+o`).
+    changes: Vec<(Vec<u8>, bool)>,
     names: Vec<Vec<u8>>,
 }
 
-/// Parses `complete`/`compgen` options. `Err(status)` after an error.
+/// Parses `complete`/`compgen`/`compopt` options. `Err(status)` after
+/// an error.
 fn parse_spec(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<SpecArgs, i32> {
     let mut r = SpecArgs::default();
     let mut i = 1;
+    let usage_line = match name {
+        "complete" => COMPLETE_USAGE,
+        "compgen" => COMPGEN_USAGE,
+        _ => COMPOPT_USAGE,
+    };
     let usage = |sh: &Shell, msg: String| {
         sh.error(format!("{name}: {msg}"));
-        crate::builtins::builtin_usage(name);
+        crate::builtins::usage(usage_line);
         2
+    };
+    // The options each builtin takes.
+    let (takes_arg, flags): (&[u8], &[u8]) = match name {
+        "complete" => (b"oAGWFCXPS", b"abcdefgjksuvprDEI"),
+        "compgen" => (b"oAGWFCXPSV", b"abcdefgjksuv"),
+        _ => (b"o", b"DEI"),
     };
     while i < a.len() {
         let arg = &a[i];
@@ -435,7 +539,7 @@ fn parse_spec(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<SpecArgs, i32> {
             i += 1;
             break;
         }
-        if arg.len() < 2 || (arg[0] != b'-' && !(arg[0] == b'+' && arg[1] == b'o')) {
+        if arg.len() < 2 || (arg[0] != b'-' && arg[0] != b'+') {
             break;
         }
         let plus = arg[0] == b'+';
@@ -443,8 +547,10 @@ fn parse_spec(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<SpecArgs, i32> {
         while k < arg.len() {
             let c = arg[k];
             k += 1;
-            let takes = b"oAGWFCXPS".contains(&c);
-            let val = if takes {
+            if plus && c != b'o' {
+                return Err(usage(sh, format!("+{}: invalid option", c as char)));
+            }
+            let val = if takes_arg.contains(&c) {
                 let v = if k < arg.len() {
                     arg[k..].to_vec()
                 } else {
@@ -461,8 +567,10 @@ fn parse_spec(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<SpecArgs, i32> {
                 };
                 k = arg.len();
                 Some(v)
-            } else {
+            } else if flags.contains(&c) {
                 None
+            } else {
+                return Err(usage(sh, format!("-{}: invalid option", c as char)));
             };
             match c {
                 b'p' => r.print = true,
@@ -473,15 +581,22 @@ fn parse_spec(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<SpecArgs, i32> {
                 b'o' => {
                     let v = val.unwrap_or_default();
                     if !r.spec.opts.set(&v, !plus) {
-                        return Err(usage(sh, format!("{}: invalid option name", lossy(&v))));
+                        sh.error(format!("{name}: {}: invalid option name", lossy(&v)));
+                        return Err(2);
                     }
+                    r.changes.push((v, !plus));
                 }
                 b'A' => {
                     let v = val.unwrap_or_default();
                     match Action::from_name(&v) {
-                        Some(act) => r.spec.actions.push(act),
+                        Some(act) => {
+                            if !r.spec.actions.contains(&act) {
+                                r.spec.actions.push(act);
+                            }
+                        }
                         None => {
-                            return Err(usage(sh, format!("{}: invalid action name", lossy(&v))));
+                            sh.error(format!("{name}: {}: invalid action name", lossy(&v)));
+                            return Err(2);
                         }
                     }
                 }
@@ -490,12 +605,16 @@ fn parse_spec(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<SpecArgs, i32> {
                 b'F' => r.spec.function = val,
                 b'C' => r.spec.command = val,
                 b'X' => r.spec.filter = val,
-                b'P' => r.spec.prefix = val.unwrap_or_default(),
-                b'S' => r.spec.suffix = val.unwrap_or_default(),
-                _ => match Action::from_flag(c) {
-                    Some(act) => r.spec.actions.push(act),
-                    None => return Err(usage(sh, format!("-{}: invalid option", c as char))),
-                },
+                b'P' => r.spec.prefix = val,
+                b'S' => r.spec.suffix = val,
+                b'V' => r.var = val,
+                _ => {
+                    if let Some(act) = Action::from_flag(c)
+                        && !r.spec.actions.contains(&act)
+                    {
+                        r.spec.actions.push(act);
+                    }
+                }
             }
         }
         i += 1;
@@ -504,89 +623,103 @@ fn parse_spec(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<SpecArgs, i32> {
     Ok(r)
 }
 
+/// The key a `-D`, `-E` or `-I` spec is filed under (the first of them
+/// given), if any.
+fn special_key(r: &SpecArgs) -> Option<&'static [u8]> {
+    if r.default {
+        Some(complete::DEFAULT_KEY)
+    } else if r.empty {
+        Some(complete::EMPTY_KEY)
+    } else if r.initial {
+        Some(complete::INITIAL_KEY)
+    } else {
+        None
+    }
+}
+
+/// The spec filed under `key` (a command name or a special key).
+fn spec_mut<'a>(comp: &'a mut complete::CompState, key: &[u8]) -> Option<&'a mut CompSpec> {
+    match key {
+        complete::DEFAULT_KEY => comp.default.as_mut(),
+        complete::EMPTY_KEY => comp.empty.as_mut(),
+        complete::INITIAL_KEY => comp.initial.as_mut(),
+        _ => comp.specs.get_mut(key),
+    }
+}
+
+/// The `complete -p` line of the spec under `key`.
+fn print_key(comp: &mut complete::CompState, key: &[u8]) -> Option<String> {
+    let target = match key {
+        complete::DEFAULT_KEY => "-D".to_string(),
+        complete::EMPTY_KEY => "-E".to_string(),
+        complete::INITIAL_KEY => "-I".to_string(),
+        _ => shell_word(key),
+    };
+    spec_mut(comp, key).map(|s| s.print(&target))
+}
+
 /// `complete`: sets, prints (`-p`) or removes (`-r`) completion specs.
 pub fn complete(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let r = match parse_spec(sh, "complete", a) {
         Ok(r) => r,
         Err(n) => return Ok(n),
     };
-    let comp = &mut sh.edit.comp;
+    let special = special_key(&r);
+    let keys: Vec<Vec<u8>> = match special {
+        Some(k) => vec![k.to_vec()],
+        None => r.names.clone(),
+    };
     let has_spec = r.spec != CompSpec::default();
-    let special = r.default || r.empty || r.initial;
+    let mut status = 0;
     if r.remove {
-        if r.names.is_empty() && !special {
+        let comp = &mut sh.edit.comp;
+        if keys.is_empty() {
             comp.specs.clear();
             comp.default = None;
             comp.empty = None;
             comp.initial = None;
+            comp.order.clear();
+            return Ok(0);
         }
-        if r.default {
-            comp.default = None;
-        }
-        if r.empty {
-            comp.empty = None;
-        }
-        if r.initial {
-            comp.initial = None;
-        }
-        let mut status = 0;
-        for n in &r.names {
-            if comp.specs.remove(n).is_none() {
-                err(format!(
+        for k in &keys {
+            let comp = &mut sh.edit.comp;
+            let had = match k.as_slice() {
+                complete::DEFAULT_KEY => comp.default.take().is_some(),
+                complete::EMPTY_KEY => comp.empty.take().is_some(),
+                complete::INITIAL_KEY => comp.initial.take().is_some(),
+                _ => comp.specs.remove(k).is_some(),
+            };
+            comp.order.remove(k);
+            if !had && comp.order.created() {
+                sh.error(format!(
                     "complete: {}: no completion specification",
-                    lossy(n)
+                    lossy(k)
                 ));
                 status = 1;
             }
         }
         return Ok(status);
     }
-    if r.print || (!has_spec && !special) {
+    if r.print || (!has_spec && r.names.is_empty() && special.is_none()) {
+        let keys = if keys.is_empty() {
+            sh.edit.comp.order.names()
+        } else {
+            keys
+        };
         let mut text = String::new();
-        let mut status = 0;
-        if r.names.is_empty() && !special {
-            if let Some(s) = &comp.default {
-                text.push_str(&s.print("-D"));
-                text.push('\n');
-            }
-            if let Some(s) = &comp.empty {
-                text.push_str(&s.print("-E"));
-                text.push('\n');
-            }
-            if let Some(s) = &comp.initial {
-                text.push_str(&s.print("-I"));
-                text.push('\n');
-            }
-            let mut names: Vec<_> = comp.specs.keys().cloned().collect();
-            names.sort();
-            for n in names {
-                text.push_str(&comp.specs[&n].print(&shell_word(&n)));
-                text.push('\n');
-            }
-        }
-        for (flag, s) in [("-D", r.default), ("-E", r.empty), ("-I", r.initial)] {
-            if s {
-                let spec = match flag {
-                    "-D" => &comp.default,
-                    "-E" => &comp.empty,
-                    _ => &comp.initial,
-                };
-                if let Some(sp) = spec {
-                    text.push_str(&sp.print(flag));
+        for k in &keys {
+            match print_key(&mut sh.edit.comp, k) {
+                Some(line) => {
+                    text.push_str(&line);
                     text.push('\n');
                 }
-            }
-        }
-        for n in &r.names {
-            match comp.specs.get(n) {
-                Some(s) => {
-                    text.push_str(&s.print(&shell_word(n)));
-                    text.push('\n');
-                }
+                None if special.is_some() => {}
                 None => {
-                    err(format!(
+                    out(text.as_bytes());
+                    text.clear();
+                    sh.error(format!(
                         "complete: {}: no completion specification",
-                        lossy(n)
+                        lossy(k)
                     ));
                     status = 1;
                 }
@@ -595,23 +728,21 @@ pub fn complete(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         out(text.as_bytes());
         return Ok(status);
     }
-    if r.default {
-        comp.default = Some(r.spec.clone());
-    }
-    if r.empty {
-        comp.empty = Some(r.spec.clone());
-    }
-    if r.initial {
-        comp.initial = Some(r.spec.clone());
-    }
-    if r.names.is_empty() && !special {
-        crate::builtins::usage(
-            "complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]",
-        );
+    if keys.is_empty() {
+        crate::builtins::usage(COMPLETE_USAGE);
         return Ok(2);
     }
-    for n in r.names {
-        comp.specs.insert(n, r.spec.clone());
+    let comp = &mut sh.edit.comp;
+    for k in keys {
+        comp.order.insert(&k);
+        match k.as_slice() {
+            complete::DEFAULT_KEY => comp.default = Some(r.spec.clone()),
+            complete::EMPTY_KEY => comp.empty = Some(r.spec.clone()),
+            complete::INITIAL_KEY => comp.initial = Some(r.spec.clone()),
+            _ => {
+                comp.specs.insert(k, r.spec.clone());
+            }
+        }
     }
     Ok(0)
 }
@@ -628,12 +759,19 @@ fn shell_word(n: &[u8]) -> String {
     }
 }
 
-/// `compgen [options] [word]`: prints the completions of `word`.
+/// `compgen [options] [word]`: prints the completions of `word` (or
+/// puts them in array `-V name`).
 pub fn compgen(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let r = match parse_spec(sh, "compgen", a) {
         Ok(r) => r,
         Err(n) => return Ok(n),
     };
+    if let Some(v) = &r.var
+        && !crate::parser::is_name(v)
+    {
+        sh.error(format!("compgen: `{}': not a valid identifier", lossy(v)));
+        return Ok(2);
+    }
     let word = r.names.first().cloned().unwrap_or_default();
     let cx = Context {
         line: sh.vars.get(b"COMP_LINE").unwrap_or_default().to_vec(),
@@ -656,6 +794,14 @@ pub fn compgen(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             matches = complete::generate(sh, &spec, &cx).0;
         }
     }
+    if let Some(v) = &r.var {
+        let found = !matches.is_empty();
+        if sh.vars.set_array(v, matches).is_err() {
+            sh.error(format!("compgen: {}: readonly variable", lossy(v)));
+            return Ok(1);
+        }
+        return Ok(if found { 0 } else { 1 });
+    }
     if matches.is_empty() {
         return Ok(1);
     }
@@ -673,27 +819,12 @@ pub fn compopt(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         Ok(r) => r,
         Err(n) => return Ok(n),
     };
-    // Which options were named, with + or -.
-    let mut changes: Vec<(Vec<u8>, bool)> = Vec::new();
-    let mut i = 1;
-    while i < a.len() {
-        let arg = &a[i];
-        if (arg == b"-o" || arg == b"+o") && i + 1 < a.len() {
-            changes.push((a[i + 1].clone(), arg[0] == b'-'));
-            i += 2;
-            continue;
-        }
-        if arg.starts_with(b"-o") || arg.starts_with(b"+o") {
-            changes.push((arg[2..].to_vec(), arg[0] == b'-'));
-        }
-        i += 1;
-    }
+    let changes = r.changes.clone();
     let apply = |o: &mut CompOpts| {
         for (n, on) in &changes {
             o.set(n, *on);
         }
     };
-    let comp = &mut sh.edit.comp;
     let show = |o: &CompOpts, name: &str| {
         let mut s = String::from("compopt");
         for n in CompOpts::all() {
@@ -705,8 +836,9 @@ pub fn compopt(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         s.push('\n');
         s
     };
-    if r.names.is_empty() && !(r.default || r.empty || r.initial) {
-        let Some(cur) = comp.current.as_mut() else {
+    let special = special_key(&r);
+    if r.names.is_empty() && special.is_none() {
+        let Some(cur) = sh.edit.comp.current.as_mut() else {
             sh.error("compopt: not currently executing completion function");
             return Ok(1);
         };
@@ -719,43 +851,35 @@ pub fn compopt(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         return Ok(0);
     }
+    let keys: Vec<Vec<u8>> = match special {
+        Some(k) => vec![k.to_vec()],
+        None => r.names.clone(),
+    };
     let mut status = 0;
-    let mut text = String::new();
-    for (flag, on) in [("-D", r.default), ("-E", r.empty), ("-I", r.initial)] {
-        if !on {
-            continue;
-        }
-        let slot = match flag {
-            "-D" => &mut comp.default,
-            "-E" => &mut comp.empty,
-            _ => &mut comp.initial,
+    for k in &keys {
+        let target = match k.as_slice() {
+            complete::DEFAULT_KEY => "-D".to_string(),
+            complete::EMPTY_KEY => "-E".to_string(),
+            complete::INITIAL_KEY => "-I".to_string(),
+            _ => shell_word(k),
         };
-        let spec = slot.get_or_insert_with(CompSpec::default);
-        if changes.is_empty() {
-            text.push_str(&show(&spec.opts, flag));
-        } else {
-            apply(&mut spec.opts);
-        }
-    }
-    for n in &r.names {
-        match comp.specs.get_mut(n) {
+        match spec_mut(&mut sh.edit.comp, k) {
             Some(s) => {
                 if changes.is_empty() {
-                    text.push_str(&show(&s.opts, &shell_word(n)));
+                    out(show(&s.opts, &target).as_bytes());
                 } else {
                     apply(&mut s.opts);
                 }
             }
             None => {
-                err(format!(
+                sh.error(format!(
                     "compopt: {}: no completion specification",
-                    lossy(n)
+                    lossy(k)
                 ));
                 status = 1;
             }
         }
     }
-    out(text.as_bytes());
     Ok(status)
 }
 

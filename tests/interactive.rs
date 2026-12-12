@@ -118,7 +118,7 @@ fn complete_specs() {
     );
     assert_eq!(
         o,
-        "complete -o default -D\ncomplete -o nospace -F _git git\ncomplete -d -W 'start stop' svc\n"
+        "complete -d -W 'start stop' svc\ncomplete -o nospace -F _git git\ncomplete -o default -D\n"
     );
     let (o, e, st) = c(&d, "complete -f x; complete -r x; complete -p x");
     assert_eq!((o.as_str(), st), ("", 1));
@@ -360,4 +360,37 @@ fn line_editor_on_a_terminal() {
     assert!(!has("discarded"), "{text}");
     assert!(has("eté"), "{text}");
     assert_eq!(lines.iter().filter(|l| **l == "Xor").count(), 2, "{text}");
+}
+
+/// `fc` operands and `history` errors as bash 5.3 has them, in an
+/// interactive shell whose lines go to the history (outputs from bash).
+#[test]
+fn fc_and_history_operands() {
+    let d = scratch("fcops");
+    let script = "echo a\necho b\necho c\nfc -l 3\nfc -l 99 1\nfc -l -2\nfc -l nomatch\n\
+                  history -s x\nhistory -s y\nhistory -d -2--1\nhistory 3\nhistory -d abc\n\
+                  history 1 2\nhistory -anw\nhistory -z\n";
+    let (o, e, _) = run_in(&d, &["--norc", "--noediting", "-i"], script);
+    assert_eq!(
+        o,
+        "a\nb\nc\n1\t echo a\n2\t echo b\n3\t echo c\n1\t echo a\n4\t fc -l 3\n\
+         5\t fc -l 99 1\n    7  fc -l nomatch\n    8  x\n    9  history 3\n"
+    );
+    let e = e.replace("$ ", "");
+    let e: Vec<&str> = e
+        .lines()
+        .filter(|l| !l.contains("job control") && !l.contains("terminal process"))
+        .collect();
+    assert_eq!(
+        e,
+        [
+            "azsh: fc: no command found",
+            "azsh: history: abc: invalid number",
+            "azsh: history: too many arguments",
+            "azsh: history: cannot use more than one of -anrw",
+            "azsh: history: -z: invalid option",
+            "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]",
+            "exit",
+        ]
+    );
 }
