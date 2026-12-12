@@ -1057,6 +1057,15 @@ impl Shell {
         if resolved == b"POSIXLY_CORRECT" && !self.opts.posix {
             crate::builtins::posix_mode(self, true);
         }
+        // A `GLOBIGNORE` with patterns turns `dotglob` on.
+        if resolved == b"GLOBIGNORE"
+            && self
+                .vars
+                .get(&resolved)
+                .is_some_and(|v| v.split(|&b| b == b':').any(|p| !p.is_empty()))
+        {
+            self.shopt.dotglob = true;
+        }
         if self.opts.allexport {
             self.vars.export(&resolved, true);
         }
@@ -1425,6 +1434,9 @@ impl Shell {
         }
         if resolved == b"PATH" {
             self.resolver.clear();
+        }
+        if resolved == b"GLOBIGNORE" && self.vars.get(&resolved).is_none() {
+            self.shopt.dotglob = false;
         }
         if resolved == b"POSIXLY_CORRECT" && self.opts.posix && self.vars.get(&resolved).is_none() {
             crate::builtins::posix_mode(self, false);

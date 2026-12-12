@@ -476,6 +476,7 @@ impl Shell {
             .final_input(true);
         loop {
             parser.posix = self.opts.posix;
+            parser.extglob = self.shopt.extglob;
             let r = parser.next_command(self.alias_table());
             self.parse_warnings(&mut parser);
             match r {
@@ -639,6 +640,7 @@ impl Shell {
             let consumed = loop {
                 let start = parser.offset();
                 parser.posix = self.opts.posix;
+                parser.extglob = self.shopt.extglob;
                 let r = parser.next_command(self.alias_table());
                 self.parse_warnings(&mut parser);
                 match r {
