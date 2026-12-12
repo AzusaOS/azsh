@@ -1,0 +1,20 @@
+Hello, world! cmd 3 $name `x` \
+continued line
+Literal $name `echo no` \
+tab-stripped world
+two tabs
+/* confdefs.h */
+#define PACKAGE "x"
+second world
+in function: arg
+[inside subst world]
+here world
+single $name
+a=1 b=2 3
+a=4 b=
+$name stays
+done
+eval world
+it's "quoted ' text
+piped world
+[exit 0]

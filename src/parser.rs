@@ -385,6 +385,9 @@ impl<'a> Parser<'a> {
 
     fn read_heredoc(&mut self, hd: PendingHereDoc) -> R<()> {
         let mut body = Vec::new();
+        // After a line ending in `\` (unquoted delimiter), the next line
+        // continues it: it is neither tab-stripped nor the delimiter.
+        let mut continued = false;
         loop {
             if self.at_eof() {
                 return self.eof_err(&format!(
@@ -398,17 +401,23 @@ impl<'a> Parser<'a> {
                 None => (rest, self.src.len()),
             };
             let mut l = line;
-            if hd.strip_tabs {
+            if hd.strip_tabs && !continued {
                 while let Some(b'\t') = l.first() {
                     l = &l[1..];
                 }
             }
             self.pos = next;
-            if l == hd.delim.as_slice() {
+            if !continued && l == hd.delim.as_slice() {
                 break;
             }
-            body.extend_from_slice(l);
-            body.push(b'\n');
+            let backslashes = l.iter().rev().take_while(|&&b| b == b'\\').count();
+            continued = !hd.quoted && backslashes % 2 == 1 && line.len() < rest.len();
+            if continued {
+                body.extend_from_slice(&l[..l.len() - 1]);
+            } else {
+                body.extend_from_slice(l);
+                body.push(b'\n');
+            }
         }
         let word = if hd.quoted {
             vec![WordPart::Quoted(body)]
@@ -1164,6 +1173,15 @@ impl<'a> Parser<'a> {
                 cmd.words.push(vec![WordPart::Assign(Box::new(a))]);
                 continue;
             }
+            // `eval a=(1 2)`, `let x=(1+2)*3`: the parenthesized part is
+            // text of the word, its words joined by single spaces.
+            if let Some([WordPart::Lit(first)]) = cmd.words.first().map(Vec::as_slice)
+                && matches!(first.as_slice(), b"eval" | b"let")
+                && let Some(w) = self.try_paren_assignment_word()?
+            {
+                cmd.words.push(w);
+                continue;
+            }
             if cmd.words.is_empty() || self.after_blank_alias() {
                 self.check_alias()?;
             }
@@ -1233,6 +1251,53 @@ impl<'a> Parser<'a> {
             append,
             value: AssignValue::Scalar(value),
         }))
+    }
+
+    /// `name=(...)rest` (or `name+=(`) as one word, for `eval` and `let`.
+    fn try_paren_assignment_word(&mut self) -> R<Option<Word>> {
+        let rest = &self.src[self.pos..];
+        let n = match rest.first() {
+            Some(c) if c.is_ascii_alphabetic() || *c == b'_' => rest
+                .iter()
+                .position(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+                .unwrap_or(rest.len()),
+            _ => return Ok(None),
+        };
+        let open = if rest[n..].starts_with(b"=(") {
+            n + 2
+        } else if rest[n..].starts_with(b"+=(") {
+            n + 3
+        } else {
+            return Ok(None);
+        };
+        let mut word = vec![WordPart::Lit(rest[..open].to_vec())];
+        self.pos += open;
+        let mut first = true;
+        loop {
+            self.skip_linebreaks()?;
+            match self.peek() {
+                None => return self.eof_err("matching `)'"),
+                Some(b')') => {
+                    self.pos += 1;
+                    word.push(WordPart::Lit(b")".to_vec()));
+                    break;
+                }
+                _ => {}
+            }
+            let w = self.parse_word(Mode::Normal)?;
+            if w.is_empty() {
+                return self.unexpected();
+            }
+            if !first {
+                word.push(WordPart::Lit(b" ".to_vec()));
+            }
+            first = false;
+            word.extend(w);
+        }
+        if !matches!(self.peek(), Some(b) if is_meta(b) || b == b' ' || b == b'\t') {
+            word.extend(self.parse_word(Mode::Normal)?);
+        }
+        Ok(Some(word))
     }
 
     /// The elements of `name=(...)`, after the `(`; consumes the `)`.

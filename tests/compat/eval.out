@@ -1,0 +1,15 @@
+yes
+cached
+as_val=yes
+value of a / value of b / value of c
+it's "quoted" $x
+4: 3 4 a b
+6 2
+q-roundtrip
+fn got 2: 1 2 3
+status 1
+empty status 0
+yes
+ac_cv_foo ac_x ac_y
+2: one two
+[exit 0]
