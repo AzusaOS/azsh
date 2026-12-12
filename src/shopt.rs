@@ -191,7 +191,7 @@ pub fn shopt(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 b'o' => o_mode = true,
                 _ => {
                     sh.error(format!("shopt: -{}: invalid option", c as char));
-                    sh.error(USAGE);
+                    let _ = sys::write_all(2, format!("{USAGE}\n").as_bytes());
                     return Ok(2);
                 }
             }
@@ -257,7 +257,9 @@ pub fn shopt(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                         status = 1;
                     }
                     if !quiet {
-                        buf.push_str(&line(name, v, o_mode, print));
+                        // Named options are listed in the wide format,
+                        // `-o` ones too.
+                        buf.push_str(&line(name, v, o_mode && print, print));
                     }
                 }
                 None => {
