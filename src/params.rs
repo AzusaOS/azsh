@@ -808,19 +808,20 @@ impl Shell {
                 shown.extend_from_slice(&q(&v));
                 self.assign_element(&a.name, &sub, v, a.append)?;
             }
-            (AssignValue::Array(items), _) => {
-                let items = self.expand_array_items(items)?;
+            (AssignValue::Array(source), _) => {
+                let items = self.expand_array_items(source)?;
+                // `set -x` shows the elements as written, as bash does.
                 shown.extend_from_slice(if a.append { b"+=(" } else { b"=(" });
-                for (i, (k, v, app)) in items.iter().enumerate() {
+                for (i, it) in source.iter().enumerate() {
                     if i > 0 {
                         shown.push(b' ');
                     }
-                    if let Some(k) = k {
+                    if let Some(k) = &it.key {
                         shown.push(b'[');
-                        shown.extend_from_slice(k);
-                        shown.extend_from_slice(if *app { b"]+=" } else { b"]=" });
+                        shown.extend_from_slice(crate::print::word(k).as_bytes());
+                        shown.extend_from_slice(if it.append { b"]+=" } else { b"]=" });
                     }
-                    shown.extend_from_slice(&quote_for_trace(v));
+                    shown.extend_from_slice(crate::print::word(&it.value).as_bytes());
                 }
                 shown.push(b')');
                 self.assign_array(&a.name, items, a.append)?;

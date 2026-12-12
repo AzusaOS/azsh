@@ -16,4 +16,6 @@ v=$(echo sub $(echo nested))
 eval 'echo evaluated >/dev/null'
 PS4='+${LINENO}: '
 echo with-lineno
+
+z=(1 "" "$x" ${x:-a})
 set +x

@@ -33,5 +33,6 @@
 + PS4='+${LINENO}: '
 +18: echo with-lineno
 with-lineno
-+19: set +x
++20: z=(1 "" "$x" ${x:-a})
++21: set +x
 [exit 0]
