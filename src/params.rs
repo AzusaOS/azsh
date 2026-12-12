@@ -1242,7 +1242,9 @@ impl Shell {
         }
         for (key, value, app) in items {
             let i = match key {
-                Some(k) => self.arith_subscript(&k)?,
+                // bash removes its quoting character (\x01) once more
+                // from the subscript, when another character follows it.
+                Some(k) => self.arith_subscript(&ctlesc_dequote(&k))?,
                 None => next,
             };
             let i = if i < 0 {
@@ -1719,6 +1721,25 @@ pub fn array_literal(v: &Value) -> Vec<u8> {
     }
     out.push(b')');
     out
+}
+
+/// `s` with each `\x01` that has a character after it removed (and that
+/// character kept as is): bash's `dequote_string` on a text holding its
+/// `CTLESC` quoting character.
+fn ctlesc_dequote(s: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !s.contains(&1) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == 1 && i + 1 < s.len() {
+            i += 1;
+        }
+        out.push(s[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]

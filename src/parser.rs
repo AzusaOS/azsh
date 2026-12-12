@@ -2037,6 +2037,15 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                             lit.push(b'\\');
                         }
+                        // `"${x+\b}"`: as in double quotes (and `\}`).
+                        (Mode::Brace, Some(c))
+                            if self.dq_default
+                                && !matches!(c, b'$' | b'`' | b'"' | b'\\' | b'}') =>
+                        {
+                            // Both are text (`\'` starts no quote).
+                            self.pos += 2;
+                            lit.extend_from_slice(&[b'\\', c]);
+                        }
                         (_, Some(c)) => {
                             flush(&mut parts, &mut lit, text_quoted);
                             parts.push(WordPart::Escaped(vec![c]));

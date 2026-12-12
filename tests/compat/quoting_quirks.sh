@@ -1,0 +1,9 @@
+# A backslash in the word of "${x+word}" keeps its double-quote meaning;
+# bash dequotes \001 in compound-assignment subscripts once more.
+x=1; echo "${x+\b}" "${x+\$}" "${x+\\}" "${x+\"}" "${x+\}}" "${x-\b}" "${y-\b}" "${y:-\b}" "${x:+\b}" "${y=\b}" $y "${x#\b}" "${x/1/\b}" "${x+\'}" "${x+a\ b}" "${y-\*}" ${x+\b} "${y=\c}" "${y?\d}"
+a=(['x\001y']=1); declare -p a
+a=([$'x\001y']=1); declare -p a
+a=(["$(printf 'x\001y')"]=1); declare -p a
+declare -A b=([$'x\001y']=1); declare -p b
+unset a; a=([$'1\001']=1); declare -p a
+unset a; a=([$'\001\001']=1); declare -p a

@@ -1,0 +1,11 @@
+getopts_readonly.sh: line 3: OPTARG: readonly variable
+declare -r OPTARG="5"
+getopts_readonly.sh: line 3: OPTARG: readonly variable
+declare -r OPTARG="5"
+getopts_readonly.sh: illegal option -- c
+getopts_readonly.sh: line 5: declare: OPTARG: not found
+getopts_readonly.sh: line 7: declare: OPTARG: not found
+?
+getopts_readonly.sh: line 9: declare: OPTARG: not found
+?
+[exit 0]
