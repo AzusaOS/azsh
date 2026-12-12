@@ -1,0 +1,29 @@
+q sees 1
+q=4
+q2 sees 1
+q2=1
+p=7
+o=0
+v=0
+k sees 0
+k=4
+src sees 1 returntrap.sh 15
+dot=3
+in
+src-rt
+returntrap.sh: line 19: return: can only `return' from a function or sourced script
+dot=0
+in
+rt2
+f2=3
+wait %1: st=-1
+wait -n: st=0
+wait -p: same
+wait %9: returntrap.sh: line 28: wait: %9: no such job
+st=127
+jobs: [1]+  Running                    coproc COPROC { read -r _; } &
+subshell -n=127
+end=0
+w sees 1
+returntrap.sh: line 1: undefined_var: is unset
+[exit 1]

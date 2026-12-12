@@ -181,12 +181,18 @@ pub struct Shell {
     /// In a forked child: the job table is the parent's, shown by `jobs`
     /// but not waited for.
     pub(crate) jobs_inherited: bool,
+    /// This process is a command substitution: `wait` takes the
+    /// parent's jobs for its own, as in bash (see `builtins_jobs::wait`).
+    pub(crate) in_comsub: bool,
     /// The line each function's definition starts on.
     pub(crate) func_lines: HashMap<Vec<u8>, usize>,
     /// `$BASH_SUBSHELL`: how many subshells deep this process is.
     pub(crate) subshell_level: u32,
     /// See [`Shell::defer_subshell_level`].
     subshell_pending: bool,
+    /// The pending level above was counted: an external command takes
+    /// it back, as bash counts no subshell for it.
+    subshell_counted: bool,
     /// Command substitutions run so far: an assignment-only command's
     /// status is that of the last one it ran, if any.
     pub(crate) substs_run: u64,
@@ -272,9 +278,11 @@ impl Shell {
             debug_done: false,
             bash_command: String::new(),
             jobs_inherited: false,
+            in_comsub: false,
             func_lines: HashMap::new(),
             subshell_level: 0,
             subshell_pending: false,
+            subshell_counted: false,
         };
         sh.specials.shell_name = sh.arg0.clone();
         sh.init_vars();
@@ -337,6 +345,10 @@ impl Shell {
     pub fn fatal(&self) -> Flow {
         if self.specials.interactive_shell {
             return self.discard(false);
+        }
+        // In the `EXIT` trap: the shell's status stays.
+        if let Some(st) = self.traps.exiting {
+            return Flow::Exit(st);
         }
         // bash's `-c` quirk: 127, but 1 under `set -e`.
         Flow::Exit(
@@ -577,7 +589,12 @@ impl Shell {
             }
         }
         if self.opts.interactive {
-            let _ = sys::write_all(2, b"exit\n");
+            let word: &[u8] = if self.edit.login {
+                b"logout\n"
+            } else {
+                b"exit\n"
+            };
+            let _ = sys::write_all(2, word);
         }
         let status = self.status;
         self.finish(status)
@@ -586,6 +603,12 @@ impl Shell {
     /// Runs the `EXIT` trap and returns the final status. The main shell
     /// also hangs up its stopped jobs and gives the terminal back.
     pub fn finish(&mut self, status: i32) -> i32 {
+        // A login shell's `~/.azsh_logout` runs first, with `$?` from
+        // before `exit`, as bash's.
+        if crate::edit::logs_out(self) {
+            self.edit.login = false;
+            crate::edit::logout(self);
+        }
         self.status = status;
         let status = match self.run_exit_trap() {
             Err(Flow::Exit(n)) => n,
@@ -721,6 +744,7 @@ impl Shell {
             return Ok(());
         }
         let mut pgid = 0;
+        let jc = self.job_control();
         match self.fork_job(&mut pgid, false) {
             Err(e) => {
                 self.error(format!("fork: {}", sys::strerror(e)));
@@ -742,7 +766,7 @@ impl Shell {
                 Ok(())
             }
             Ok(None) => {
-                if pgid == 0 && !self.opts.monitor {
+                if !jc {
                     // Without job control, a background command does not
                     // get the terminal's signals nor its input.
                     self.ignore_in_background();
@@ -754,7 +778,6 @@ impl Shell {
                 // A lone command replaces the subshell, as in bash.
                 if lone {
                     self.debug_done = debug_done;
-                    self.defer_subshell_level(debug_done);
                     let status = self.run_command_last(&ao.first.commands[0]);
                     self.exit_child(status)
                 }
@@ -792,19 +815,17 @@ impl Shell {
 
     /// Sets up the state of a freshly forked subshell.
     pub fn enter_child(&mut self) {
-        let was_main = !self.is_child;
-        let was_jc = self.job_control();
         self.is_child = true;
         self.subshell_level += 1;
         // The parent's jobs stay visible to `jobs` (as in `$(jobs -p)`)
         // until the child makes a job of its own or is a `( )` subshell.
         self.jobs_inherited = !self.jobs.is_empty();
+        self.in_comsub = false;
         if self.opts.interactive {
             self.opts.interactive = false;
         }
-        if was_main || was_jc {
-            self.opts.monitor = false;
-        }
+        // `set -m` still shows in `$-` (job control is off all the same,
+        // see `job_control`), as in bash.
         self.reset_traps_in_child();
     }
 
@@ -850,21 +871,84 @@ impl Shell {
     }
 
     fn run_multi(&mut self, cmds: &[Command]) -> Exec {
+        if self.shopt.lastpipe && !self.job_control() {
+            return self.run_lastpipe(cmds);
+        }
         match self.launch_pipeline(cmds, true) {
             Some(job) => Ok(self.wait_foreground(job)),
             None => Ok(1),
         }
     }
 
+    /// `shopt -s lastpipe` without job control: the last command runs in
+    /// the shell itself, reading from the pipe, as in bash.
+    fn run_lastpipe(&mut self, cmds: &[Command]) -> Exec {
+        let (last, rest) = cmds.split_last().expect("a pipeline");
+        let mut read = None;
+        let Some(job) = self.launch_procs(rest, true, Some(&mut read)) else {
+            return Ok(1);
+        };
+        let Some(read) = read else {
+            // The last pipe could not be made: as if the rest failed.
+            return Ok(self.wait_foreground(job));
+        };
+        let saved = if sys::is_open(0) {
+            sys::dup_above(0, sys::SAVE_FD_BASE).ok()
+        } else {
+            None
+        };
+        // With standard input closed, the pipe may be on it already.
+        if read != 0 {
+            let _ = sys::dup2(read, 0);
+            sys::close(read);
+        }
+        let r = self.run_command(last);
+        match saved {
+            Some(fd) => {
+                let _ = sys::dup2(fd, 0);
+                sys::close(fd);
+            }
+            None => sys::close(0),
+        }
+        let status = match &r {
+            Ok(s) => *s,
+            Err(_) => self.status,
+        };
+        self.wait_foreground(job);
+        self.pipestatus.push(status);
+        r?;
+        Ok(if self.opts.pipefail {
+            self.pipestatus
+                .iter()
+                .rev()
+                .find(|&&s| s != 0)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            status
+        })
+    }
+
     /// Starts the processes of a pipeline, as one job. `fg`: it gets the
     /// terminal. `None` when not even the first could start.
     fn launch_pipeline(&mut self, cmds: &[Command], fg: bool) -> Option<crate::jobs::Job> {
+        self.launch_procs(cmds, fg, None)
+    }
+
+    /// [`launch_pipeline`](Self::launch_pipeline); with `out`, the last
+    /// command writes into one more pipe, whose read end goes there.
+    fn launch_procs(
+        &mut self,
+        cmds: &[Command],
+        fg: bool,
+        out: Option<&mut Option<i32>>,
+    ) -> Option<crate::jobs::Job> {
         use crate::jobs::{Job, Proc, ProcState};
         let mut procs = Vec::with_capacity(cmds.len());
         let mut pgid = 0;
         let mut prev_read: Option<i32> = None;
         for (i, cmd) in cmds.iter().enumerate() {
-            let last = i + 1 == cmds.len();
+            let last = i + 1 == cmds.len() && out.is_none();
             let pipe = if last {
                 None
             } else {
@@ -910,7 +994,8 @@ impl Shell {
                         self.exit_child(0)
                     }
                     self.debug_done = simple;
-                    self.defer_subshell_level(simple);
+                    // An asynchronous pipeline counts at once, as in bash.
+                    self.defer_subshell_level(simple && fg);
                     let status = self.run_command_last(cmd);
                     self.exit_child(status)
                 }
@@ -931,7 +1016,18 @@ impl Shell {
             }
         }
         if procs.is_empty() {
+            if let Some(r) = prev_read {
+                sys::close(r);
+            }
             return None;
+        }
+        match out {
+            Some(o) => *o = prev_read,
+            None => {
+                if let Some(r) = prev_read {
+                    sys::close(r);
+                }
+            }
         }
         Some(Job::new(pgid, procs, !fg, self.opts.pipefail))
     }
@@ -1455,7 +1551,8 @@ impl Shell {
         };
         // A simple command forked in a pipeline or the background is a
         // subshell once its words are expanded (for a function or builtin).
-        if std::mem::take(&mut self.subshell_pending) {
+        self.subshell_counted = std::mem::take(&mut self.subshell_pending);
+        if self.subshell_counted {
             self.subshell_level += 1;
         }
         if argv.is_empty() {
@@ -1569,6 +1666,9 @@ impl Shell {
         };
         let env = self.environ_with(&assigns);
         if last {
+            if std::mem::take(&mut self.subshell_counted) {
+                self.subshell_level -= 1;
+            }
             if let Err(f) = self.apply_redirects(&cmd.redirects, false) {
                 return flow_status(f);
             }
@@ -1583,6 +1683,8 @@ impl Shell {
                 }
                 Ok(Some(status)) => Ok(status),
                 Ok(None) => {
+                    // No subshell for a command run from the file system.
+                    self.subshell_level -= 1;
                     if self.apply_redirects(&cmd.redirects, false).is_err() {
                         sys::exit(1);
                     }
@@ -2132,10 +2234,15 @@ impl Shell {
         };
         let r = match (r, self.traps.ret.is_some()) {
             (Ok(st), true) => {
-                self.status = st;
-                // At the line of the definition, as bash.
+                // At the line of the definition, as bash. `$?` is that of
+                // the last command (not what `return` gave), and `return`
+                // in the trap sets the function's status.
                 self.set_lineno(def_line);
-                self.run_return_trap().map(|()| st)
+                match self.run_return_trap() {
+                    Ok(()) => Ok(st),
+                    Err(Flow::Return(n)) => Ok(n),
+                    Err(f) => Err(f),
+                }
             }
             (r, _) => r,
         };
@@ -2234,6 +2341,7 @@ impl Shell {
                 None => self.push_bash_argv(&[path.to_vec()]),
             };
         let old_pos = args.map(|a| std::mem::replace(&mut self.positional, a));
+        let line = self.specials.lineno;
         self.push_source_frame(path);
         self.source_depth += 1;
         self.trace_level += 1;
@@ -2244,13 +2352,6 @@ impl Shell {
             Err(Flow::Return(n)) => Ok(n),
             other => other,
         };
-        let r = match (r, self.traps.ret.is_some()) {
-            (Ok(st), true) => {
-                self.status = st;
-                self.run_return_trap().map(|()| st)
-            }
-            (r, _) => r,
-        };
         self.source_depth -= 1;
         self.trace_level -= 1;
         self.pop_frame();
@@ -2260,9 +2361,15 @@ impl Shell {
         if let Some(p) = old_pos {
             self.positional = p;
         }
-        match r {
-            Err(Flow::Return(n)) => Ok(n),
-            other => other,
+        // The `RETURN` trap runs once the file is done with, at the line
+        // of the `.` command: a `return` in it is for the function that
+        // sourced the file, as in bash.
+        match (r, self.traps.ret.is_some()) {
+            (Ok(st), true) => {
+                self.specials.lineno = line;
+                self.run_return_trap().map(|()| st)
+            }
+            (r, _) => r,
         }
     }
 }

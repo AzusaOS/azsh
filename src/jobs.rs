@@ -532,14 +532,17 @@ pub(crate) fn sleep_blocked(
 }
 
 impl Shell {
-    /// Whether job control is on: `set -m`, with a terminal.
+    /// Whether job control is on: `set -m` (without a terminal, jobs
+    /// still get process groups of their own, as in bash).
     pub fn job_control(&self) -> bool {
-        self.opts.monitor && self.tty_fd >= 0 && !self.is_child
+        self.opts.monitor && !self.is_child
     }
 
-    /// Turns job control on or off (`set -m`, and an interactive shell
-    /// at start). Returns false, with a message, when it cannot be on.
-    pub fn set_monitor(&mut self, on: bool) -> bool {
+    /// Turns job control on or off. `at_start` (an interactive shell or
+    /// `-m` at start): without a terminal, it stays off, with a message;
+    /// later (`set -m`), it goes on without one, as in bash. Returns false
+    /// when it cannot be on.
+    pub fn set_monitor(&mut self, on: bool, at_start: bool) -> bool {
         if !on {
             self.opts.monitor = false;
             self.sync_signals();
@@ -552,11 +555,16 @@ impl Shell {
         if self.tty_fd < 0 {
             let fd = match sys::open(b"/dev/tty", sys::OpenMode::ReadWrite) {
                 Ok(fd) => fd,
+                Err(_) if !at_start => {
+                    self.opts.monitor = true;
+                    self.sync_signals();
+                    return true;
+                }
                 Err(_) => {
-                    self.error(
+                    self.startup_error(
                         "cannot set terminal process group (-1): Inappropriate ioctl for device",
                     );
-                    self.error("no job control in this shell");
+                    self.startup_error("no job control in this shell");
                     self.opts.monitor = false;
                     return false;
                 }
@@ -572,7 +580,7 @@ impl Shell {
             loop {
                 let Ok(fg) = sys::tcgetpgrp(fd) else {
                     sys::close(fd);
-                    self.error("no job control in this shell");
+                    self.startup_error("no job control in this shell");
                     self.opts.monitor = false;
                     return false;
                 };
@@ -595,6 +603,21 @@ impl Shell {
         let _ = sys::tcsetpgrp(self.tty_fd, me);
         self.shell_tmodes = sys::tcgetattr(self.tty_fd).ok();
         true
+    }
+
+    /// A message about the shell's own setup: `name: msg`, without a line
+    /// number (the shell's name in full when not interactive), as bash.
+    fn startup_error(&self, msg: &str) {
+        let name = if self.specials.interactive_shell {
+            self.error_name()
+        } else {
+            &self.specials.shell_name
+        };
+        let mut line = name.to_vec();
+        line.extend_from_slice(b": ");
+        line.extend_from_slice(msg.as_bytes());
+        line.push(b'\n');
+        let _ = sys::write_all(2, &line);
     }
 
     /// Gives the terminal back to the process group the shell started in

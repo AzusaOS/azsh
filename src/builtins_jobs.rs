@@ -465,6 +465,9 @@ pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if let Some(v) = &pvar {
         let _ = sh.vars.unset(v);
     }
+    if let Some(st) = wait_inherited(sh, any, &a[i..], pvar.as_deref()) {
+        return st;
+    }
     // The parent's jobs are not this child's to wait for.
     sh.forget_inherited_jobs();
     let untraced = sh.job_control() && !force;
@@ -545,6 +548,48 @@ pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
     }
     Ok(status)
+}
+
+/// `wait` in a command substitution, with the parent's jobs still
+/// listed: bash takes them for its own, finds that they are not, and
+/// forgets them. Without ids, it says so of the first; `wait -n` succeeds
+/// (with that job's last pid for `-p`); a job spec gives -1.
+fn wait_inherited(
+    sh: &mut Shell,
+    any: bool,
+    args: &[Vec<u8>],
+    pvar: Option<&[u8]>,
+) -> Option<Exec> {
+    if !sh.jobs_inherited || !sh.in_comsub {
+        return None;
+    }
+    let first = sh
+        .jobs
+        .jobs
+        .iter()
+        .find(|j| j.state() == JobState::Running)
+        .and_then(|j| j.procs.last())
+        .map(|p| p.pid)?;
+    let status = if any {
+        if let Some(v) = pvar
+            && let Err(f) = sh.set_var(v, first.to_string())
+        {
+            return Some(Err(f));
+        }
+        0
+    } else if args.is_empty() {
+        sh.error(format!("wait: pid {first} is not a child of this shell"));
+        0
+    } else if args
+        .iter()
+        .any(|a| a.first() == Some(&b'%') && sh.find_job_quiet(a).is_some())
+    {
+        -1
+    } else {
+        return None;
+    };
+    sh.forget_inherited_jobs();
+    Some(Ok(status))
 }
 
 /// `wait -n`: the next job (of `args`, or any) to end.
@@ -677,10 +722,7 @@ pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if list {
         return Ok(list_signals(sh, args));
     }
-    if args.is_empty() {
-        usage(USAGE);
-        return Ok(2);
-    }
+    // bash reports a bad signal before a missing pid.
     let Some(signal) = signal else {
         sh.error(format!(
             "kill: {}: invalid signal specification",
@@ -688,6 +730,10 @@ pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         ));
         return Ok(1);
     };
+    if args.is_empty() {
+        usage(USAGE);
+        return Ok(2);
+    }
     sh.update_jobs();
     let mut status = 0;
     for arg in args {

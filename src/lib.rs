@@ -264,7 +264,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         // the command line turns it off). Set up before the startup files,
         // so that they can change it.
         if !monitor_off {
-            sh.set_monitor(true);
+            sh.set_monitor(true, true);
         }
         sh.sync_signals();
     }
@@ -334,7 +334,6 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             Err(Flow::Discard(_)) => 1,
             Err(_) => sh.status,
         };
-        edit::logout_after_exit(&mut sh);
         return sh.finish(status);
     } else {
         sh.positional = rest;
@@ -351,14 +350,10 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             Err(Flow::Discard(_)) => 1,
             Err(_) => sh.status,
         };
-        edit::logout_after_exit(&mut sh);
         return sh.finish(status);
     }
 
     let status = sh.run_interactive(0);
-    if !startup.interactive {
-        edit::logout_after_exit(&mut sh);
-    }
     edit::on_exit(&mut sh, &startup);
     status
 }
@@ -406,6 +401,13 @@ fn start_option(sh: &mut Shell, o: StartOpt) -> bool {
                 false
             }
         },
+        StartOpt::Set(name, true, false) if name == b"m" || name == b"monitor" => {
+            // An interactive shell turns it on later anyway.
+            if !sh.opts.interactive {
+                sh.set_monitor(true, true);
+            }
+            true
+        }
         StartOpt::Set(name, on, false) => {
             if name.len() > 1 && !builtins::is_option_name(&name) {
                 // Bash names itself as the builtin here.

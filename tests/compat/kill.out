@@ -1,0 +1,57 @@
+kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]
+no args: 2
+kill.sh: line 3: kill: -s: option requires an argument
+-s alone: 1
+kill.sh: line 4: kill: FOO: invalid signal specification
+-s FOO, no pid: 1
+kill.sh: line 5: kill: FOO: invalid signal specification
+-s FOO: 1
+kill.sh: line 6: kill: 99: invalid signal specification
+-n 99, no pid: 1
+kill.sh: line 7: kill: FOO: invalid signal specification
+-sFOO: 1
+kill.sh: line 8: kill: x: invalid signal specification
+-x: 1
+kill.sh: line 9: kill: SIGFOO: invalid signal specification
+-SIGFOO: 1
+kill.sh: line 10: kill: x: invalid signal specification
+-x -y: 1
+kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]
+-9, no pid: 2
+kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]
+-s HUP, no pid: 2
+kill.sh: line 13: kill: -hel: invalid signal specification
+--hel: 1
+-x -l: 1) SIGHUP	 2) SIGINT	 3) SIGQUIT	 4) SIGILL	 5) SIGTRAP
+kill.sh: line 15: kill: `-x': not a pid or valid job spec
+-- -x: 1
+kill.sh: line 16: kill: `-x': not a pid or valid job spec
+-9 -x: 1
+kill.sh: line 17: kill: %5: no such job
+%5: 1
+kill.sh: line 18: kill: `abc': not a pid or valid job spec
+abc: 1
+kill.sh: line 19: kill: (99999999) - No such process
+kill.sh: line 19: kill: `abc': not a pid or valid job spec
+pid abc: 1
+kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]
+-0: 2
+EXIT
+kill.sh: line 21: kill: 128: invalid signal specification
+HUP
+HUP
+kill.sh: line 21: kill: x: invalid signal specification
+INT
+-l: 1
+RTMAX
+kill.sh: line 22: kill: 65: invalid signal specification
+kill.sh: line 22: kill: 257: invalid signal specification
+kill.sh: line 22: kill: 385: invalid signal specification
+-l range: 1
+1
+1
+9
+-l names: 0
+KILL
+TERM
+[exit 0]

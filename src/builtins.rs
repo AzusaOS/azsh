@@ -187,7 +187,12 @@ fn num_arg(sh: &Shell, name: &str, a: Option<&Vec<u8>>, default: i64) -> Result<
 
 fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.opts.interactive && !sh.is_child {
-        let _ = sys::write_all(2, b"exit\n");
+        let word: &[u8] = if sh.edit.login {
+            b"logout\n"
+        } else {
+            b"exit\n"
+        };
+        let _ = sys::write_all(2, word);
     }
     if sh.exit_blocked(false) {
         return Ok(1);
@@ -217,7 +222,12 @@ fn return_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.error("return: can only `return' from a function or sourced script");
         return Ok(2);
     }
-    let status = sh.default_exit_status();
+    // In a `RETURN` trap, `$?` as it is (as bash; `exit` differs).
+    let status = if sh.traps.in_return {
+        sh.status
+    } else {
+        sh.default_exit_status()
+    };
     let n = num_arg(sh, "return", a.get(1), status as i64)?;
     Err(Flow::Return((n & 0xff) as i32))
 }
@@ -433,7 +443,7 @@ const LONG_OPTIONS: &[ShellOption] = &[
         b'm',
         |s| s.opts.monitor,
         |s, on| {
-            s.set_monitor(on);
+            s.set_monitor(on, false);
         },
     ),
     (

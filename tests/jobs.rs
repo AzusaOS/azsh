@@ -94,7 +94,8 @@ fn err_debug_return_traps() {
     );
     assert_eq!(
         out("g() { trap 'echo RET $?' RETURN; return 3; }; g; echo g=$?"),
-        "RET 3\ng=3\n"
+        // `$?` is that of the last command before `return`, as in bash.
+        "RET 0\ng=3\n"
     );
     // set -e: the ERR trap runs before the shell exits.
     let (o, _, st) = run("set -e; trap 'echo err' ERR; false; echo no");

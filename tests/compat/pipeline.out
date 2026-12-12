@@ -1,0 +1,23 @@
+no lastpipe: []
+lastpipe: [x]
+loop: b
+in function: y
+statuses: 1 0 3 3
+pipefail: 2 3 0 3
+negated: 1 m
+closed stdin: c
+with job control: []
+
+subshell flags: hmB
+unset
+( ) | cmd: 1
+simple | cmd: 0
+{ } | cmd: 1
+function | cmd: 1
+cmd | simple: 0
+async: 1
+( ) &: 1
+async pipe: 1
+async in $( ): 2
+(( )) | cmd: 3
+[exit 4]

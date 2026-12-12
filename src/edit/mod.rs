@@ -1206,21 +1206,16 @@ pub fn run_startup(sh: &mut Shell, s: &Startup) -> Option<i32> {
     None
 }
 
-/// What runs when an interactive shell ends: `~/.azsh_logout` for a login
-/// shell, then the history is saved.
-pub fn on_exit(sh: &mut Shell, s: &Startup) {
-    if s.login && s.interactive {
-        logout(sh);
-    }
+/// What runs when an interactive shell ends: the history is saved
+/// (`~/.azsh_logout` ran in [`Shell::finish`]).
+pub fn on_exit(sh: &mut Shell, _s: &Startup) {
     save(sh);
 }
 
-/// A non-interactive login shell that ran `exit` sources
-/// `~/.azsh_logout`, as bash does.
-pub fn logout_after_exit(sh: &mut Shell) {
-    if sh.edit.login && !sh.opts.interactive && sh.edit.exit_called {
-        logout(sh);
-    }
+/// Whether the shell, ending, sources `~/.azsh_logout`: a login shell
+/// that is interactive or ran `exit`, as bash.
+pub fn logs_out(sh: &Shell) -> bool {
+    sh.edit.login && !sh.is_child && (sh.opts.interactive || sh.edit.exit_called)
 }
 
 /// Sources `~/.azsh_logout` (a login shell is leaving).

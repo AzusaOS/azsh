@@ -213,6 +213,9 @@ pub struct Traps {
     /// `$?` when the running trap started: what `exit` and `return`
     /// without a number use in it (but in a `DEBUG` trap).
     pub saved_status: Option<i32>,
+    /// While the `EXIT` trap runs: the status the shell exits with,
+    /// which an error ending the shell (`${x?}`) leaves as it is.
+    pub exiting: Option<i32>,
     /// In a subshell, the traps of the parent, which `trap` shows until
     /// one is set (so that `saved=$(trap)` works, as POSIX asks).
     pub inherited: Option<Box<Traps>>,
@@ -248,6 +251,7 @@ impl Traps {
             in_err: false,
             in_return: false,
             saved_status: None,
+            exiting: None,
             inherited: None,
             depth: 0,
         }
@@ -404,6 +408,7 @@ impl Shell {
         let mut parent = self.traps.clone();
         parent.inherited = None;
         self.traps.inherited = Some(Box::new(parent));
+        self.traps.exiting = None;
         for t in &mut self.traps.sig {
             if t.as_ref().is_some_and(|c| !c.is_empty()) {
                 *t = None;
@@ -539,6 +544,8 @@ impl Shell {
         if signal == sig::SIGHUP {
             self.hangup_all_jobs();
         }
+        // No `~/.azsh_logout` for a shell killed.
+        self.edit.login = false;
         self.finish(128 + signal);
         sys::default_signal(signal);
         let _ = sys::kill(sys::getpid() as i32, signal);
@@ -648,7 +655,10 @@ impl Shell {
     /// Runs the `EXIT` trap, once.
     pub fn run_exit_trap(&mut self) -> Result<(), Flow> {
         if let Some(cmd) = self.traps.sig[0].take() {
-            self.run_trap(&cmd, TrapKind::Exit)?;
+            let old = self.traps.exiting.replace(self.status);
+            let r = self.run_trap(&cmd, TrapKind::Exit);
+            self.traps.exiting = old;
+            r?;
         }
         Ok(())
     }
