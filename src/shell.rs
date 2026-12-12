@@ -35,6 +35,20 @@ pub enum Flow {
     Discard(bool),
 }
 
+/// The line the redirections of a compound command report errors on:
+/// where the command was read to, as bash (past the bodies of its
+/// here-documents).
+fn redirs_line(redirs: &[Redirect]) -> usize {
+    redirs
+        .iter()
+        .map(|r| match &r.target {
+            RedirTarget::HereDoc(body, _) => r.line.max(body.borrow().end_line),
+            RedirTarget::Word(_) => r.line,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// How [`Shell::run_text`] runs a text: what its errors end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextKind {
@@ -1223,9 +1237,7 @@ impl Shell {
                 };
                 self.set_bash_command(&crate::print::command(cmd));
                 self.forget_inherited_jobs();
-                if let Some(r) = redirs.first() {
-                    self.set_lineno(r.line);
-                }
+                self.set_lineno(redirs_line(redirs));
                 match self.apply_redirects(redirs, false) {
                     Ok(_) => self.run_program_ending(p, true),
                     Err(f) => flow_status(f),
@@ -1296,9 +1308,7 @@ impl Shell {
             }
             Command::Compound(c, redirs) => {
                 // Errors are on the line of the redirections, as in bash.
-                if let Some(r) = redirs.first() {
-                    self.set_lineno(r.line);
-                }
+                self.set_lineno(redirs_line(redirs));
                 let saved = match self.apply_redirects(redirs, true) {
                     Ok(s) => s,
                     Err(f) => return flow_status(f),

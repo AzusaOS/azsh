@@ -442,4 +442,6 @@ pub struct HereDocBody {
     pub word: Word,
     /// The lines as read (tabs stripped for `<<-`), printed back as is.
     pub text: Vec<u8>,
+    /// The line of its delimiter: where the command it ends was read to.
+    pub end_line: usize,
 }

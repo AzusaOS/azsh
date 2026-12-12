@@ -499,7 +499,11 @@ impl<'a> Parser<'a> {
             let mut p = Parser::new(&body);
             p.parse_word(Mode::HereDoc)?
         };
-        *hd.body.borrow_mut() = HereDocBody { word, text: body };
+        *hd.body.borrow_mut() = HereDocBody {
+            word,
+            text: body,
+            end_line: *line_no,
+        };
         Ok(())
     }
 
@@ -1527,7 +1531,13 @@ impl<'a> Parser<'a> {
         // Where the first word is, as written: `name()` makes it a
         // function's name.
         let mut first_word = 0..0;
+        // As bash, the command is on the line its first part ends on.
+        let mut first = true;
         loop {
+            if first && cmd.words.len() + cmd.assigns.len() + cmd.redirects.len() == 1 {
+                cmd.line = self.line();
+                first = false;
+            }
             self.skip_blanks();
             if let Some(r) = self.try_redirect()? {
                 cmd.redirects.push(r);
