@@ -71,33 +71,62 @@ azsh [options] -c command [name [args...]]
 azsh --applet name [args...]
 ```
 
-Options: `-c`, `-s`, `-i`, `-e`, `-u`, `-x`, `-f`, `-C`, `-n`, `-o name`,
+Options: `-c`, `-s`, `-i`, `-l`/`--login`, every `set` letter and `-o name`,
+`--norc`, `--noprofile`, `--rcfile FILE`, `--posix`,
 `--system-path`, `--applet`, `--applets`, `--version`.
+
+Interactive shells read `~/.azshrc`; login shells read `/etc/profile`, then
+`~/.azsh_profile` or `~/.profile`, and `~/.azsh_logout` on exit. History
+goes to `~/.azsh_history`.
 
 ## What works
 
-- Simple commands, pipelines (`|`, `|&`), lists (`;`, `&`, `&&`, `||`, `!`)
-- `if`, `while`, `until`, `for ... in`, `case` (with `;;`, `;&`, `;;&`),
-  `{ }`, `( )`, functions (`f() {}`, `function f {}`) with `local`
-- `[[ ]]` (no `=~` yet), `(( ))`, `$(( ))` with the full C operator set
-- Quoting: `'...'`, `"..."`, `$'...'`, backslashes
-- Expansions: `$var`, `${var}`, `${#var}`, `${var:-w}`, `:=`, `:?`, `:+`,
-  `#`, `##`, `%`, `%%`, special parameters, `~`, `$(...)`, `` `...` ``,
-  field splitting on `IFS`, globbing (`*`, `?`, `[...]`, classes)
-- Redirections: `<`, `>`, `>>`, `>|`, `<>`, `<&`, `>&`, `&>`, `&>>`,
-  `<<`, `<<-`, `<<<`, `N>&-`
-- Builtins: `:`, `.`/`source`, `[`/`test`, `break`, `builtin`, `cd`,
-  `command`, `continue`, `echo`, `eval`, `exec`, `exit`, `export`, `false`,
-  `hash`, `local`, `printf`, `pwd`, `read`, `readonly`, `return`, `set`,
-  `shift`, `trap` (`EXIT` only), `true`, `type`, `umask`, `unset`, `wait`
-- `set -e`, `-u`, `-x`, `-f`, `-C`, `-n`, `-o pipefail`
+Behaviour is checked against bash 5.3 by differential tests: the expected
+outputs in `tests/` come from bash.
+
+- **Grammar**: pipelines (`|`, `|&`), lists, `!`, `time [-p]`, `if`,
+  `while`, `until`, `for ... in`, `for ((;;))`, `select`, `case` (`;;`,
+  `;&`, `;;&`), `{ }`, `( )`, functions, `coproc`, `[[ ]]` (with `=~`),
+  `(( ))`, aliases, here-documents and here-strings, `set -v`, bash-style
+  syntax errors
+- **Expansions**: brace expansion, tilde (`~`, `~user`, `~+`, `~-`, after
+  `=`/`:` in assignments), every `${...}` operator (substrings,
+  `/pat/rep`, case changes, `${!name}`, `${!prefix*}`, `@Q` and the other
+  transformations), command substitution, `$(( ))` and `$[ ]`, process
+  substitution `<(...)`/`>(...)`, field splitting, pathname expansion with
+  extglob, globstar, nullglob, failglob, dotglob, nocaseglob, GLOBIGNORE
+- **Variables**: indexed and associative arrays, `+=`, attributes
+  (`declare -aAilunrxg`), namerefs, `local`, `RANDOM`, `SECONDS`,
+  `LINENO`, `FUNCNAME`, `BASH_SOURCE`, `PIPESTATUS`, `BASH_REMATCH`,
+  `DIRSTACK` and the other special variables; `BASH_VERSION` reads as bash
+  5.2 for script compatibility, `AZSH_VERSION` is azsh's own
+- **Job control**: process groups, terminal handoff, Ctrl-Z, `jobs`, `fg`,
+  `bg`, `disown`, `suspend`, `wait -n/-f/-p`, `kill` with job specs
+- **Traps**: every signal, `EXIT`, `ERR`, `DEBUG`, `RETURN`
+- **Interactive**: an emacs-style line editor (search, kill ring, undo,
+  UTF-8 and wide characters), history with `!` expansion, `history`, `fc`,
+  programmable completion (`complete`, `compgen`, `compopt`) where command
+  names also come from apkg (`@/bin` entries are listed through the
+  daemon), bash prompt escapes
+- **Builtins**: all of bash's except those listed below, including
+  `printf` with every conversion and `%(fmt)T` (local time from TZif
+  files), `getopts`, `read` with its options, `mapfile`, `declare`, `let`,
+  `shopt`, `pushd`/`popd`/`dirs`, `ulimit`, `times`, `help`, `enable`,
+  `caller`
 
 ## Not yet
 
-Arrays, `+=`, brace expansion, aliases, job control (`fg`, `bg`, `jobs`,
-process groups), signal traps, `=~`, `for ((;;))`, `${var/pat/rep}` and
-substring expansion, `getopts`, line editing and history, `$LINENO`, local
-time zones in `ls -l` (times are UTC).
+- vi editing mode, `bind` and inputrc
+- `HISTTIMEFORMAT`, `histverify`, `lithist`
+- `set -b` (immediate job notification), `set -k`, `set -t`
+- DEBUG traps before compound commands; `extdebug`
+- `BASH_ARGV`/`BASH_ARGC`, `declare -c`
+- `-O`/`+O shopt_name` on the command line
+- An assignment to a read-only variable does not abort the rest of the
+  line as in bash
+- Error messages are prefixed `azsh:` rather than `script: line N:`
+- `printf` floats are 64-bit (bash uses long double)
+- Locale-aware collation (sorting is by byte); locales other than UTF-8
 
 ## Design
 
@@ -110,9 +139,13 @@ Rust code after `fork` sound under fullrust.
 
 | Module | |
 |---|---|
-| `parser`, `ast` | recursive-descent parser, one complete command at a time |
-| `shell`, `expand`, `redir` | execution, word expansion, redirections |
-| `builtins`, `test`, `arith` | builtin commands, `test`/`[[ ]]`, arithmetic |
+| `parser`, `ast`, `print` | recursive-descent parser (one complete command at a time, aliases), and the tree printed back as text |
+| `shell`, `expand`, `params`, `redir`, `procsub`, `brace` | execution, word expansion, parameters, redirections |
+| `vars`, `arith` | variables, arrays and attributes; arithmetic |
+| `glob`, `regex` | patterns with extglob, pathname expansion; POSIX extended regular expressions |
+| `jobs`, `trap` | job control, signals and traps |
+| `edit` | line editor, history, completion, prompts, startup files |
+| `builtins*`, `printf`, `test`, `shopt`, `tz` | builtin commands; time zones |
 | `path`, `apkg` | `PATH` rewrite, lookup, apkg ioctl client |
 | `applets` | fallback utilities |
 | `sys` | the system layer over oscall |

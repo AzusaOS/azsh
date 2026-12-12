@@ -205,7 +205,7 @@ fn time_keyword() {
 #[test]
 fn time_negation() {
     check(
-        r#"TIMEFORMAT=; time true; ! time false; echo $?; time ! true; echo $?; true | time -p false 2>/dev/null; echo $?"#,
+        r#"TIMEFORMAT=; time true; ! time false; echo $?; time ! true; echo $?; true | PATH=/nonexistent time -p false 2>/dev/null; echo $?"#,
         r#"0
 1
 127
