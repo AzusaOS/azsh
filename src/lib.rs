@@ -29,6 +29,7 @@ pub mod apkg;
 pub mod applets;
 pub mod arith;
 pub mod ast;
+mod brace;
 pub mod builtins;
 pub mod builtins_jobs;
 mod expand;
@@ -37,8 +38,11 @@ pub mod jobs;
 pub mod parser;
 pub mod path;
 pub mod print;
+mod procsub;
 mod redir;
+pub mod regex;
 pub mod shell;
+pub mod shopt;
 pub mod sys;
 pub mod test;
 pub mod trap;
@@ -248,6 +252,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     }
 
     sh.opts.interactive = force_interactive || (sys::isatty(0) && sys::isatty(2));
+    sh.shopt.expand_aliases = sh.opts.interactive;
     if sh.opts.interactive {
         // Job control is on by default in an interactive shell (`+m` on
         // the command line turns it off).

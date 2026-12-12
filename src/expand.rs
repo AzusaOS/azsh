@@ -120,19 +120,12 @@ impl Shell {
     /// Expands command words into fields.
     pub fn expand_words(&mut self, words: &[Word]) -> Result<Vec<Vec<u8>>, Flow> {
         let mut out = Vec::new();
-        for w in words {
+        for w in words.iter().flat_map(crate::brace::expand) {
             let mut f = Fields::default();
-            self.expand_parts(w, &mut f, Ctx::Fields, false)?;
+            self.expand_parts(&w, &mut f, Ctx::Fields, false)?;
             f.finish(false);
             for (text, pat) in f.done {
-                if !self.opts.noglob && glob::has_magic(&pat) {
-                    let matches = glob::glob(&pat);
-                    if !matches.is_empty() {
-                        out.extend(matches);
-                        continue;
-                    }
-                }
-                out.push(text);
+                self.glob_field(text, &pat, &mut out)?;
             }
         }
         Ok(out)
@@ -213,6 +206,10 @@ impl Shell {
                 WordPart::CmdSub(prog) => {
                     let out = self.command_substitution(prog);
                     self.emit(f, &out, ctx, in_dq);
+                }
+                WordPart::ProcSub(write, prog) => {
+                    let path = self.process_substitution(prog, *write)?;
+                    f.quoted(&path);
                 }
                 WordPart::Arith(expr) => {
                     let text = self.expand_string(expr)?;
@@ -461,17 +458,71 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// The file name generation options from `shopt` and `GLOBIGNORE`.
+    fn glob_opts(&self) -> glob::GlobOpts {
+        let o = &self.shopt;
+        let ignore = self
+            .vars
+            .get(b"GLOBIGNORE")
+            .map(|v| {
+                v.split(|&b| b == b':')
+                    .filter(|p| !p.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect()
+            })
+            .unwrap_or_default();
+        glob::GlobOpts {
+            extglob: o.extglob,
+            nocase: o.nocaseglob,
+            dotglob: o.dotglob,
+            globstar: o.globstar,
+            no_skipdots: !o.globskipdots,
+            ignore,
+        }
+    }
+
+    /// File name generation for one field (`pat` is its pattern form):
+    /// the matches, or the field itself, nothing (`nullglob`) or an
+    /// error (`failglob`) when there is none.
+    fn glob_field(&self, text: Vec<u8>, pat: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), Flow> {
+        if self.opts.noglob || !glob::has_magic_with(pat, self.shopt.extglob) {
+            out.push(text);
+            return Ok(());
+        }
+        let matches = glob::glob_with(pat, &self.glob_opts());
+        if !matches.is_empty() {
+            out.extend(matches);
+        } else if self.shopt.failglob {
+            self.error(format!("no match: {}", lossy(&text)));
+            return Err(self.expansion_failure());
+        } else if !self.shopt.nullglob {
+            out.push(text);
+        }
+        Ok(())
+    }
+}
+
 /// Removes the shortest or longest prefix or suffix of `v` matching `pat`.
+/// Cuts only between characters.
 fn trim<'a>(v: &'a [u8], pat: &[u8], prefix: bool, longest: bool) -> &'a [u8] {
-    let n = v.len();
+    let p = glob::Pattern::new(
+        pat,
+        glob::MatchOpts {
+            extglob: true,
+            ..glob::MatchOpts::default()
+        },
+    );
+    let (chars, offs) = glob::decode(v);
+    let n = chars.len();
     let mut cuts: Box<dyn Iterator<Item = usize>> = if longest {
         Box::new((0..=n).rev())
     } else {
         Box::new(0..=n)
     };
     if prefix {
-        cuts.find(|&i| glob::matches(pat, &v[..i]))
-            .map_or(v, |i| &v[i..])
+        cuts.find(|&i| p.matches_chars(&chars[..i]))
+            .map_or(v, |i| &v[offs[i]..])
     } else {
         // For a suffix, "shortest" means starting from the end.
         let mut it: Box<dyn Iterator<Item = usize>> = if longest {
@@ -479,8 +530,8 @@ fn trim<'a>(v: &'a [u8], pat: &[u8], prefix: bool, longest: bool) -> &'a [u8] {
         } else {
             Box::new((0..=n).rev())
         };
-        it.find(|&i| glob::matches(pat, &v[i..]))
-            .map_or(v, |i| &v[..i])
+        it.find(|&i| p.matches_chars(&chars[i..]))
+            .map_or(v, |i| &v[..offs[i]])
     }
 }
 

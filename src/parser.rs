@@ -87,6 +87,8 @@ pub struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
     pending: Vec<PendingHereDoc>,
+    /// Reading the right side of `[[ =~ ]]`: `(`, `)` and `|` are text.
+    regex: bool,
 }
 
 fn is_meta(b: u8) -> bool {
@@ -113,6 +115,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             pending: Vec::new(),
+            regex: false,
         }
     }
 
@@ -744,22 +747,28 @@ impl<'a> Parser<'a> {
             if self.eat_reserved(b"]]") {
                 break;
             }
+            let after_regex_op = matches!(toks.last(), Some(CondToken::Word(w)) if op_is(w, b"=~"));
             let t = if self.eat(b"&&") {
                 CondToken::And
             } else if self.eat(b"||") {
                 CondToken::Or
-            } else if self.eat(b"(") {
+            } else if !after_regex_op && self.eat(b"(") {
                 CondToken::Open
             } else if self.eat(b")") {
                 CondToken::Close
-            } else if self.eat_reserved(b"!") {
+            } else if !(self.starts_with(b"!(") && cond_after_match_op(&toks))
+                && self.eat_reserved(b"!")
+            {
                 CondToken::Not
             } else if self.peek() == Some(b'<') || self.peek() == Some(b'>') {
                 let op = self.src[self.pos..=self.pos].to_vec();
                 self.pos += 1;
                 CondToken::Word(vec![WordPart::Quoted(op)])
             } else {
-                let w = self.parse_word(Mode::Cond)?;
+                self.regex = after_regex_op;
+                let w = self.parse_word(Mode::Cond);
+                self.regex = false;
+                let w = w?;
                 if w.is_empty() {
                     return self.unexpected();
                 }
@@ -780,7 +789,7 @@ impl<'a> Parser<'a> {
             }
             match self.peek() {
                 None => break,
-                Some(b) if is_meta(b) => {
+                Some(b) if is_meta(b) && !self.at_procsub() => {
                     // `name()`: a function definition.
                     if b == b'('
                         && cmd.words.len() == 1
@@ -864,6 +873,10 @@ impl<'a> Parser<'a> {
         let Some(&(tok, op)) = ops.iter().find(|(t, _)| after.starts_with(t)) else {
             return Ok(None);
         };
+        if digits == 0 && (tok == b"<" || tok == b">") && after.get(1) == Some(&b'(') {
+            // `<(cmd)`: a process substitution, not a redirection.
+            return Ok(None);
+        }
         if digits > 0 && tok[0] == b'&' {
             return Ok(None);
         }
@@ -903,11 +916,20 @@ impl<'a> Parser<'a> {
         Ok(Some(Redirect { fd, op, target }))
     }
 
+    /// At `<(` or `>(`: a process substitution.
+    fn at_procsub(&self) -> bool {
+        matches!(self.peek(), Some(b'<' | b'>')) && self.peek_at(1) == Some(b'(')
+    }
+
     /// Parses one word in `mode`. Empty when there is none here.
     fn parse_word(&mut self, mode: Mode) -> R<Word> {
         let mut parts: Word = Vec::new();
         let mut lit: Vec<u8> = Vec::new();
         let mut arith_depth = 0usize;
+        // Inside `@(...)` (an extended pattern) or the parentheses of a
+        // regular expression, where blanks and operators are text.
+        let mut group_depth = 0usize;
+        let regex = std::mem::take(&mut self.regex);
 
         fn flush(parts: &mut Word, lit: &mut Vec<u8>, quoted: bool) {
             if !lit.is_empty() {
@@ -949,6 +971,35 @@ impl<'a> Parser<'a> {
                     _ => break,
                 }
             };
+            if matches!(mode, Mode::Normal | Mode::Cond) {
+                let opens = b == b'('
+                    && (group_depth > 0
+                        || regex
+                        || matches!(lit.last(), Some(b'?' | b'*' | b'+' | b'@' | b'!')));
+                let inside = group_depth > 0 && is_meta(b);
+                if opens {
+                    group_depth += 1;
+                } else if group_depth > 0 && b == b')' {
+                    group_depth -= 1;
+                }
+                if opens || inside || (regex && b == b'|' && self.peek_at(1) != Some(b'|')) {
+                    lit.push(b);
+                    self.pos += 1;
+                    continue;
+                }
+                if mode == Mode::Normal && !regex && self.at_procsub() {
+                    flush(&mut parts, &mut lit, text_quoted);
+                    let write = b == b'>';
+                    self.pos += 2;
+                    let prog = self.parse_compound_list(&[])?;
+                    self.skip_linebreaks()?;
+                    if !self.eat(b")") {
+                        return self.unexpected();
+                    }
+                    parts.push(WordPart::ProcSub(write, prog));
+                    continue;
+                }
+            }
             match mode {
                 Mode::Normal | Mode::Cond if is_meta(b) => break,
                 Mode::DQuote if b == b'"' => break,
@@ -1265,6 +1316,18 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Whether `w` is the plain word `op`.
+fn op_is(w: &Word, op: &[u8]) -> bool {
+    matches!(w.as_slice(), [WordPart::Lit(s)] if s == op)
+}
+
+/// Whether the last `[[ ]]` token is a pattern-matching operator, so that
+/// `!(` next starts an extended pattern rather than negating.
+fn cond_after_match_op(toks: &[CondToken]) -> bool {
+    matches!(toks.last(), Some(CondToken::Word(w))
+        if op_is(w, b"==") || op_is(w, b"=") || op_is(w, b"!="))
+}
+
 /// The text of a word with quotes removed and no expansion: for
 /// here-document delimiters.
 fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
@@ -1280,7 +1343,7 @@ fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
                 out.push(b'$');
                 out.extend_from_slice(&p.name);
             }
-            WordPart::CmdSub(_) | WordPart::Arith(_) => {}
+            WordPart::CmdSub(_) | WordPart::Arith(_) | WordPart::ProcSub(..) => {}
         }
     }
 }

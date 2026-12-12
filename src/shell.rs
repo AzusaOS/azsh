@@ -111,6 +111,13 @@ pub struct Shell {
     pub func_depth: u32,
     /// Nesting of `.`/`source`, for `return`.
     pub source_depth: u32,
+    /// `shopt` options.
+    pub shopt: crate::shopt::ShoptOptions,
+    /// The whole match and the groups of the last `[[ =~ ]]` (what
+    /// `BASH_REMATCH` holds).
+    pub rematch: Vec<Vec<u8>>,
+    /// Process substitutions in use: the shell's descriptor and the pid.
+    pub procsubs: Vec<(i32, u32)>,
 }
 
 /// Bytes of a value, for messages.
@@ -177,6 +184,9 @@ impl Shell {
             loop_depth: 0,
             func_depth: 0,
             source_depth: 0,
+            shopt: crate::shopt::ShoptOptions::default(),
+            rematch: Vec::new(),
+            procsubs: Vec::new(),
         }
     }
 
@@ -406,7 +416,12 @@ impl Shell {
                 self.status = 0;
                 continue;
             }
-            let (status, errexit_applies) = self.run_and_or(&item.and_or)?;
+            let mark = self.procsubs.len();
+            let r = self.run_and_or(&item.and_or);
+            if self.procsubs.len() > mark {
+                self.close_procsubs(mark);
+            }
+            let (status, errexit_applies) = r?;
             self.status = status;
             self.run_pending_traps()?;
             if status != 0 && errexit_applies && self.no_errexit == 0 {
@@ -834,7 +849,7 @@ impl Shell {
                     let mut hit = false;
                     for p in &arms[i].patterns {
                         let pat = self.expand_pattern(p)?;
-                        if crate::glob::matches(&pat, &subject) {
+                        if crate::glob::matches_with(&pat, &subject, self.shopt.match_opts()) {
                             hit = true;
                             break;
                         }

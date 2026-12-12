@@ -24,6 +24,10 @@ pub enum WordPart {
     CmdSub(Program),
     /// `$((...))`: the expression, expanded before it is evaluated.
     Arith(Word),
+    /// `<(...)` (`false`) or `>(...)` (`true`): process substitution,
+    /// replaced by a `/dev/fd/N` path to read the command's output from
+    /// or write its input to.
+    ProcSub(bool, Program),
 }
 
 /// A parameter expansion.

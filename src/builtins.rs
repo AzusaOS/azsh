@@ -61,6 +61,7 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
         b"builtin" => builtin,
         b"source" => dot,
         b"umask" => umask,
+        b"shopt" => crate::shopt::shopt,
         _ => return None,
     })
 }
@@ -69,8 +70,8 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
 pub const NAMES: &[&str] = &[
     ":", ".", "[", "break", "builtin", "cd", "command", "continue", "echo", "eval", "exec", "exit",
     "export", "false", "hash", "local", "printf", "pwd", "read", "readonly", "return", "set",
-    "shift", "source", "test", "trap", "true", "type", "umask", "unset", "wait", "jobs", "fg",
-    "bg", "disown", "suspend", "kill", "ulimit", "times",
+    "shift", "shopt", "source", "test", "trap", "true", "type", "umask", "unset", "wait", "jobs",
+    "fg", "bg", "disown", "suspend", "kill", "ulimit", "times",
 ];
 
 fn out(s: &[u8]) -> i32 {

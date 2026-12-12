@@ -1,7 +1,8 @@
 //! `test`, `[` and `[[ ]]`.
 
-use crate::ast::{CondToken, Word};
+use crate::ast::{CondToken, Word, WordPart};
 use crate::glob;
+use crate::regex;
 use crate::shell::{Exec, Flow, Shell, lossy};
 
 /// A unary file or string test.
@@ -330,10 +331,16 @@ impl C<'_> {
                     return match op.as_slice() {
                         b"==" | b"=" | b"!=" => {
                             let pat = sh.expand_pattern(rhs)?;
-                            let m = glob::matches(&pat, &lhs);
+                            // [[ ]] always has extended patterns.
+                            let opts = glob::MatchOpts {
+                                extglob: true,
+                                nocase: sh.shopt.nocasematch,
+                                period: false,
+                            };
+                            let m = glob::matches_with(&pat, &lhs, opts);
                             Ok(if op == b"!=" { !m } else { m })
                         }
-                        b"=~" => Err(syntax(sh, "=~ is not supported yet")),
+                        b"=~" => regex_match(sh, &lhs, rhs),
                         _ => {
                             let r = sh.expand_string(rhs)?;
                             binary(&lhs, &op, &r).map_err(|e| syntax(sh, &e))
@@ -346,6 +353,60 @@ impl C<'_> {
                 Ok(!sh.expand_string(w)?.is_empty())
             }
             _ => Err(syntax(sh, "expression expected")),
+        }
+    }
+}
+
+/// The regular expression of the right side of `=~`: quoted parts match
+/// literally, unquoted ones are regular expression syntax.
+fn regex_text(sh: &mut Shell, w: &Word) -> Result<Vec<u8>, Flow> {
+    let mut re = Vec::new();
+    for part in w {
+        match part {
+            WordPart::Lit(s) => re.extend_from_slice(s),
+            WordPart::Quoted(s) => regex::escape(s, &mut re),
+            WordPart::DQuote(_) => {
+                let text = sh.expand_string(&vec![part.clone()])?;
+                regex::escape(&text, &mut re);
+            }
+            _ => {
+                let text = sh.expand_string(&vec![part.clone()])?;
+                re.extend_from_slice(&text);
+            }
+        }
+    }
+    Ok(re)
+}
+
+/// `lhs =~ rhs`: sets `BASH_REMATCH` (for now the whole match as a
+/// scalar; every group is in [`Shell::rematch`]). An invalid regular
+/// expression makes the whole `[[ ]]` give 2.
+fn regex_match(sh: &mut Shell, lhs: &[u8], rhs: &Word) -> Result<bool, Flow> {
+    let re = regex_text(sh, rhs)?;
+    let rx = match regex::Regex::new(&re, sh.shopt.nocasematch) {
+        Ok(rx) => rx,
+        Err(e) => {
+            sh.error(format!(
+                "[[: invalid regular expression `{}': {e}",
+                lossy(&re)
+            ));
+            return Err(Flow::Error(2));
+        }
+    };
+    match rx.captures(lhs) {
+        Some(groups) => {
+            sh.rematch = groups
+                .iter()
+                .map(|g| g.map_or_else(Vec::new, |(a, b)| lhs[a..b].to_vec()))
+                .collect();
+            let whole = sh.rematch[0].clone();
+            let _ = sh.vars.set(b"BASH_REMATCH", whole);
+            Ok(true)
+        }
+        None => {
+            sh.rematch.clear();
+            let _ = sh.vars.unset(b"BASH_REMATCH");
+            Ok(false)
         }
     }
 }
