@@ -146,10 +146,8 @@ script give the same results under azsh as under bash.
 
 ## Not yet
 
-- `export -f` (functions in the environment as `BASH_FUNC_name%%`)
-- `shopt -s lastpipe`
-- A few readline functions (`glob-*-word`, `spell-correct-word`,
-  `dabbrev-expand`), `show-mode-in-prompt`, `colored-stats`
+- `help` long texts for most builtins (only a synopsis)
+- `bash --pretty-print`
 - Locale-aware collation (sorting is by byte); locales other than UTF-8
 
 ## Design
