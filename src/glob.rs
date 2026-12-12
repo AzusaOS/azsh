@@ -457,6 +457,139 @@ impl Pattern {
         }
     }
 
+    /// For each `i` in `0..=text.len()`, whether the pattern matches
+    /// `text[..i]` (all of them in one pass). The `period` option is not
+    /// applied.
+    pub(crate) fn prefix_ends(&self, text: &[u32]) -> Vec<bool> {
+        let mut out = vec![false; text.len() + 1];
+        if self.has_groups {
+            let mut m = Matcher {
+                pat: self,
+                text,
+                memo: HashMap::new(),
+            };
+            for &e in m.ends(0, 0, 0).iter() {
+                out[e] = true;
+            }
+            return out;
+        }
+        self.nfa(self.seqs[0].iter(), text.iter().copied(), &mut out);
+        out
+    }
+
+    /// For each `i` in `0..=text.len()`, whether the pattern matches
+    /// `text[i..]`. The `period` option is not applied.
+    pub(crate) fn suffix_starts(&self, text: &[u32]) -> Vec<bool> {
+        let n = text.len();
+        let mut out = vec![false; n + 1];
+        if self.has_groups {
+            let mut m = Matcher {
+                pat: self,
+                text,
+                memo: HashMap::new(),
+            };
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = m.ends(0, 0, i).binary_search(&n).is_ok();
+            }
+            return out;
+        }
+        // The same automaton, both reversed.
+        let mut rev = vec![false; n + 1];
+        self.nfa(
+            self.seqs[0].iter().rev(),
+            text.iter().rev().copied(),
+            &mut rev,
+        );
+        for (i, r) in rev.into_iter().enumerate() {
+            out[n - i] = r;
+        }
+        out
+    }
+
+    /// Runs the tokens (without groups) as an automaton over `text`,
+    /// marking in `accept[i]` whether the first `i` characters match.
+    fn nfa<'t>(
+        &self,
+        toks: impl Iterator<Item = &'t Tok>,
+        text: impl Iterator<Item = u32>,
+        accept: &mut [bool],
+    ) {
+        let toks: Vec<&Tok> = toks.collect();
+        let m = toks.len();
+        let closure = |set: &mut Vec<bool>| {
+            for p in 0..m {
+                if set[p] && matches!(toks[p], Tok::Star) {
+                    set[p + 1] = true;
+                }
+            }
+        };
+        let mut cur = vec![false; m + 1];
+        cur[0] = true;
+        closure(&mut cur);
+        accept[0] = cur[m];
+        for (i, c) in text.enumerate() {
+            let mut next = vec![false; m + 1];
+            let mut any = false;
+            for p in 0..m {
+                if !cur[p] {
+                    continue;
+                }
+                if matches!(toks[p], Tok::Star) {
+                    next[p] = true;
+                    any = true;
+                } else if self.single(toks[p], c) {
+                    next[p + 1] = true;
+                    any = true;
+                }
+            }
+            if !any {
+                break;
+            }
+            closure(&mut next);
+            accept[i + 1] = next[m];
+            cur = next;
+        }
+    }
+
+    /// Finds a match in `text`: the leftmost, and at it the longest or
+    /// the shortest; `anchor_start`/`anchor_end`: it must start at the
+    /// beginning, end at the end (as `${v/#pat}`, `${v/%pat}`). Returns
+    /// byte offsets. The `period` option is not applied.
+    pub fn find(
+        &self,
+        text: &[u8],
+        longest: bool,
+        anchor_start: bool,
+        anchor_end: bool,
+    ) -> Option<(usize, usize)> {
+        let (chars, offs) = decode(text);
+        let n = chars.len();
+        if anchor_end && !anchor_start {
+            let starts = self.suffix_starts(&chars);
+            let mut it: Box<dyn Iterator<Item = usize>> = if longest {
+                Box::new(0..=n)
+            } else {
+                Box::new((0..=n).rev())
+            };
+            return it.find(|&i| starts[i]).map(|i| (offs[i], offs[n]));
+        }
+        let last_start = if anchor_start { 0 } else { n };
+        for s in 0..=last_start {
+            let ends = self.prefix_ends(&chars[s..]);
+            let pick = if anchor_end {
+                ends[n - s].then_some(n - s)
+            } else if longest {
+                ends.iter().rposition(|&e| e)
+            } else {
+                ends.iter().position(|&e| e)
+            };
+            if let Some(len) = pick {
+                return Some((offs[s], offs[s + len]));
+            }
+        }
+        None
+    }
+
     /// Matching without groups: backtracking to the last `*` only.
     fn simple(&self, toks: &[Tok], text: &[u32]) -> bool {
         let (mut p, mut t) = (0, 0);
@@ -1061,6 +1194,47 @@ mod tests {
             "took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn prefixes_suffixes_and_find() {
+        let texts = ["", "a", "abcabc", "a.b.c", "xaayaa", "é/é/x"];
+        let pats = [
+            "*", "a*", "*c", "*.", ".*", "a?c", "[ab]*", "*a*", "@(a|ab)", "+(a|b)c", "!(*.*)",
+            "*/", "?",
+        ];
+        let opts = MatchOpts {
+            extglob: true,
+            ..MatchOpts::default()
+        };
+        for p in pats {
+            let pat = Pattern::new(p.as_bytes(), opts);
+            for t in texts {
+                let chars = decode(t.as_bytes()).0;
+                let pre = pat.prefix_ends(&chars);
+                let suf = pat.suffix_starts(&chars);
+                for i in 0..=chars.len() {
+                    assert_eq!(
+                        pre[i],
+                        pat.matches_chars(&chars[..i]),
+                        "{p} prefix {i} of {t}"
+                    );
+                    assert_eq!(
+                        suf[i],
+                        pat.matches_chars(&chars[i..]),
+                        "{p} suffix {i} of {t}"
+                    );
+                }
+            }
+        }
+        let p = Pattern::new(b"b*", opts);
+        assert_eq!(p.find(b"abcabc", true, false, false), Some((1, 6)));
+        assert_eq!(p.find(b"abcabc", false, false, false), Some((1, 2)));
+        assert_eq!(p.find(b"abcabc", true, true, false), None);
+        let p = Pattern::new(b"c", opts);
+        assert_eq!(p.find(b"abcabc", true, false, true), Some((5, 6)));
+        let p = Pattern::new(b"*", opts);
+        assert_eq!(p.find("é".as_bytes(), true, false, false), Some((0, 2)));
     }
 
     #[test]

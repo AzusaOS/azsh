@@ -514,24 +514,23 @@ fn trim<'a>(v: &'a [u8], pat: &[u8], prefix: bool, longest: bool) -> &'a [u8] {
         },
     );
     let (chars, offs) = glob::decode(v);
-    let n = chars.len();
-    let mut cuts: Box<dyn Iterator<Item = usize>> = if longest {
-        Box::new((0..=n).rev())
-    } else {
-        Box::new(0..=n)
-    };
     if prefix {
-        cuts.find(|&i| p.matches_chars(&chars[..i]))
-            .map_or(v, |i| &v[offs[i]..])
+        let ends = p.prefix_ends(&chars);
+        let cut = if longest {
+            ends.iter().rposition(|&e| e)
+        } else {
+            ends.iter().position(|&e| e)
+        };
+        cut.map_or(v, |i| &v[offs[i]..])
     } else {
         // For a suffix, "shortest" means starting from the end.
-        let mut it: Box<dyn Iterator<Item = usize>> = if longest {
-            Box::new(0..=n)
+        let starts = p.suffix_starts(&chars);
+        let cut = if longest {
+            starts.iter().position(|&s| s)
         } else {
-            Box::new((0..=n).rev())
+            starts.iter().rposition(|&s| s)
         };
-        it.find(|&i| p.matches_chars(&chars[i..]))
-            .map_or(v, |i| &v[..offs[i]])
+        cut.map_or(v, |i| &v[..offs[i]])
     }
 }
 
