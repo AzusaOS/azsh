@@ -797,8 +797,11 @@ fn job_control_current_and_previous() {
     // stopped current job.
     line(&mut t, "sleep 50 & sleep 50 & sleep 50 &");
     line(&mut t, "kill -STOP %1");
+    // The stop is reported before a prompt only if it arrived before
+    // the shell drew one, which is a race (in bash too): ask for it.
+    line(&mut t, "jobs %1");
     assert!(
-        t.expect("\n[1]+  Stopped                    sleep 50\n"),
+        t.expect("[1]+  Stopped                    sleep 50\n"),
         "{}",
         t.seen
     );
