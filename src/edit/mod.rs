@@ -390,7 +390,7 @@ pub fn sigint_trap(sh: &mut Shell) -> Result<bool, Flow> {
     else {
         return Ok(false);
     };
-    sh.run_trap(&cmd)?;
+    sh.run_trap(&cmd, crate::trap::TrapKind::Signal)?;
     let _ = sys::write_all(2, b"\n");
     Ok(true)
 }
@@ -558,6 +558,36 @@ fn edit_line(
     };
     scr.draw(&sh.edit.editor, prompt);
     let result = loop {
+        if sh.edit.editor.queue_is_empty() && !sh.edit.editor.is_pending() {
+            // Wait for a key; meanwhile, `set -b` job reports and traps.
+            match sh.wait_for_input(fd) {
+                crate::jobs::InputWait::Ready => {}
+                crate::jobs::InputWait::JobsChanged => {
+                    scr.leave(&sh.edit.editor, prompt, b"");
+                    drop(raw.take());
+                    sh.notify_jobs();
+                    raw = terminal::RawMode::enter(fd).ok();
+                    scr.draw(&sh.edit.editor, prompt);
+                    continue;
+                }
+                crate::jobs::InputWait::Interrupted => {
+                    scr.width = terminal::columns(sh.vars.get(b"COLUMNS"));
+                    if crate::trap::any_pending() {
+                        scr.leave(&sh.edit.editor, prompt, b"");
+                        drop(raw.take());
+                        let r = sh.run_pending_traps();
+                        raw = terminal::RawMode::enter(fd).ok();
+                        match r {
+                            Ok(()) => {}
+                            Err(Flow::Exit(n)) => break Read::Exit(n),
+                            Err(_) => break Read::Discard,
+                        }
+                    }
+                    scr.draw(&sh.edit.editor, prompt);
+                    continue;
+                }
+            }
+        }
         let hist = std::mem::take(&mut sh.edit.history.entries);
         let ed = &mut sh.edit.editor;
         let out = if let Some(b) = ed.queued() {

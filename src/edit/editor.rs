@@ -318,6 +318,11 @@ impl Editor {
         (t > 0).then_some(t as u64)
     }
 
+    /// Whether no byte waits in the queue of [`Editor::queued`].
+    pub fn queue_is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     /// The next byte a macro or `.` put back, to be fed before any from
     /// the terminal.
     pub fn queued(&mut self) -> Option<u8> {

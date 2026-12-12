@@ -1449,7 +1449,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 let trapped = crate::edit::sigint_trap(sh)?;
                 sh.status = n;
                 if sh.opts.interactive && !sh.is_child {
-                    return Err(Flow::Error(n));
+                    return Err(Flow::Discard(false));
                 }
                 if !trapped {
                     crate::trap::set_pending(sys::sig::SIGINT);

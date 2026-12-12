@@ -493,6 +493,19 @@ fn on_terminal(home: &Path, env: &[(&str, &str)], keys: &[&[u8]]) -> Option<Stri
         .stdin(slave.try_clone().unwrap())
         .stdout(slave.try_clone().unwrap())
         .stderr(slave);
+    // A session of its own, with the terminal as its controlling one,
+    // for job control.
+    // SAFETY: only system calls run between fork and exec.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            use oscall::raw::linux::syscall;
+            const TIOCSCTTY: usize = 0x540E;
+            let _ = syscall!(SETSID);
+            let _ = syscall!(IOCTL, 0usize, TIOCSCTTY, 0usize);
+            Ok(())
+        });
+    }
     let mut child = cmd.spawn().expect("start azsh");
     // The terminal's other end is the child's only.
     drop(cmd);
@@ -598,4 +611,30 @@ fn history_expansion_leaves_parameters() {
     );
     assert_eq!(o, "prev\n[]\n;\n1\n", "{e}");
     assert!(!e.contains("event not found"), "{e}");
+}
+
+#[test]
+fn set_b_reports_while_editing() {
+    let d = scratch("setb");
+    let Some(text) = on_terminal(
+        &d,
+        &[],
+        &[
+            b"set -b; sleep 0.2 &\r",
+            b"ech",
+            b"",
+            b"",
+            b"",
+            b"o x\r",
+            b"exit\r",
+        ],
+    ) else {
+        return;
+    };
+    // The report comes on a line of its own, then the line is drawn
+    // again and editing goes on.
+    let done = text.find("Done").expect(&text);
+    let after = &text[done..];
+    assert!(after.contains("P> ech"), "{text}");
+    assert!(after.contains("\r\nx\r\n"), "{text}");
 }
