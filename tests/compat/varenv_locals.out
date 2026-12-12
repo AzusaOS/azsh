@@ -1,0 +1,68 @@
+|0|12|
+declare -x x="12"
+|y|
+declare -x z="y"
+|y|
+declare -x z="y"
+declare -x v="1"
+varenv_locals.sh: line 9: declare: v: not found
+declare -x v="3"
+declare -x v="3"
+g: , 
+f: , 
+FIN: asdf fdsa, asdf fdsa
+varenv_locals.sh: line 15: bbb: unique: cannot convert indexed to associative array
+varenv_locals.sh: line 15: declare: unique: cannot convert indexed to associative array
+after bbb: 1
+varenv_locals.sh: line 17: f: a: cannot convert indexed to associative array
+varenv_locals.sh: line 17: declare: a: cannot convert indexed to associative array
+in 1
+0
+varenv_locals.sh: line 18: a: cannot convert indexed to associative array
+varenv_locals.sh: line 18: declare: a: cannot convert indexed to associative array
+in 1
+0
+varenv_locals.sh: line 19: a: cannot convert indexed to associative array
+varenv_locals.sh: line 19: declare: a: cannot convert indexed to associative array
+in 1
+declare -- a
+0
+declare -a a=([0]="1")
+declare -A foo=([0]="help" )
+declare -A foo=([zero]="zero" [one]="one" )
+declare -A foo=([one]="one" [zero]="zero" )
+declare -- foo
+declare -Ax foo=([0]="abc" [one]="one" [zero]="zero" )
+declare -x var="value"
+declare -- var="one"
+declare -x var="value"
+declare -- var="outside"
+varenv_locals.sh: line 26: `a[0]': not a valid identifier
+0
+declare -a a=([0]="1")
+varenv_locals.sh: line 26: `a[0]': not a valid identifier
+declare -a a=([0]="x")
+declare -x c="(3)"
+declare -x c="(x y z)"
+declare -x c="(a)"
+varenv_locals.sh: line 27: `a[1+1]': not a valid identifier
+varenv_locals.sh: line 27: declare: c: not found
+varenv_locals.sh: line 28: `var[0]': not a valid identifier
+1
+declare -A A=([x#]="22" [=]="12" [a~]="26" [";"]="24" [:]="15" [/]="17" [.]="16" [-]="11" [,]="14" [+]="18" ["*"]="2" ["'"]="7" ["&"]="25" [%]="13" ["\$"]="6" ["#"]="21" ["\""]="8" ["!"]="10" [" "]="5" [":~"]="27" ["^"]="19" ["\\"]="20" ["@"]="1" ["~"]="9" ["{"]="23" [x]="4" ["a b"]="3" )
+declare -A var=([0]="X" )
+varenv_locals.sh: line 32: f: var: cannot convert indexed to associative array
+varenv_locals.sh: line 32: declare: var: cannot convert indexed to associative array
+declare -a var=([0]="12")
+declare -A v=([1]="one" [0]="7" )
+declare -- var
+declare -- var="global"
+declare -- var="f1"
+aaa 1 2 3
+ccc 9
+declare -- v
+declare -x v
+declare -- v
+3+1
+varenv_locals.sh: line 38: unset: r: cannot unset: readonly variable
+[exit 1]

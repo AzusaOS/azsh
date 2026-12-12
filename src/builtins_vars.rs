@@ -47,6 +47,8 @@ struct Attrs {
     readonly: Option<bool>,
     exported: Option<bool>,
     trace: Option<bool>,
+    /// `-I`: a new local starts with what it hides (`localvar_inherit`).
+    inherit: bool,
 }
 
 impl Attrs {
@@ -428,7 +430,7 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
                 (Mode::Declare | Mode::Local, b'r') => attrs.readonly = Some(on),
                 (Mode::Declare | Mode::Local, b'x') => attrs.exported = Some(on),
                 (Mode::Declare | Mode::Local, b't') => attrs.trace = Some(on),
-                (Mode::Declare | Mode::Local, b'I') => {}
+                (Mode::Declare | Mode::Local, b'I') => attrs.inherit = on,
                 _ => {
                     let opt = format!("{}{}", arg[0] as char, c as char);
                     crate::builtins::invalid_option(sh, &bname, &opt);
@@ -701,38 +703,64 @@ fn declare_one(
         ));
         return Err(Flow::Error(1));
     }
-    // `declare a=(...)` on a read-only `a`: bash makes the variable with
-    // an internal `declare` before the builtin runs, then assigns.
+    if global && sh.func_depth > 0 && sh.vars.is_shadowed(name) && !sh.vars.global_swapped {
+        // `declare -g` under a local of the same name: the global is
+        // swapped in for the time of the declaration.
+        sh.vars.swap_global(name);
+        sh.vars.global_swapped = true;
+        let r = declare_one(sh, arg, attrs, mode, global, compound, bname);
+        sh.vars.global_swapped = false;
+        sh.vars.swap_global(name);
+        return r;
+    }
+    // `declare a=(...)`: bash makes the variable with an internal
+    // `declare` (with -a, -A, -i, -l, -u, -c) before the builtin runs,
+    // then assigns. When that fails, the error is named after the
+    // command that ran last if it is still running (a function whose
+    // body this is), and the command line is abandoned, except for a
+    // declaration in a function, which goes on without the value.
     if sub.is_none() && value.is_some() && compound.iter().any(|c| c == arg) {
         let base = sh.vars.resolve(name).to_vec();
-        if sh.vars.var(&base).is_some_and(|v| v.readonly) {
-            let in_func = sh.func_depth > 0;
-            let localvar = matches!(mode, Mode::Declare | Mode::Local);
-            // That `declare` gets -a, -A, -i, -l, -u and -c, which a
-            // read-only variable refuses.
-            let internal_fails = (localvar && in_func && !global && !sh.vars.is_local(name))
+        let in_func = sh.func_depth > 0;
+        let localvar = matches!(mode, Mode::Declare | Mode::Local);
+        let new_local = localvar && in_func && !global && !sh.vars.is_local(name);
+        let var = sh.vars.var(&base);
+        // A new local may hide a read-only local of a calling function.
+        let readonly = var.is_some_and(|v| v.readonly) && !(new_local && sh.vars.is_shadowed(name));
+        let internal_error = if readonly
+            && (new_local
                 || attrs.indexed
                 || attrs.assoc
                 || attrs.integer.is_some()
                 || attrs.lower.is_some()
                 || attrs.upper.is_some()
-                || attrs.cap.is_some();
-            if internal_fails {
-                // Named after the command that ran last, if it is still
-                // running (a function whose body this is).
-                let prefix = sh
-                    .specials
-                    .expanded_under
-                    .as_ref()
-                    .map(|c| format!("{}: ", lossy(c)))
-                    .unwrap_or_default();
-                sh.error(format!("{prefix}{}: readonly variable", lossy(&base)));
-                if localvar && in_func {
-                    return declare_one(sh, name, attrs, mode, global, &[], bname);
-                }
-            } else {
-                sh.error(format!("{}: readonly variable", lossy(&base)));
+                || attrs.cap.is_some())
+        {
+            Some("readonly variable")
+        } else if new_local && !sh.shopt.localvar_inherit && !attrs.inherit {
+            None
+        } else if attrs.assoc && var.is_some_and(Var::is_indexed) {
+            Some("cannot convert indexed to associative array")
+        } else if attrs.indexed && var.is_some_and(Var::is_assoc) {
+            Some("cannot convert associative to indexed array")
+        } else {
+            None
+        };
+        if let Some(msg) = internal_error {
+            let prefix = sh
+                .specials
+                .expanded_under
+                .as_ref()
+                .map(|c| format!("{}: ", lossy(c)))
+                .unwrap_or_default();
+            sh.error(format!("{prefix}{}: {msg}", lossy(&base)));
+            if localvar && in_func {
+                return declare_one(sh, name, attrs, mode, global, &[], bname);
             }
+            return Err(Flow::Discard(false));
+        }
+        if readonly {
+            sh.error(format!("{}: readonly variable", lossy(&base)));
             return Err(Flow::Discard(false));
         }
     }
@@ -750,29 +778,13 @@ fn declare_one(
         _ => false,
     };
     if make_local && !sh.vars.is_local(name) {
-        if sh.vars.var(name).is_some_and(|v| v.readonly) {
+        // A read-only local of a calling function may be hidden.
+        if sh.vars.var(name).is_some_and(|v| v.readonly) && !sh.vars.is_shadowed(name) {
             sh.error(format!("{bname}: {}: readonly variable", lossy(name)));
             return Err(Flow::Error(1));
         }
-        let inherit = sh.shopt.localvar_inherit;
+        let inherit = sh.shopt.localvar_inherit || attrs.inherit;
         sh.vars.make_local_with(name, inherit);
-    }
-    if global && in_func && sh.vars.is_shadowed(name) {
-        // `declare -g` under a local of the same name: set the global
-        // directly (as a string; attributes beyond -x/-r apply later).
-        sh.vars.with_global(name, |slot| {
-            let v = slot.get_or_insert_default();
-            if let Some(val) = value {
-                v.value = Some(Value::Str(val.to_vec()));
-            }
-            if attrs.exported == Some(true) {
-                v.exported = true;
-            }
-            if attrs.readonly == Some(true) {
-                v.readonly = true;
-            }
-        });
-        return Ok(());
     }
 
     // The variable the attributes apply to: a nameref's own variable
@@ -828,7 +840,15 @@ fn declare_one(
                 ));
                 return Err(Flow::Error(1));
             }
-            v.value = Some(Value::Assoc(Assoc::default()));
+            // A string becomes element "0" (in a smaller table: bash).
+            v.value = Some(Value::Assoc(match v.value.take() {
+                Some(Value::Str(s)) => {
+                    let mut a = Assoc::converted();
+                    a.insert(b"0".to_vec(), s);
+                    a
+                }
+                _ => Assoc::default(),
+            }));
         } else if attrs.indexed && !v.is_indexed() {
             if v.is_assoc() {
                 sh.error(format!(
