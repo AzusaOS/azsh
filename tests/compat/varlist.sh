@@ -40,3 +40,4 @@ f() { echo "$BASH_ARGV0"; BASH_ARGV0=zz; echo "$0"; }; f
 x=$'a\xffé\x01'; declare -p x; set | while IFS= read -r l; do case $l in x=*) echo "$l";; esac; done
 printf '%q\n' "$x" $'\xff' é $'é\x80'; echo "${x@Q}"
 declare -A K=([$'\xff']=1 [é]=2); declare -p K
+for v in 'a b' a '' a=b a~ '~a' a:~b a# '#a' 'a!' 'a{' 'a^b' "a'b" é; do x=$v; set | while IFS= read -r l; do case $l in x=*) echo "$l";; esac; done; done

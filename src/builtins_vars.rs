@@ -150,10 +150,14 @@ fn set_quote(v: &[u8], posix: bool) -> Vec<u8> {
     if !posix && crate::params::needs_ansi_c(v) {
         return crate::params::ansi_c_quote(v);
     }
-    let safe = !v.is_empty()
-        && v.iter()
-            .all(|&c| c >= 0x80 || c.is_ascii_alphanumeric() || b"_-./:,+@%=".contains(&c));
-    if safe { v.to_vec() } else { single_quote(v) }
+    // bash's `sh_contains_shell_metas`: `~` matters at the start or
+    // after `=` or `:`, `#` at the start.
+    let meta = v.iter().enumerate().any(|(i, &c)| match c {
+        b'~' => i == 0 || matches!(v[i - 1], b'=' | b':'),
+        b'#' => i == 0,
+        _ => b" \t\n'\"\\|&;()<>!{}*[?]^$`".contains(&c),
+    });
+    if meta { single_quote(v) } else { v.to_vec() }
 }
 
 /// The `name=value` line `set` and `declare` (no arguments) print, if the
