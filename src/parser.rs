@@ -1387,6 +1387,7 @@ impl<'a> Parser<'a> {
             (b"&>", RedirOp::OutErr),
         ];
         let Some(&(tok, op)) = ops.iter().find(|(t, _)| after.starts_with(t)) else {
+            self.pos = start;
             return Ok(None);
         };
         if digits == 0 && (tok == b"<" || tok == b">") && after.get(1) == Some(&b'(') {
