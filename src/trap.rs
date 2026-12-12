@@ -439,14 +439,21 @@ impl Shell {
             if bits & bit(s) == 0 {
                 continue;
             }
+            // Signals after this one are still to handle if this one
+            // changes the flow.
+            let later = bits & !(bit(s) | (bit(s) - 1));
             if let Some(cmd) = self.traps.command(s).map(<[u8]>::to_vec) {
-                self.run_trap(&cmd)?;
+                if let Err(f) = self.run_trap(&cmd) {
+                    PENDING.fetch_or(later, Ordering::SeqCst);
+                    return Err(f);
+                }
             } else if self.traps.sig[s as usize].is_none()
                 && (s == sig::SIGINT || FATAL.contains(&s))
             {
                 if s == sig::SIGINT && self.opts.interactive && !self.is_child {
                     let _ = sys::write_all(2, b"\n");
                     self.status = 130;
+                    PENDING.fetch_or(later, Ordering::SeqCst);
                     return Err(Flow::Error(130));
                 }
                 self.die_of_signal(s);

@@ -573,7 +573,8 @@ impl Shell {
             self.no_errexit -= 1;
         }
         let status = r?;
-        if pl.commands.len() == 1 {
+        // A compound command leaves what its last pipeline set, as in bash.
+        if pl.commands.len() == 1 && !matches!(pl.commands[0], Command::Compound(..)) {
             self.pipestatus = vec![status];
         }
         Ok(if pl.negate {

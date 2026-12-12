@@ -105,6 +105,10 @@ fn err_debug_return_traps() {
 fn pipestatus() {
     assert_eq!(out("false | true | (exit 4); echo $PIPESTATUS $?"), "1 4\n");
     assert_eq!(
+        out("{ false | true; }; echo $PIPESTATUS; x=$(false); echo $PIPESTATUS"),
+        "1\n1\n"
+    );
+    assert_eq!(
         out("true | false; echo $?; set -o pipefail; false | true; echo $?"),
         "1\n1\n"
     );
