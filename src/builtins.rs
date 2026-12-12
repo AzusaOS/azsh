@@ -1788,13 +1788,55 @@ fn umask(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         // SAFETY: umask only changes the process's file creation mask.
         unsafe { oscall::raw::linux::syscall!(UMASK, m) }.unwrap_or(0) as u32
     };
-    match a.get(1) {
-        None => {
-            let cur = set(0o022);
-            set(cur);
-            Ok(out(format!("{cur:04o}\n").as_bytes()))
+    let cur = set(0o022);
+    set(cur);
+    let (mut symbolic, mut reusable) = (false, false);
+    let mut i = 1;
+    while let Some(arg) = a.get(i) {
+        match arg.as_slice() {
+            b"--" => {
+                i += 1;
+                break;
+            }
+            [b'-', opts @ ..] if !opts.is_empty() && opts.iter().all(|c| b"Sp".contains(c)) => {
+                symbolic |= opts.contains(&b'S');
+                reusable |= opts.contains(&b'p');
+            }
+            [b'-', c, ..] => {
+                sh.error(format!("umask: -{}: invalid option", *c as char));
+                crate::builtins::usage("umask: usage: umask [-p] [-S] [mode]");
+                return Ok(2);
+            }
+            _ => break,
         }
-        Some(m) => match std::str::from_utf8(m)
+        i += 1;
+    }
+    let Some(m) = a.get(i) else {
+        let shown = if symbolic {
+            let allowed = !cur & 0o777;
+            let who = |shift: u32, c: char| {
+                let p = (allowed >> shift) & 7;
+                let mut t = format!("{c}=");
+                for (bit, l) in [(4, 'r'), (2, 'w'), (1, 'x')] {
+                    if p & bit != 0 {
+                        t.push(l);
+                    }
+                }
+                t
+            };
+            format!("{},{},{}", who(6, 'u'), who(3, 'g'), who(0, 'o'))
+        } else {
+            format!("{cur:04o}")
+        };
+        let prefix = match (reusable, symbolic) {
+            (true, true) => "umask -S ",
+            (true, false) => "umask ",
+            _ => "",
+        };
+        return Ok(out(format!("{prefix}{shown}\n").as_bytes()));
+    };
+    if m.first().is_some_and(u8::is_ascii_digit) {
+        return match std::str::from_utf8(m)
             .ok()
             .and_then(|s| u32::from_str_radix(s, 8).ok())
         {
@@ -1803,12 +1845,81 @@ fn umask(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 Ok(0)
             }
             _ => {
-                sh.error(format!(
-                    "umask: {}: octal number expected (symbolic modes not supported yet)",
-                    lossy(m)
-                ));
+                sh.error(format!("umask: {}: octal number out of range", lossy(m)));
                 Ok(1)
             }
-        },
+        };
     }
+    match symbolic_umask(m, cur) {
+        Ok(v) => {
+            set(v);
+            if symbolic {
+                return umask(sh, &[b"umask".to_vec(), b"-S".to_vec()]);
+            }
+            Ok(0)
+        }
+        Err(e) => {
+            sh.error(format!("umask: {e}"));
+            Ok(1)
+        }
+    }
+}
+
+/// A symbolic `umask` mode (`u=rwx,g+w,o-rwx`, `g=u`) applied to the
+/// mask `cur`.
+fn symbolic_umask(mode: &[u8], cur: u32) -> Result<u32, String> {
+    let mut allowed = !cur & 0o777;
+    let bad = |what: &str, c: Option<&u8>| {
+        let c = c.map_or('\0', |&c| c as char);
+        format!("`{c}': invalid symbolic mode {what}")
+    };
+    for clause in mode.split(|&c| c == b',') {
+        let mut i = 0;
+        let mut who = 0;
+        while let Some(c) = clause.get(i) {
+            who |= match c {
+                b'u' => 0o700,
+                b'g' => 0o070,
+                b'o' => 0o007,
+                b'a' => 0o777,
+                _ => break,
+            };
+            i += 1;
+        }
+        if who == 0 {
+            who = 0o777;
+        }
+        loop {
+            let op = clause.get(i);
+            if !op.is_some_and(|c| b"+-=".contains(c)) {
+                return Err(bad("operator", op));
+            }
+            i += 1;
+            let mut bits = 0;
+            while let Some(c) = clause.get(i) {
+                // `g=u`: the permissions `u` has.
+                let copy = |shift: u32| ((allowed >> shift) & 7) * 0o111;
+                bits |= match c {
+                    b'r' => 0o444,
+                    b'w' => 0o222,
+                    b'x' => 0o111,
+                    b'u' => copy(6),
+                    b'g' => copy(3),
+                    b'o' => copy(0),
+                    b'+' | b'-' | b'=' => break,
+                    _ => return Err(bad("character", Some(c))),
+                };
+                i += 1;
+            }
+            match op {
+                Some(b'+') => allowed |= bits & who,
+                Some(b'-') => allowed &= !(bits & who),
+                _ => allowed = (allowed & !who) | (bits & who),
+            }
+            if i >= clause.len() {
+                break;
+            }
+        }
+    }
+    Ok(!allowed & 0o777)
 }

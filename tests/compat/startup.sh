@@ -5,3 +5,8 @@ case $- in *i*) echo interactive ;; *) echo "not interactive (\$- has no i)" ;; 
 shopt -q login_shell || echo "not a login shell"
 [[ $- == *h* ]] && echo "hashall on"
 echo "IFS=${IFS@Q} OPTIND=$OPTIND"
+echo "BASH_SUBSHELL=$BASH_SUBSHELL $(echo "in subst: $BASH_SUBSHELL")"
+( echo "in subshell: $BASH_SUBSHELL"; ( echo "nested: $BASH_SUBSHELL" ) )
+umask 022; umask; umask -S; umask -p
+umask u=rwx,g=rx,o=; umask; umask g-x,o+r; umask -S; umask a=,u=rw; umask
+umask u=q; umask -x

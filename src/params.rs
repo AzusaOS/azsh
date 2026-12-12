@@ -136,6 +136,7 @@ const DYNAMIC: &[&[u8]] = &[
     b"EPOCHSECONDS",
     b"EPOCHREALTIME",
     b"BASHPID",
+    b"BASH_SUBSHELL",
     b"LINENO",
     b"FUNCNAME",
     b"BASH_SOURCE",

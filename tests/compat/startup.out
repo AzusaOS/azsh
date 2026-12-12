@@ -4,4 +4,16 @@ not interactive ($- has no i)
 not a login shell
 hashall on
 IFS=$' \t\n' OPTIND=1
-[exit 0]
+BASH_SUBSHELL=0 in subst: 1
+in subshell: 1
+nested: 2
+0022
+u=rwx,g=rx,o=rx
+umask 0022
+0027
+u=rwx,g=r,o=r
+0177
+startup.sh: line 12: umask: `q': invalid symbolic mode character
+startup.sh: line 12: umask: -x: invalid option
+umask: usage: umask [-p] [-S] [mode]
+[exit 2]
