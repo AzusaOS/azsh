@@ -666,9 +666,25 @@ fn declare_one(
         Some((n, s)) => (n, Some(s)),
         None => (lhs, None),
     };
-    if !is_name(name) {
-        sh.error(format!("{bname}: `{}': not a valid identifier", lossy(arg)));
+    // export and readonly take no subscripts.
+    if !is_name(name) || (sub.is_some() && matches!(mode, Mode::Export | Mode::Readonly)) {
+        let shown = if sub.is_some() && value.is_some() {
+            lhs
+        } else {
+            arg
+        };
+        sh.error(format!(
+            "{bname}: `{}': not a valid identifier",
+            lossy(shown)
+        ));
         return Err(Flow::Error(1));
+    }
+    // `export -n name` does not create it.
+    if mode == Mode::Export && attrs.exported == Some(false) && value.is_none() {
+        if let Some(v) = sh.vars.var_mut(sh.vars.resolve(name).to_vec().as_slice()) {
+            v.exported = false;
+        }
+        return Ok(());
     }
     let in_func = sh.func_depth > 0;
     let make_local = match mode {
@@ -713,7 +729,12 @@ fn declare_one(
     {
         let readonly = sh.vars.var(&target).is_some_and(|v| v.readonly);
         if readonly && (value.is_some() || attrs.readonly == Some(false)) {
-            sh.error(format!("{bname}: {}: readonly variable", lossy(&target)));
+            // export and readonly do not name themselves here.
+            let prefix = match mode {
+                Mode::Export | Mode::Readonly => String::new(),
+                _ => format!("{bname}: "),
+            };
+            sh.error(format!("{prefix}{}: readonly variable", lossy(&target)));
             return Err(Flow::Error(1));
         }
     }

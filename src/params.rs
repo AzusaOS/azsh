@@ -207,6 +207,35 @@ fn login_shell(uid: u32) -> Option<Vec<u8>> {
 /// The version of bash azsh presents itself as.
 pub const BASH_COMPAT_VERSION: &str = "5.2.0(1)-release";
 
+/// Arithmetic that only reads (a nameref's subscript, evaluated where
+/// nothing may be assigned).
+struct ReadArith<'a>(&'a Shell, usize);
+
+impl crate::arith::Env for ReadArith<'_> {
+    fn get(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        self.0.var_scalar(name)
+    }
+
+    fn set(&mut self, name: &[u8], _: i64) -> Result<(), ArithError> {
+        Err(ArithError::raw(format!(
+            "{}: cannot assign here",
+            lossy(name)
+        )))
+    }
+
+    fn get_elem(
+        &mut self,
+        name: &[u8],
+        sub: &[u8],
+    ) -> Result<(Option<Vec<u8>>, Option<i64>), ArithError> {
+        Ok((self.0.elem_by_text(name, sub), None))
+    }
+
+    fn depth(&mut self) -> &mut usize {
+        &mut self.1
+    }
+}
+
 /// What arithmetic reads and assigns in a shell.
 struct ShellArith<'a>(&'a mut Shell);
 
@@ -806,7 +835,11 @@ impl Shell {
         if is_assoc {
             return self.vars.get_key(base, sub).map(<[u8]>::to_vec);
         }
-        let i = std::str::from_utf8(sub).ok()?.trim().parse().ok()?;
+        let i = match std::str::from_utf8(sub).ok()?.trim().parse() {
+            Ok(i) => i,
+            // `declare -n r='a[i]'`: the index is evaluated when used.
+            Err(_) => crate::arith::eval(sub, &mut ReadArith(self, 0)).ok()?,
+        };
         self.var_index(base, i)
     }
 

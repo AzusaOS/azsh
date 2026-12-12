@@ -44,3 +44,8 @@ printf '[%#a][%#.0e][%#.0f][%#g][%#A]\n' 0 1 2 3 1
 printf '[%.Q][%.0Q][%.q][%.0q][%.1Q][%.3Q][%.2q][%#Q]\n' abc abc abc abc ab 'a b c' 'a b' 'a b'
 printf '%- .0E|' 'a\tb' '010' '$v'; echo " [$?]"
 printf '%d|%d|\n' 1 x 2 y
+for b in declare export readonly typeset; do readonly rv=1; $b rv=2; echo $?; $b rv+=3; echo $?; f() { local rv=4; }; f; done
+readonly ar[1]=x; echo $?; export "br[2]"; echo $?
+f() { local ar[1]=2; echo $?; declare cr[1]=3; declare -p cr; }; f
+export -n nope; echo $?; declare -p nope
+i=1; declare -n nr='na[i]'; na=(x y); echo "$nr"; i=0; echo "$nr"; nr=z; declare -p na
