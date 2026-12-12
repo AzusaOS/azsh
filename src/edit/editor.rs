@@ -486,41 +486,54 @@ impl Editor {
         i
     }
 
-    /// Shell words: separated by unquoted blanks and metacharacters.
-    fn shell_word_end(&self, from: usize) -> usize {
+    /// The shell words of the line: spans separated by unquoted blanks
+    /// and metacharacters, quotes and backslashes kept inside.
+    fn shell_words(&self) -> Vec<(usize, usize)> {
         let b = &self.buf;
         let sep = |c: u8| c.is_ascii_whitespace() || b";&|<>()".contains(&c);
-        let mut i = from;
-        while i < b.len() && sep(b[i]) {
-            i += 1;
-        }
-        let mut q: Option<u8> = None;
+        let mut out = Vec::new();
+        let mut i = 0;
         while i < b.len() {
-            let c = b[i];
-            match q {
-                Some(x) if c == x => q = None,
-                Some(_) => {}
-                None if c == b'\\' => i += 1,
-                None if c == b'\'' || c == b'"' => q = Some(c),
-                None if sep(c) => break,
-                None => {}
+            if sep(b[i]) {
+                i += 1;
+                continue;
             }
-            i += 1;
+            let s = i;
+            let mut q: Option<u8> = None;
+            while i < b.len() {
+                let c = b[i];
+                match q {
+                    Some(x) if c == x => q = None,
+                    Some(b'"') if c == b'\\' => i += 1,
+                    Some(_) => {}
+                    None if c == b'\\' => i += 1,
+                    None if c == b'\'' || c == b'"' => q = Some(c),
+                    None if sep(c) => break,
+                    None => {}
+                }
+                i += 1;
+            }
+            i = i.min(b.len());
+            out.push((s, i));
         }
-        i.min(b.len())
+        out
     }
 
+    /// The end of the shell word at or after `from`.
+    fn shell_word_end(&self, from: usize) -> usize {
+        self.shell_words()
+            .into_iter()
+            .find(|&(_, e)| e > from)
+            .map_or(self.buf.len(), |(_, e)| e)
+    }
+
+    /// The start of the shell word before `from` (or with it inside).
     fn shell_word_start(&self, from: usize) -> usize {
-        let b = &self.buf;
-        let sep = |c: u8| c.is_ascii_whitespace() || b";&|<>()".contains(&c);
-        let mut i = from;
-        while i > 0 && sep(b[i - 1]) {
-            i -= 1;
-        }
-        while i > 0 && !sep(b[i - 1]) {
-            i -= 1;
-        }
-        i
+        self.shell_words()
+            .into_iter()
+            .rev()
+            .find(|&(s, _)| s < from)
+            .map_or(0, |(s, _)| s)
     }
 
     fn load_history(&mut self, hist: &[Vec<u8>], i: usize) {
@@ -1355,7 +1368,11 @@ impl Editor {
             }
             "upcase-word" | "downcase-word" | "capitalize-word" => {
                 for _ in 0..count.max(1) {
-                    self.change_case(f.as_bytes()[0]);
+                    self.change_case(match f {
+                        "upcase-word" => b'u',
+                        "downcase-word" => b'l',
+                        _ => b'c',
+                    });
                 }
                 Outcome::Redraw
             }

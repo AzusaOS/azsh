@@ -658,7 +658,14 @@ fn edit_line(
         }
     };
     scr.draw(&sh.edit.editor, prompt);
+    // A drawing put off while keys were coming (a paste) is done before
+    // waiting for more.
+    let mut stale = false;
     let result = loop {
+        if stale && sh.edit.editor.queue_is_empty() && !input_pending(fd) {
+            stale = false;
+            scr.draw(&sh.edit.editor, prompt);
+        }
         if sh.edit.editor.queue_is_empty() && !sh.edit.editor.is_pending() {
             // Wait for a key; meanwhile, `set -b` job reports and traps.
             match sh.wait_for_input(fd) {
@@ -713,7 +720,9 @@ fn edit_line(
         match out {
             Outcome::Nothing | Outcome::Pending => {}
             Outcome::Redraw => {
-                if !input_pending(fd) {
+                if input_pending(fd) {
+                    stale = true;
+                } else {
                     scr.draw(&sh.edit.editor, prompt);
                 }
             }

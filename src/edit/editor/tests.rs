@@ -406,3 +406,15 @@ fn vi_keymap_switch() {
     assert_eq!(e.buf, b"Xab");
     assert!(!vi::waiting(&e));
 }
+
+#[test]
+fn case_words_and_shell_words() {
+    assert_eq!(line(b"echo FOO bar\x01\x1bf\x1bl"), "echo foo bar");
+    assert_eq!(line(b"echo foo bar\x01\x1bc\x1bl"), "Echo foo bar");
+    assert_eq!(line(b"echo \"a b\" c\x1b\x02\x1b\x02X"), "echo X\"a b\" c");
+    assert_eq!(
+        line(b"echo \"a b\" c\x01\x1b\x06\x1b\x06X"),
+        "echo \"a b\"X c"
+    );
+    assert_eq!(line(b"echo a\\ b c\x1b\x02\x1b\x02X"), "echo Xa\\ b c");
+}
