@@ -253,6 +253,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     sh.shopt.login_shell = startup.login;
     if startup.posix {
         builtins::set_posix(&mut sh, true);
+    } else if sh.vars.get(b"POSIXLY_CORRECT").is_some() {
+        // As bash: `POSIXLY_CORRECT` in the environment.
+        builtins::posix_mode(&mut sh, true);
     }
     for o in set_opts {
         if !start_option(&mut sh, o) {

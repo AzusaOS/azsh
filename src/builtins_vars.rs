@@ -140,6 +140,35 @@ pub fn declare_line(sh: &Shell, name: &[u8], var: &Var) -> Vec<u8> {
     line
 }
 
+/// In POSIX mode, `export` and `readonly` show their variables as
+/// `export -a name=...` rather than `declare -ax name=...`.
+fn posix_line(sh: &Shell, mode: Mode, line: Vec<u8>) -> Vec<u8> {
+    let (word, letter) = match mode {
+        Mode::Export => ("export", b'x'),
+        Mode::Readonly => ("readonly", b'r'),
+        _ => return line,
+    };
+    if !sh.opts.posix || !line.starts_with(b"declare -") {
+        return line;
+    }
+    let end = line[9..]
+        .iter()
+        .position(|&b| b == b' ')
+        .map_or(line.len(), |i| i + 9);
+    let flags: Vec<u8> = line[9..end]
+        .iter()
+        .copied()
+        .filter(|&c| c != letter && c != b'-')
+        .collect();
+    let mut out = word.as_bytes().to_vec();
+    if !flags.is_empty() {
+        out.extend_from_slice(b" -");
+        out.extend_from_slice(&flags);
+    }
+    out.extend_from_slice(&line[end..]);
+    out
+}
+
 /// A value as `set` shows it: bare when safe, else quoted.
 fn set_quote(v: &[u8], posix: bool) -> Vec<u8> {
     // An empty value shows as `name=`; in POSIX mode control characters
@@ -485,12 +514,12 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
                             empty_decl: true,
                             ..v.clone()
                         };
-                        buf.extend_from_slice(&declare_line(sh, &k, &plain));
+                        buf.extend_from_slice(&posix_line(sh, mode, declare_line(sh, &k, &plain)));
                         buf.push(b'\n');
                         continue;
                     }
                 }
-                buf.extend_from_slice(&declare_line(sh, &k, &v));
+                buf.extend_from_slice(&posix_line(sh, mode, declare_line(sh, &k, &v)));
                 buf.push(b'\n');
             } else if let Some(l) = set_listing_line(sh, &k, &v) {
                 buf.extend_from_slice(&l);
@@ -512,7 +541,7 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
                 Some(v) => {
                     // Written at once: errors come in order.
                     let v = v.clone();
-                    let mut line = declare_line(sh, name, &v);
+                    let mut line = posix_line(sh, mode, declare_line(sh, name, &v));
                     line.push(b'\n');
                     out(&line);
                 }

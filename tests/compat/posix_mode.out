@@ -1,0 +1,35 @@
+posix               	off
+P=y
+expand_aliases      	on
+inherit_errexit     	on
+shift_verbose       	on
+sourcepath          	on
+aliased
+ll='echo aliased'
+alias ll='echo aliased'
+ll='echo aliased'
+t-status 127
+x=1
+f
+y=
+z=3 w=4
+/h a=~ b=x:~
+/h:/h/a
+ 0
+cmdsub-assign 4
+export E1="1"
+export E2
+export -a E3=([0]="1")
+readonly R="1"
+b 'z' 'z'  
+posix_mode.sh: line 25: shift: 5: shift count out of range
+expand_aliases      	off
+inherit_errexit     	on
+shift_verbose       	off
+P=unset
+posix               	on
+posix               	off
+'a b' 'z' '}' c 'n'
+mycd
+posix_mode.sh: line 37: `break': is a special builtin
+[exit 2]

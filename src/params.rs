@@ -1053,6 +1053,10 @@ impl Shell {
         if resolved == b"PATH" {
             self.resolver.clear();
         }
+        // As bash: setting `POSIXLY_CORRECT` turns POSIX mode on.
+        if resolved == b"POSIXLY_CORRECT" && !self.opts.posix {
+            crate::builtins::posix_mode(self, true);
+        }
         if self.opts.allexport {
             self.vars.export(&resolved, true);
         }
@@ -1421,6 +1425,9 @@ impl Shell {
         }
         if resolved == b"PATH" {
             self.resolver.clear();
+        }
+        if resolved == b"POSIXLY_CORRECT" && self.opts.posix && self.vars.get(&resolved).is_none() {
+            crate::builtins::posix_mode(self, false);
         }
         Ok(())
     }

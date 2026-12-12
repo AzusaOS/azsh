@@ -938,7 +938,10 @@ impl Shell {
                 let mut out = Vec::new();
                 let _ = sys::read_to_end(r, &mut out);
                 sys::close(r);
-                self.status = self.wait_pid(pid);
+                self.subst_status = self.wait_pid(pid);
+                if !self.opts.posix {
+                    self.status = self.subst_status;
+                }
                 self.substs_run += 1;
                 while out.last() == Some(&b'\n') {
                     out.pop();

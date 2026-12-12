@@ -516,8 +516,9 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 fn shift(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let n = num_arg(sh, "shift", a.get(1), 1)?;
     if n < 0 || n as usize > sh.positional.len() {
-        // Bash says so when the count is negative, or in POSIX mode.
-        if n < 0 || sh.opts.posix {
+        // Bash says so when the count is negative, or with
+        // `shift_verbose` (set in POSIX mode).
+        if n < 0 || sh.shopt.shift_verbose {
             let count = a.get(1).map_or_else(String::new, |_| format!("{n}: "));
             sh.error(format!("shift: {count}shift count out of range"));
         }
@@ -533,7 +534,7 @@ type ShellOption = (&'static str, u8, fn(&Shell) -> bool, fn(&mut Shell, bool));
 /// `set -o posix`: also sets `POSIXLY_CORRECT` (`set +o posix` unsets
 /// it), as bash does.
 pub fn set_posix(sh: &mut Shell, on: bool) {
-    sh.opts.posix = on;
+    posix_mode(sh, on);
     if on {
         let _ = sh.vars.set(b"POSIXLY_CORRECT", b"y".to_vec());
     } else {
@@ -568,6 +569,22 @@ pub fn restore_options(sh: &mut Shell, saved: &[bool]) {
         if (o.2)(sh) != on {
             (o.3)(sh, on);
         }
+    }
+}
+
+/// Turns POSIX mode on or off, with the options it sets (bash's
+/// `posix_initialize`): `POSIXLY_CORRECT` is left as it is.
+pub fn posix_mode(sh: &mut Shell, on: bool) {
+    sh.opts.posix = on;
+    if on {
+        sh.shopt.interactive_comments = true;
+        sh.shopt.sourcepath = true;
+        sh.shopt.expand_aliases = true;
+        sh.shopt.inherit_errexit = true;
+        sh.shopt.shift_verbose = true;
+    } else {
+        sh.shopt.expand_aliases = sh.specials.interactive_shell;
+        sh.shopt.shift_verbose = false;
     }
 }
 
