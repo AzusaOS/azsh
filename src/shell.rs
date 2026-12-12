@@ -1235,7 +1235,10 @@ impl Shell {
             Err(f) => return flow_status(f),
         };
         if argv.is_empty() {
-            return self.run_assignments_only(cmd);
+            let r = self.run_assignments_only(cmd);
+            // No words: `$_` is empty, as in bash.
+            let _ = self.vars.set(b"_", Vec::new());
+            return r;
         }
         // `$_`: the last argument of the previous command.
         let underscore = argv.last().cloned();
@@ -1310,6 +1313,9 @@ impl Shell {
                 self.pop_temp_assigns(saved);
                 return r;
             }
+            if let Some(handler) = self.funcs.get(&b"command_not_found_handle"[..]).cloned() {
+                return self.run_not_found_handler(cmd, &handler, &assigns, &argv, last);
+            }
             let msg = format!("{}: command not found", lossy(name));
             return self.with_redirects(&cmd.redirects, |sh| {
                 sh.error(msg);
@@ -1322,7 +1328,7 @@ impl Shell {
                 return flow_status(f);
             }
             self.reset_signals_for_exec();
-            self.exec_external(&path, &argv, &env)
+            self.exec_external(&path, &argv, &env, name)
         } else {
             let text = || crate::print::command(&Command::Simple(cmd.clone()));
             match self.fork_foreground(text) {
@@ -1336,7 +1342,7 @@ impl Shell {
                         sys::exit(1);
                     }
                     self.reset_signals_for_exec();
-                    let status = self.exec_external(&path, &argv, &env).unwrap_or(1);
+                    let status = self.exec_external(&path, &argv, &env, name).unwrap_or(1);
                     sys::exit(status)
                 }
             }
@@ -1529,7 +1535,7 @@ impl Shell {
                 return Err(Flow::Exit(applet(args)));
             }
             self.error(format!("exec: {}: not found", lossy(name)));
-            return Err(Flow::Exit(127));
+            return self.exec_failed(127);
         };
         let env = if clear_env {
             Vec::new()
@@ -1543,15 +1549,82 @@ impl Shell {
         if login {
             argv[0].insert(0, b'-');
         }
+        // Bash names the file by its full path here.
+        let shown = if path.starts_with(b"/") {
+            path.clone()
+        } else {
+            let mut full = sys::getcwd().unwrap_or_default();
+            full.push(b'/');
+            full.extend_from_slice(path.strip_prefix(b"./").unwrap_or(&path));
+            full
+        };
         self.reset_signals_for_exec();
-        let status = self.exec_external(&path, &argv, &env)?;
+        let status = self.exec_external(&path, &argv, &env, &shown)?;
         self.sync_signals();
+        self.exec_failed(status)
+    }
+
+    /// A command that is found nowhere, with a `command_not_found_handle`
+    /// function: it runs in a subshell, with the command's words as
+    /// arguments, its redirections and assignments, as in bash.
+    fn run_not_found_handler(
+        &mut self,
+        cmd: &SimpleCommand,
+        handler: &Command,
+        assigns: &[NameValue],
+        argv: &[Vec<u8>],
+        last: bool,
+    ) -> Exec {
+        if !last {
+            let text = || crate::print::command(&Command::Simple(cmd.clone()));
+            match self.fork_foreground(text) {
+                Err(e) => {
+                    self.error(format!("fork: {}", sys::strerror(e)));
+                    return Ok(1);
+                }
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {}
+            }
+        }
+        let status = match self.apply_redirects(&cmd.redirects, false) {
+            Ok(_) => {
+                self.push_temp_assigns(assigns);
+                let mut args = vec![b"command_not_found_handle".to_vec()];
+                args.extend_from_slice(argv);
+                match self.call_function(handler, &args) {
+                    Ok(s) => s,
+                    Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
+                    Err(Flow::Discard(_)) => 1,
+                    Err(_) => self.status,
+                }
+            }
+            Err(_) => 1,
+        };
+        if last {
+            return Ok(status);
+        }
+        self.exit_child(status)
+    }
+
+    /// After `exec` could not run its command: a non-interactive shell
+    /// exits, unless `shopt -s execfail`.
+    fn exec_failed(&mut self, status: i32) -> Exec {
+        if !self.is_child && (self.opts.interactive || self.shopt.execfail) {
+            return Ok(status);
+        }
         Err(Flow::Exit(status))
     }
 
     /// Replaces the process with `path`. Returns only on failure, with the
-    /// status to exit with.
-    fn exec_external(&mut self, path: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Exec {
+    /// status to exit with, having reported it (naming the command
+    /// `shown`) as bash does.
+    fn exec_external(
+        &mut self,
+        path: &[u8],
+        argv: &[Vec<u8>],
+        env: &[Vec<u8>],
+        shown: &[u8],
+    ) -> Exec {
         let cargv: Vec<Vec<u8>> = argv
             .iter()
             .map(|a| {
@@ -1562,12 +1635,53 @@ impl Shell {
             .collect();
         let e = sys::execve(path, &cargv, env);
         let code = e.raw_os_error();
+        let os = std::ffi::OsStr::from_bytes_compat(path);
+        let head = read_head(path);
         if code == oscall::raw::linux::errno::ENOEXEC {
+            if is_binary(&head) {
+                self.error(format!(
+                    "{}: cannot execute binary file: {}",
+                    lossy(shown),
+                    sys::strerror(e)
+                ));
+                return Ok(126);
+            }
             // A script without `#!`: run it with this shell, in this
             // (already forked) process, as bash does.
             return Ok(self.run_script_in_place(path, argv));
         }
-        self.error(format!("{}: {}", lossy(&argv[0]), sys::strerror(e)));
+        if std::fs::metadata(os).is_ok_and(|m| m.is_dir()) {
+            self.error(format!("{}: Is a directory", lossy(shown)));
+            return Ok(126);
+        }
+        if code == oscall::raw::linux::errno::ENOENT
+            && let Some(interp) = head.strip_prefix(b"#!")
+        {
+            // The file is there: its interpreter is not.
+            let interp = interp.trim_ascii_start();
+            let end = interp
+                .iter()
+                .position(|&b| matches!(b, b' ' | b'\t' | b'\n'))
+                .unwrap_or(interp.len());
+            let mut msg = self.error_name().to_vec();
+            msg.extend_from_slice(b": ");
+            msg.extend_from_slice(shown);
+            msg.extend_from_slice(b": ");
+            // Control characters (a `\r` of a DOS file) made visible.
+            for &c in &interp[..end] {
+                if c < 0x20 || c == 0x7f {
+                    msg.extend_from_slice(&[b'^', c ^ 0x40]);
+                } else {
+                    msg.push(c);
+                }
+            }
+            msg.extend_from_slice(b": bad interpreter: ");
+            msg.extend_from_slice(sys::strerror(e).as_bytes());
+            msg.push(b'\n');
+            let _ = sys::write_all(2, &msg);
+            return Ok(126);
+        }
+        self.error(format!("{}: {}", lossy(shown), sys::strerror(e)));
         Ok(if code == oscall::raw::linux::errno::ENOENT {
             127
         } else {
@@ -1729,6 +1843,38 @@ impl Shell {
             other => other,
         }
     }
+}
+
+/// The first bytes of a file (what bash looks at to tell a binary file,
+/// or a `#!` line).
+fn read_head(path: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(std::ffi::OsStr::from_bytes_compat(path)) {
+        let _ = f.take(80).read_to_end(&mut buf);
+    }
+    buf
+}
+
+/// Whether a file starting with `head` is binary, as bash tells: an ELF
+/// header, or a NUL byte in its first line (two lines after `#!`).
+fn is_binary(head: &[u8]) -> bool {
+    if head.starts_with(b"\x7fELF") {
+        return true;
+    }
+    let mut lines = if head.starts_with(b"#!") { 2 } else { 1 };
+    for &c in head {
+        if c == b'\n' {
+            lines -= 1;
+            if lines == 0 {
+                return false;
+            }
+        }
+        if c == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// `set -k`: `cmd` with its arguments written as assignments
