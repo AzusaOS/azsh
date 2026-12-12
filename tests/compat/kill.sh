@@ -22,3 +22,13 @@ kill -l 0 128 129 1 x 2; echo "-l: $?"
 kill -l 64 65 257 385; echo "-l range: $?"
 kill -l hup sighup SIGKILL; echo "-l names: $?"
 kill -L 9; kill -l -- 15
+# The other job builtins' usage errors.
+wait -z; echo "wait -z: $?"
+wait -p; echo "wait -p: $?"
+jobs -z; echo "jobs -z: $?"
+disown -z; echo "disown -z: $?"
+suspend -z; echo "suspend -z: $?"
+suspend; echo "suspend: $?"
+times -z; echo "times -z: $?"
+times x >/dev/null; echo "times x: $?"
+fg; bg; disown; echo "disown: $?"

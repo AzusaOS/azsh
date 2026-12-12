@@ -188,7 +188,8 @@ fn ulimit_and_times() {
     assert!(n.trim().parse::<u64>().is_ok() || n == "unlimited\n", "{n}");
     assert_eq!(out("ulimit -Sn 64; ulimit -n"), "64\n");
     assert_eq!(
-        out("ulimit -Hn 100; ulimit -Hn; ulimit -n 200; echo $?")
+        // A hard limit under the soft one fails (EINVAL), as in bash.
+        out("ulimit -Sn 50; ulimit -Hn 100; ulimit -Hn; ulimit -n 200; echo $?")
             .lines()
             .next(),
         Some("100")

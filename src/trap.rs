@@ -696,14 +696,26 @@ impl Shell {
         }
     }
 
-    fn print_trap(&self, c: Cond, out: &mut Vec<u8>) {
-        if let Some(v) = self.trap_value(c) {
-            out.extend_from_slice(b"trap -- ");
-            out.extend_from_slice(&single_quote(v));
-            out.push(b' ');
-            out.extend_from_slice(cond_name(c).as_bytes());
-            out.push(b'\n');
+    /// `trap -- 'action' SIGNAL`; with `defaults`, `trap -- - SIGNAL` for
+    /// one left alone. POSIX mode names signals without `SIG`.
+    fn print_trap(&self, c: Cond, defaults: bool, out: &mut Vec<u8>) {
+        let v = self.trap_value(c);
+        if v.is_none() && !defaults {
+            return;
         }
+        out.extend_from_slice(b"trap -- ");
+        match v {
+            Some(v) => out.extend_from_slice(&single_quote(v)),
+            None => out.push(b'-'),
+        }
+        out.push(b' ');
+        let name = cond_name(c);
+        let name = match name.strip_prefix("SIG") {
+            Some(short) if self.opts.posix => short,
+            _ => &name,
+        };
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'\n');
     }
 
     fn all_conds() -> impl Iterator<Item = Cond> {
@@ -715,46 +727,79 @@ impl Shell {
 
 /// The `trap` builtin.
 pub fn trap(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    const USAGE: &str = "trap: usage: trap [-Plp] [[action] signal_spec ...]";
     let mut i = 1;
-    let mut print = false;
-    let mut list = false;
+    let (mut print, mut print_action, mut list) = (false, false, false);
+    // Options as `getopt` takes them: `-lp` is `-l -p`.
     while let Some(arg) = a.get(i) {
-        match arg.as_slice() {
-            b"--" => {
-                i += 1;
-                break;
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        for &c in &arg[1..] {
+            match c {
+                b'p' => print = true,
+                b'P' => print_action = true,
+                b'l' => list = true,
+                c => {
+                    sh.error(format!("trap: -{}: invalid option", c as char));
+                    crate::builtins::usage(USAGE);
+                    return Ok(2);
+                }
             }
-            b"-p" => print = true,
-            b"-l" => list = true,
-            b"-lp" | b"-pl" => {
-                list = true;
-                print = true;
-            }
-            b"-" => break,
-            s if s.len() > 1 && s[0] == b'-' && !s[1].is_ascii_digit() => {
-                sh.error(format!("trap: {}: invalid option", lossy(s)));
-                sh.error("trap: usage: trap [-lp] [[action] signal_spec ...]");
-                return Ok(2);
-            }
-            _ => break,
         }
         i += 1;
     }
     let args = &a[i..];
+    if print && print_action {
+        sh.error("trap: cannot specify both -p and -P");
+        return Ok(2);
+    }
+    if print_action && args.is_empty() {
+        sh.error("trap: -P requires at least one signal name");
+        return Ok(2);
+    }
     if list {
         return Ok(crate::builtins_jobs::out(signal_table().as_bytes()));
     }
+    let posix = sh.opts.posix;
+    if print_action {
+        // `-P`: the actions alone.
+        let mut out = Vec::new();
+        let mut status = 0;
+        for s in args {
+            match parse_cond(s) {
+                Some(c) => {
+                    if let Some(v) = sh.trap_value(c) {
+                        out.extend_from_slice(v);
+                        out.push(b'\n');
+                    }
+                }
+                None => {
+                    sh.error(format!("trap: {}: invalid signal specification", lossy(s)));
+                    status = 1;
+                }
+            }
+        }
+        crate::builtins_jobs::out(&out);
+        return Ok(status);
+    }
     if args.is_empty() || print {
+        // In POSIX mode, `-p` shows the signals left alone too (`-`).
+        let defaults = print && posix;
         let mut out = Vec::new();
         let mut status = 0;
         if args.is_empty() {
             for c in Shell::all_conds() {
-                sh.print_trap(c, &mut out);
+                sh.print_trap(c, defaults, &mut out);
             }
         } else {
             for s in args {
                 match parse_cond(s) {
-                    Some(c) => sh.print_trap(c, &mut out),
+                    Some(c) => sh.print_trap(c, defaults, &mut out),
                     None => {
                         sh.error(format!("trap: {}: invalid signal specification", lossy(s)));
                         status = 1;
@@ -765,16 +810,22 @@ pub fn trap(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         crate::builtins_jobs::out(&out);
         return Ok(status);
     }
-    // `trap SIG...` with a first operand that is a signal number resets;
-    // `trap - SIG...` too.
-    let (action, conds): (Option<Vec<u8>>, &[Vec<u8>]) = if args.len() == 1 {
+    // As bash decides: a first operand that is a signal number resets;
+    // so does a lone signal (but in POSIX mode); else it is the action,
+    // and signals must follow.
+    let first = &args[0];
+    let numbered = first.iter().all(u8::is_ascii_digit) && parse_cond(first).is_some();
+    let (action, conds): (Option<Vec<u8>>, &[Vec<u8>]) = if numbered
+        || (!posix && first != b"-" && args.len() == 1 && parse_cond(first).is_some())
+    {
         (None, args)
-    } else if args[0] == b"-" {
+    } else if args.len() == 1 {
+        crate::builtins::usage(USAGE);
+        return Ok(2);
+    } else if first == b"-" {
         (None, &args[1..])
-    } else if args[0].iter().all(u8::is_ascii_digit) && !args[0].is_empty() {
-        (None, args)
     } else {
-        (Some(args[0].clone()), &args[1..])
+        (Some(first.clone()), &args[1..])
     };
     let mut status = 0;
     for s in conds {

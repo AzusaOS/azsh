@@ -54,4 +54,29 @@ kill.sh: line 22: kill: 385: invalid signal specification
 -l names: 0
 KILL
 TERM
+kill.sh: line 26: wait: -z: invalid option
+wait: usage: wait [-fn] [-p var] [id ...]
+wait -z: 2
+kill.sh: line 27: wait: -p: option requires an argument
+wait: usage: wait [-fn] [-p var] [id ...]
+wait -p: 2
+kill.sh: line 28: jobs: -z: invalid option
+jobs: usage: jobs [-lnprs] [jobspec ...] or jobs -x command [args]
+jobs -z: 2
+kill.sh: line 29: disown: -z: invalid option
+disown: usage: disown [-h] [-ar] [jobspec ... | pid ...]
+disown -z: 2
+kill.sh: line 30: suspend: -z: invalid option
+suspend: usage: suspend [-f]
+suspend -z: 2
+kill.sh: line 31: suspend: cannot suspend: no job control
+suspend: 1
+kill.sh: line 32: times: -z: invalid option
+times: usage: times
+times -z: 2
+times x: 0
+kill.sh: line 34: fg: no job control
+kill.sh: line 34: bg: no job control
+kill.sh: line 34: disown: current: no such job
+disown: 1
 [exit 0]

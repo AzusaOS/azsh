@@ -1,0 +1,36 @@
+core file size              (blocks, -c) 3
+set and show: 0
+core file size              (blocks, -c) 3
+show and set: 0
+4
+5
+ulimit.sh: line 6: ulimit: n: invalid number
+-cn: 1
+ulimit.sh: line 7: ulimit: 0x10: invalid hex number
+10
+ulimit.sh: line 7: ulimit: 1k: invalid number
+ulimit.sh: line 7: ulimit: +5: invalid number
+ulimit.sh: line 7: ulimit:  5: invalid number
+ulimit.sh: line 7: ulimit: : invalid number
+ulimit.sh: line 8: ulimit: 99999999999999999999999: limit out of range
+range: 1
+ulimit.sh: line 9: ulimit: pipe size: cannot modify limit: Invalid argument
+stops at -p: 1
+0
+ulimit.sh: line 10: ulimit: -z: invalid option
+ulimit: usage: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]
+-z: 2
+ulimit.sh: line 11: ulimit: -1: invalid option
+ulimit: usage: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]
+-c -1: 2
+10
+20
+10
+5
+3
+4
+8
+-a 5: 0
+ulimit.sh: line 17: ulimit: -n: invalid number
+-- -n: 1
+[exit 0]

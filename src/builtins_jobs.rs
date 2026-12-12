@@ -258,7 +258,7 @@ pub fn disown(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         Ok(r) => r,
         Err(c) => {
             sh.error(format!("disown: -{}: invalid option", c as char));
-            sh.error("disown: usage: disown [-h] [-ar] [jobspec ... | pid ...]");
+            usage("disown: usage: disown [-h] [-ar] [jobspec ... | pid ...]");
             return Ok(2);
         }
     };
@@ -310,16 +310,17 @@ pub fn suspend(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         Ok((o, _)) => !o.is_empty(),
         Err(c) => {
             sh.error(format!("suspend: -{}: invalid option", c as char));
-            sh.error("suspend: usage: suspend [-f]");
+            usage("suspend: usage: suspend [-f]");
             return Ok(2);
         }
     };
-    if sh.arg0.first() == Some(&b'-') && !force {
-        sh.error("suspend: cannot suspend a login shell");
+    // `-f` stops the shell even without job control, as bash's.
+    if !sh.job_control() && !force {
+        sh.error("suspend: cannot suspend: no job control");
         return Ok(1);
     }
-    if !sh.job_control() && sh.opts.interactive {
-        sh.error("suspend: cannot suspend: no job control");
+    if (sh.arg0.first() == Some(&b'-') || sh.shopt.login_shell) && !force {
+        sh.error("suspend: cannot suspend a login shell");
         return Ok(1);
     }
     let jc = sh.job_control();
@@ -445,6 +446,7 @@ pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                             Some(v) => pvar = Some(v.clone()),
                             None => {
                                 sh.error("wait: -p: option requires an argument");
+                                usage("wait: usage: wait [-fn] [-p var] [id ...]");
                                 return Ok(2);
                             }
                         }
@@ -454,7 +456,7 @@ pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 }
                 c => {
                     sh.error(format!("wait: -{}: invalid option", c as char));
-                    sh.error("wait: usage: wait [-fn] [-p var] [id ...]");
+                    usage("wait: usage: wait [-fn] [-p var] [id ...]");
                     return Ok(2);
                 }
             }
@@ -820,7 +822,8 @@ struct Limit {
     opt: u8,
     /// The `RLIMIT_*` number; `None` for the pipe size, which is fixed.
     resource: Option<u32>,
-    /// The unit values are counted in, in bytes (or 1).
+    /// The unit values are counted in, in bytes (or 1); 0 for blocks
+    /// (1024 bytes, 512 in POSIX mode, as bash).
     unit: u64,
     label: &'static str,
 }
@@ -835,7 +838,7 @@ const LIMITS: &[Limit] = &[
     Limit {
         opt: b'c',
         resource: Some(4),
-        unit: 512,
+        unit: 0,
         label: "core file size              (blocks, -c)",
     },
     Limit {
@@ -853,7 +856,7 @@ const LIMITS: &[Limit] = &[
     Limit {
         opt: b'f',
         resource: Some(1),
-        unit: 512,
+        unit: 0,
         label: "file size                   (blocks, -f)",
     },
     Limit {
@@ -932,14 +935,18 @@ const LIMITS: &[Limit] = &[
 
 const UNLIMITED: u64 = u64::MAX;
 
-/// `ulimit [-SHa] [-Rcdefilmnpqrstuvx [limit]]`
+/// `ulimit [-SHa] [-Rcdefilmnpqrstuvx [limit]]`, as bash parses it: each
+/// resource option takes the word after it as its value unless that word
+/// starts with `-` (`-n 100 -c` sets one and shows the other), and the
+/// first failure stops it.
 pub fn ulimit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    const USAGE: &str = "ulimit: usage: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]";
     let mut soft = false;
     let mut hard = false;
     let mut all = false;
-    let mut chosen: Vec<&Limit> = Vec::new();
+    let mut cmds: Vec<(&Limit, Option<Vec<u8>>)> = Vec::new();
     let mut i = 1;
-    while let Some(arg) = a.get(i) {
+    'words: while let Some(arg) = a.get(i) {
         if arg == b"--" {
             i += 1;
             break;
@@ -947,106 +954,162 @@ pub fn ulimit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         if arg.len() < 2 || arg[0] != b'-' {
             break;
         }
-        for &c in &arg[1..] {
+        i += 1;
+        for (k, &c) in arg.iter().enumerate().skip(1) {
             match c {
                 b'S' => soft = true,
                 b'H' => hard = true,
                 b'a' => all = true,
                 c => match LIMITS.iter().find(|l| l.opt == c) {
-                    Some(l) => chosen.push(l),
+                    Some(l) => {
+                        // An optional value: the rest of the word, or the
+                        // next word unless it looks like an option.
+                        let value = if k + 1 < arg.len() {
+                            Some(arg[k + 1..].to_vec())
+                        } else {
+                            match a.get(i) {
+                                Some(w) if w.first() != Some(&b'-') => {
+                                    i += 1;
+                                    Some(w.clone())
+                                }
+                                _ => None,
+                            }
+                        };
+                        let attached = k + 1 < arg.len();
+                        cmds.push((l, value));
+                        if attached {
+                            continue 'words;
+                        }
+                    }
                     None => {
                         sh.error(format!("ulimit: -{}: invalid option", c as char));
-                        sh.error("ulimit: usage: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]");
+                        crate::builtins::usage(USAGE);
                         return Ok(2);
                     }
                 },
             }
         }
-        i += 1;
     }
-    let value = a.get(i);
-    if all {
-        chosen = LIMITS.iter().collect();
-    }
-    if chosen.is_empty() {
-        chosen.push(LIMITS.iter().find(|l| l.opt == b'f').expect("-f"));
-    }
+    let mut operands = a[i.min(a.len())..].iter();
     let show_hard = hard && !soft;
+    let posix = sh.opts.posix;
+    let unit = |l: &Limit| match l.unit {
+        0 if posix => 512,
+        0 => 1024,
+        u => u,
+    };
     let get = |l: &Limit| -> Result<u64, sys::Error> {
         match l.resource {
             None => Ok(4096 / 512 * 512),
             Some(r) => sys::get_rlimit(r).map(|(s, h)| if show_hard { h } else { s }),
         }
     };
-    let show = |v: u64, unit: u64| -> String {
+    let show = |l: &Limit, v: u64| -> String {
         if v == UNLIMITED {
             "unlimited".into()
         } else {
-            (v / unit).to_string()
+            (v / unit(l)).to_string()
         }
     };
-
-    let Some(value) = value.filter(|_| !all) else {
-        let labels = chosen.len() > 1;
+    if all {
         let mut buf = String::new();
         let mut status = 0;
-        for l in chosen {
+        for l in LIMITS {
             match get(l) {
-                Ok(v) => {
-                    if labels {
-                        buf.push_str(l.label);
-                        buf.push(' ');
-                    }
-                    buf.push_str(&show(v, l.unit));
-                    buf.push('\n');
-                }
+                Ok(v) => buf.push_str(&format!("{} {}\n", l.label, show(l, v))),
                 Err(e) => {
-                    sh.error(format!("ulimit: {}: {}", label_name(l), sys::strerror(e)));
+                    sh.error(format!(
+                        "ulimit: {}: cannot get limit: {}",
+                        label_name(l),
+                        sys::strerror(e)
+                    ));
                     status = 1;
                 }
             }
         }
         out(buf.as_bytes());
         return Ok(status);
-    };
-
-    let mut status = 0;
-    for l in chosen {
+    }
+    if cmds.is_empty() {
+        // `ulimit [limit]` is `ulimit -f [limit]`.
+        let f = LIMITS.iter().find(|l| l.opt == b'f').expect("-f");
+        cmds.push((f, operands.next().cloned()));
+    } else if let Some((_, value @ None)) = cmds.last_mut() {
+        // An operand is the value of the last option without one.
+        *value = operands.next().cloned();
+    }
+    let labels = cmds.len() > 1;
+    for (l, value) in cmds {
+        let Some(value) = value else {
+            match get(l) {
+                Ok(v) => {
+                    let line = if labels {
+                        format!("{} {}\n", l.label, show(l, v))
+                    } else {
+                        format!("{}\n", show(l, v))
+                    };
+                    out(line.as_bytes());
+                }
+                Err(e) => {
+                    sh.error(format!(
+                        "ulimit: {}: cannot get limit: {}",
+                        label_name(l),
+                        sys::strerror(e)
+                    ));
+                    return Ok(1);
+                }
+            }
+            continue;
+        };
         let Some(r) = l.resource else {
             sh.error(format!(
                 "ulimit: {}: cannot modify limit: Invalid argument",
                 label_name(l)
             ));
-            status = 1;
-            continue;
+            return Ok(1);
         };
         let (cur_soft, cur_hard) = match sys::get_rlimit(r) {
             Ok(x) => x,
             Err(e) => {
-                sh.error(format!("ulimit: {}: {}", label_name(l), sys::strerror(e)));
-                status = 1;
-                continue;
+                sh.error(format!(
+                    "ulimit: {}: cannot get limit: {}",
+                    label_name(l),
+                    sys::strerror(e)
+                ));
+                return Ok(1);
             }
         };
         let v = match value.as_slice() {
             b"unlimited" => UNLIMITED,
             b"soft" => cur_soft,
             b"hard" => cur_hard,
-            text => match std::str::from_utf8(text)
-                .ok()
-                .and_then(|t| t.parse::<u64>().ok())
-                .and_then(|n| n.checked_mul(l.unit))
-            {
-                Some(n) => n,
-                None => {
-                    sh.error(format!("ulimit: {}: invalid number", lossy(text)));
-                    return Ok(1);
+            text if !text.is_empty() && text.iter().all(u8::is_ascii_digit) => {
+                match std::str::from_utf8(text)
+                    .ok()
+                    .and_then(|t| t.parse::<u64>().ok())
+                    .and_then(|n| n.checked_mul(unit(l)))
+                    .filter(|&n| n != UNLIMITED)
+                {
+                    Some(n) => n,
+                    None => {
+                        sh.error(format!("ulimit: {}: limit out of range", lossy(text)));
+                        return Ok(1);
+                    }
                 }
-            },
+            }
+            text => {
+                let kind = match text {
+                    [b'0', b'x' | b'X', ..] => "hex number",
+                    [b'0', d, ..] if d.is_ascii_digit() => "octal number",
+                    _ => "number",
+                };
+                sh.error(format!("ulimit: {}: invalid {kind}", lossy(text)));
+                return Ok(1);
+            }
         };
         let (new_soft, new_hard) = match (soft, hard) {
             (true, false) => (v, cur_hard),
-            (false, true) => (cur_soft.min(v), v),
+            (false, true) => (cur_soft, v),
             _ => (v, v),
         };
         if let Err(e) = sys::set_rlimit(r, new_soft, new_hard) {
@@ -1055,10 +1118,10 @@ pub fn ulimit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 label_name(l),
                 sys::strerror(e)
             ));
-            status = 1;
+            return Ok(1);
         }
     }
-    Ok(status)
+    Ok(0)
 }
 
 /// The name of a limit in messages: its label without the unit.
@@ -1067,7 +1130,17 @@ fn label_name(l: &Limit) -> &'static str {
 }
 
 /// `times`
-pub fn times(_: &mut Shell, _: &[Vec<u8>]) -> Exec {
+pub fn times(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    // No options; operands are ignored, as in bash.
+    if let Some(o) = a.get(1)
+        && o.len() > 1
+        && o[0] == b'-'
+        && o != b"--"
+    {
+        sh.error(format!("times: -{}: invalid option", o[1] as char));
+        usage("times: usage: times");
+        return Ok(2);
+    }
     let fmt = |us: u64| {
         let ms = us / 1000;
         format!("{}m{}.{:03}s", ms / 60_000, ms / 1000 % 60, ms % 1000)

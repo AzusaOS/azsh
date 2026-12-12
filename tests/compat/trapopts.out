@@ -1,0 +1,62 @@
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap echo: 2
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap "": 2
+trapopts.sh: line 8: trap: -1: invalid option
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap -1 INT: 2
+trapopts.sh: line 8: trap: -2: invalid option
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap -2: 2
+trapopts.sh: line 8: trap: cannot specify both -p and -P
+trap -pP INT: 2
+trapopts.sh: line 8: trap: -P requires at least one signal name
+trap -lP: 2
+trapopts.sh: line 8: trap: -P requires at least one signal name
+trap -P: 2
+trapopts.sh: line 8: trap: FOO: invalid signal specification
+echo hi
+trap -P FOO INT: 1
+echo bye
+trap -P EXIT: 0
+trap -P DEBUG: 0
+trapopts.sh: line 8: trap: -z: invalid option
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap -pz: 2
+trapopts.sh: line 8: trap: -x: invalid option
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap -l -x: 2
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap 99: 2
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap -- -: 2
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap -- --: 2
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap -: 2
+trapopts.sh: line 8: trap: FOO: invalid signal specification
+trap -p FOO: 1
+trapopts.sh: line 8: trap: 99: invalid signal specification
+trap "" 99: 1
+trapopts.sh: line 8: trap: -x: invalid option
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+trap -x: 2
+trap -- 'echo hi' SIGINT
+trap -- 'echo bye' EXIT
+trap -- '99' SIGUSR1
+x
+x
+trap -- 'echo bye' EXIT
+trap -- '' ERR
+trap -- '' DEBUG
+trap -- '' RETURN
+trap -- 'echo hi' INT
+trap -- - TERM
+trap -- 'echo bye' EXIT
+trap -- - DEBUG
+trap -- 'echo bye' EXIT
+trap -- 'echo hi' INT
+trap -- 'echo hi' SIGINT
+trap: usage: trap [-Plp] [[action] signal_spec ...]
+bye
+[exit 2]
