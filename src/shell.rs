@@ -892,6 +892,13 @@ impl Shell {
         match cmd {
             Command::Simple(s) => self.run_simple(s, false).or_else(flow_status),
             Command::FuncDef(name, body) => {
+                if self.opts.posix && builtins::special(name).is_some() {
+                    self.error(format!("`{}': is a special builtin", lossy(name)));
+                    if !self.specials.interactive_shell {
+                        return Err(Flow::Exit(2));
+                    }
+                    return Ok(2);
+                }
                 self.funcs.insert(name.clone(), body.clone());
                 Ok(0)
             }

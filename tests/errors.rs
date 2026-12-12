@@ -691,6 +691,15 @@ fn loop_control_outside() {
 }
 
 #[test]
+fn posix_special_funcdef() {
+    check(
+        "set -o posix; f() { :; }; export() { :; }; echo no",
+        "NAME: line 1: `export': is a special builtin\n",
+        (2, 2),
+    );
+}
+
+#[test]
 fn underscore() {
     check(
         "echo a >/dev/null; x=1; echo \"[$_]\"; echo d > /dev/null; f(){ :; }; echo \"[$_]\"; echo e >/dev/null; [[ 1 ]]; echo \"[$_]\"; echo f g >/dev/null; < /dev/null; echo \"[$_]\"",
