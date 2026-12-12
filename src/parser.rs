@@ -207,12 +207,24 @@ impl<'a> Parser<'a> {
         let (mut from, mut line) = self.line_cache.get();
         if pos < from {
             // Count back to the start.
-            line -= self.src[pos..from].iter().filter(|&&b| b == b'\n').count();
+            line -= self.newlines(pos, from);
             from = pos;
         }
-        line += self.src[from..pos].iter().filter(|&&b| b == b'\n').count();
+        line += self.newlines(from, pos);
         self.line_cache.set((pos, line));
         line
+    }
+
+    /// The newlines in `src[a..b]`, except those of alias text spliced
+    /// in: as bash, an alias does not move the line number.
+    fn newlines(&self, a: usize, b: usize) -> usize {
+        self.src[a..b]
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| {
+                c == b'\n' && !self.spans.iter().any(|s| s.start <= a + i && a + i < s.end)
+            })
+            .count()
     }
 
     fn err<T>(&self, msg: impl Into<String>) -> R<T> {
@@ -1554,7 +1566,22 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let prog = Parser::parse_all(&inner).map_err(|mut e| {
+        // Aliases are expanded inside, as bash does.
+        let prog = match self.aliases {
+            Some(map) => {
+                let mut r = Reader::new(&inner);
+                let mut out = Vec::new();
+                loop {
+                    match r.next_command(Some(map)) {
+                        Ok(Some(mut c)) => out.append(&mut c),
+                        Ok(None) => break Ok(out),
+                        Err(e) => break Err(e),
+                    }
+                }
+            }
+            None => Parser::parse_all(&inner),
+        }
+        .map_err(|mut e| {
             e.incomplete = false;
             e
         })?;
@@ -1614,7 +1641,7 @@ impl<'a> Parser<'a> {
                 self.pos += end + 1;
                 let mut p = Parser::new(&inner);
                 let expr = p.parse_word(Mode::Arith)?;
-                Ok(Some(WordPart::Arith(expr)))
+                Ok(Some(WordPart::OldArith(expr)))
             }
             b'\'' if !matches!(mode, Mode::DQuote | Mode::HereDoc) => {
                 self.pos += 1;
@@ -2203,6 +2230,7 @@ fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
             }
             WordPart::CmdSub(_)
             | WordPart::Arith(_)
+            | WordPart::OldArith(_)
             | WordPart::ProcSub(..)
             | WordPart::Assign(_) => {}
         }
@@ -2319,7 +2347,7 @@ mod tests {
         }
         assert!(matches!(
             simple(&p[4..].to_vec()).words[1][0],
-            WordPart::Arith(_)
+            WordPart::OldArith(_)
         ));
     }
 

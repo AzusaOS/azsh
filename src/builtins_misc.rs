@@ -427,38 +427,45 @@ pub fn pushd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
     }
     let len = sh.misc.dirstack.len() + 1;
-    match target {
-        None => {
-            if sh.misc.dirstack.is_empty() {
-                sh.error("pushd: no other directory");
-                return Ok(1);
-            }
-            let cur = current_dir(sh);
-            let top = sh.misc.dirstack[0].clone();
-            if !no_cd && chdir_quiet(sh, "pushd", &top)? != 0 {
-                return Ok(1);
-            }
-            sh.misc.dirstack[0] = cur;
+    let rotation = match target {
+        None if sh.misc.dirstack.is_empty() => {
+            sh.error("pushd: no other directory");
+            return Ok(1);
         }
-        Some(t) if stack_index(t, len).is_some() => {
-            let i = match stack_index(t, len) {
-                Some(Ok(i)) => i,
-                _ => {
-                    sh.error(format!(
-                        "pushd: {}: directory stack index out of range",
-                        lossy(t)
-                    ));
-                    return Ok(1);
-                }
+        // `pushd -n` alone changes nothing.
+        None if no_cd => return Ok(0),
+        None => {
+            // Swaps the top two; as bash, the current directory takes
+            // the place of the other even if the cd fails.
+            let cur = current_dir(sh);
+            let top = std::mem::replace(&mut sh.misc.dirstack[0], cur);
+            if chdir_quiet(sh, "pushd", &top)? != 0 {
+                return Ok(1);
+            }
+            return Ok(print_stack(sh, false, false, false));
+        }
+        Some(t) => stack_index(t, len),
+    };
+    match (target, rotation) {
+        (_, Some(r)) => {
+            let Ok(i) = r else {
+                let t = target.map(|t| lossy(t).into_owned()).unwrap_or_default();
+                sh.error(format!("pushd: {t}: directory stack index out of range"));
+                return Ok(1);
             };
             let mut full = full_stack(sh);
             full.rotate_left(i);
-            if !no_cd && i != 0 && chdir_quiet(sh, "pushd", &full[0].clone())? != 0 {
+            // As bash: the new top leaves the list before the cd, and is
+            // lost if the cd fails.
+            sh.misc.dirstack = full[1..].to_vec();
+            if no_cd {
+                return Ok(0);
+            }
+            if i != 0 && chdir_quiet(sh, "pushd", &full[0].clone())? != 0 {
                 return Ok(1);
             }
-            sh.misc.dirstack = full[1..].to_vec();
         }
-        Some(t) => {
+        (Some(t), None) => {
             if no_cd {
                 sh.misc.dirstack.insert(0, t.clone());
             } else {
@@ -469,6 +476,7 @@ pub fn pushd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 sh.misc.dirstack.insert(0, cur);
             }
         }
+        (None, None) => {}
     }
     Ok(print_stack(sh, false, false, false))
 }
@@ -1039,6 +1047,26 @@ fn time_format(fmt: &[u8], real: Duration, user: Duration, sys: Duration) -> Res
 
 /// Runs `time [-p] pipeline`.
 pub fn time_pipeline(sh: &mut Shell, posix: bool, pl: Option<&Pipeline>) -> Exec {
+    // `time ( ... ) 2>file`: bash times a lone subshell inside it, after
+    // its redirections, so they apply to the report too.
+    if let Some(p) = pl
+        && !p.negate
+        && let [crate::ast::Command::Compound(c, redirs)] = p.commands.as_slice()
+        && matches!(**c, crate::ast::Compound::Subshell(_))
+        && !redirs.is_empty()
+    {
+        let saved = match sh.apply_redirects(redirs, true) {
+            Ok(s) => s,
+            Err(f) => return crate::shell::flow_status(f),
+        };
+        let inner = Pipeline {
+            negate: false,
+            commands: vec![crate::ast::Command::Compound(c.clone(), Vec::new())],
+        };
+        let r = time_pipeline(sh, posix, Some(&inner));
+        sh.restore_redirects(saved);
+        return r;
+    }
     let t0 = monotonic_now();
     let (u0, s0) = cpu_times();
     let r = match pl {

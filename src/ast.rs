@@ -24,6 +24,9 @@ pub enum WordPart {
     CmdSub(Program),
     /// `$((...))`: the expression, expanded before it is evaluated.
     Arith(Word),
+    /// `$[...]`: the old form of [`WordPart::Arith`], kept to be printed
+    /// back as written.
+    OldArith(Word),
     /// `<(...)` (`false`) or `>(...)` (`true`): process substitution,
     /// replaced by a `/dev/fd/N` path to read the command's output from
     /// or write its input to.

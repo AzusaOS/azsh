@@ -306,7 +306,7 @@ impl Shell {
                     let path = self.process_substitution(prog, *write)?;
                     f.quoted(&path);
                 }
-                WordPart::Arith(expr) => {
+                WordPart::Arith(expr) | WordPart::OldArith(expr) => {
                     let text = self.expand_string(expr)?;
                     match self.arith(&text) {
                         Ok(v) => self.emit(f, v.to_string().as_bytes(), ctx, in_dq),

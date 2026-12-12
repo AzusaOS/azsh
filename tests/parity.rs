@@ -339,3 +339,62 @@ fn printf_number_errors() {
     );
     assert_eq!(s, 0);
 }
+
+#[test]
+fn aliases_inside_command_substitutions() {
+    check(
+        "shopt -s expand_aliases; alias e='echo hi'
+         x=`e`; echo \"[$x]\"; y=$(e); echo \"[$y]\"; z=`e;e`; echo $z; alias q='echo `e`'
+         q; echo `echo \\`e\\``",
+        "[hi]\n[hi]\nhi hi\nhi\nhi\n",
+    );
+}
+
+#[test]
+fn time_of_a_redirected_subshell() {
+    // The report goes where the subshell's stderr goes; other commands
+    // report to the shell's stderr.
+    for (script, lines) in [
+        ("time (sleep 0.01) 2>/dev/null", 0),
+        ("time -p (:) 2>/dev/null", 0),
+        ("time { :; } 2>/dev/null", 4),
+        ("time : 2>/dev/null", 4),
+        ("time (:) 2>/dev/null | cat", 4),
+        ("time (:) >/dev/null", 4),
+    ] {
+        let (_, e, _) = run_c(script);
+        assert_eq!(e.lines().count(), lines, "{script}: {e}");
+    }
+    let (o, e, s) = run_c("time (echo hi; exit 3) 2>t >&2; echo $?; wc -l < t");
+    assert_eq!((o.as_str(), e.as_str(), s), ("3\n5\n", "", 0));
+}
+
+#[test]
+fn pushd_rotation_after_failed_cd() {
+    let (o, _, _) = run_c(
+        "mkdir -p a b; pushd -n /nonexist >/dev/null; pushd -n \"$PWD/a\" >/dev/null
+         pushd +1 >/dev/null; dirs | wc -w; pushd -1; echo $?; dirs | wc -w; [ \"$PWD\" = \"$(cd a; pwd)\" ] && echo in-a
+         cd /; dirs -c; pushd -n /x >/dev/null; pushd; echo $?; dirs; pushd -n /y; pushd -n; echo $?; dirs
+         pushd -n +1; echo $?; dirs; pushd +3; echo $?",
+    );
+    assert_eq!(o, "3\n1\n3\nin-a\n1\n/ /\n/ /y /\n0\n/ /y /\n0\n/ / /\n1\n");
+}
+
+#[test]
+fn old_arith_printed_back() {
+    check(
+        "f() { echo $[1+2] \"$[x*2]\" $[ $[1] + 1 ]; echo $((3)); }; declare -f f; x=4; f",
+        "f () \n{ \n    echo $[1+2] \"$[x*2]\" $[ $[1] + 1 ];\n    echo $((3))\n}\n3 8 2\n3\n",
+    );
+}
+
+#[test]
+fn alias_with_newline_keeps_line_numbers() {
+    let files = [(
+        "al.sh",
+        "shopt -s expand_aliases\nalias two=\"echo \\$LINENO a\necho \\$LINENO b\"\ntwo\necho $LINENO\n\
+         two; echo $LINENO\nf() {\n two\n echo $LINENO\n}\nf\necho $LINENO\n",
+    )];
+    let (o, _, _) = run_in(&files, &["al.sh"], "");
+    assert_eq!(o, "4 a\n4 b\n5\n6 a\n6 b\n6\n8 a\n8 b\n9\n12\n");
+}

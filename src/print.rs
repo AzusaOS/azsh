@@ -547,6 +547,11 @@ impl Printer {
                     self.word_parts(e, true);
                     self.raw("))");
                 }
+                WordPart::OldArith(e) => {
+                    self.raw("$[");
+                    self.word_parts(e, true);
+                    self.raw("]");
+                }
                 WordPart::Assign(a) => self.assign(a),
                 WordPart::ProcSub(write, p) => {
                     self.raw(if *write { ">(" } else { "<(" });
