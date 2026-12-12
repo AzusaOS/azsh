@@ -583,6 +583,87 @@ fn exec_execfail() {
 }
 
 #[test]
+fn errexit_report_error() {
+    check(
+        "set -e; readonly r; if r=2; then :; fi; echo no\necho l2",
+        "NAME: line 1: r: readonly variable\n",
+        (1, 1),
+    );
+}
+
+#[test]
+fn errexit_report_error_temp() {
+    check(
+        "set -e; readonly r; r=2 true; echo no",
+        "NAME: line 1: r: readonly variable\n",
+        (1, 1),
+    );
+}
+
+#[test]
+fn errexit_report_error_glob() {
+    check(
+        "set -e; shopt -s failglob; echo *.zz\necho l2",
+        "NAME: line 1: no match: *.zz\n",
+        (1, 1),
+    );
+}
+
+#[test]
+fn errexit_arith() {
+    check(
+        "set -e; echo $((1/0)); echo no\necho l2",
+        "NAME: line 1: 1/0: division by 0 (error token is \"0\")\nl2\n",
+        (0, 0),
+    );
+}
+
+#[test]
+fn errexit_bad_subscript() {
+    check(
+        "set -e; a=(1); echo ${a[-5]} || echo or; echo no",
+        "NAME: line 1: a: bad array subscript\n",
+        (1, 1),
+    );
+}
+
+#[test]
+fn posix_exec_redirect() {
+    check(
+        "set -o posix; exec 3< /nonexist; echo no",
+        "NAME: line 1: /nonexist: No such file or directory\n",
+        (1, 1),
+    );
+}
+
+#[test]
+fn exec_redirect() {
+    check(
+        "exec 3< /nonexist; echo next $?",
+        "NAME: line 1: /nonexist: No such file or directory\nnext 1\n",
+        (0, 0),
+    );
+}
+
+#[test]
+fn nounset_positional() {
+    check(
+        "set -u; echo $1; echo no\necho l2",
+        "NAME: line 1: $1: unbound variable\n",
+        (127, 1),
+    );
+}
+
+#[test]
+fn pipeline_discard() {
+    check(
+        "echo $((1/0)) | cat; echo next $?\nreadonly r; true | r=2; echo next $?",
+        "NAME: line 1: 1/0: division by 0 (error token is \"0\")\nnext 0\nNAME: line 2: r: readonly variable\nnext 1\n",
+        (0, 0),
+    );
+}
+
+#[test]
 fn underscore() {
     check(
         "echo a >/dev/null; x=1; echo \"[$_]\"; echo d > /dev/null; f(){ :; }; echo \"[$_]\"; echo e >/dev/null; [[ 1 ]]; echo \"[$_]\"; echo f g >/dev/null; < /dev/null; echo \"[$_]\"",

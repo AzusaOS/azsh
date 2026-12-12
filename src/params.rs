@@ -427,21 +427,20 @@ impl Shell {
     }
 
     fn readonly_error(&self, name: &[u8]) -> Flow {
-        self.error(format!("{}: readonly variable", lossy(name)));
-        Flow::Error(1)
+        self.report_error(format!("{}: readonly variable", lossy(name)))
+            .unwrap_or(Flow::Error(1))
     }
 
     fn var_error(&self, name: &[u8], e: VarError, sub: &[u8]) -> Flow {
         match e {
             VarError::ReadOnly => self.readonly_error(name),
-            VarError::BadSubscript => {
-                self.error(format!(
+            VarError::BadSubscript => self
+                .report_error(format!(
                     "{}[{}]: bad array subscript",
                     lossy(name),
                     lossy(sub)
-                ));
-                Flow::Error(1)
-            }
+                ))
+                .unwrap_or(Flow::Error(1)),
         }
     }
 

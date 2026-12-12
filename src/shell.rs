@@ -295,6 +295,14 @@ impl Shell {
         }
     }
 
+    /// Writes an error message as bash's `report_error` does: under
+    /// `set -e`, the shell then exits (status 1), what the returned flow
+    /// says.
+    pub fn report_error(&self, msg: impl AsRef<str>) -> Option<Flow> {
+        self.error(msg);
+        self.opts.errexit.then_some(Flow::Exit(1))
+    }
+
     /// Abandons the command line being run (see [`Flow::Discard`]).
     pub fn discard(&self, hard: bool) -> Flow {
         Flow::Discard(hard)
@@ -1399,17 +1407,21 @@ impl Shell {
         special: bool,
     ) -> Result<Vec<NameValue>, Flow> {
         let mut err = false;
-        assigns.retain(|(k, _)| {
+        let mut kept = Vec::with_capacity(assigns.len());
+        for (k, v) in assigns.drain(..) {
             let ro = self
                 .vars
-                .var(self.vars.resolve(k))
+                .var(self.vars.resolve(&k))
                 .is_some_and(|v| v.readonly);
-            if ro {
-                self.error(format!("{}: readonly variable", lossy(k)));
-                err = true;
+            if !ro {
+                kept.push((k, v));
+                continue;
             }
-            !ro
-        });
+            err = true;
+            if let Some(f) = self.report_error(format!("{}: readonly variable", lossy(&k))) {
+                return Err(f);
+            }
+        }
         if err && self.opts.posix {
             return Err(if special {
                 self.fatal()
@@ -1417,7 +1429,7 @@ impl Shell {
                 self.discard(false)
             });
         }
-        Ok(assigns)
+        Ok(kept)
     }
 
     fn trace(&self, assigns: &[(Vec<u8>, Vec<u8>)], argv: &[Vec<u8>]) {
@@ -1517,6 +1529,13 @@ impl Shell {
         }
         let args = &args[i..];
         if let Err(f) = self.apply_redirects(&cmd.redirects, false) {
+            // A special builtin: POSIX mode ends the shell.
+            if let Flow::Error(n) = f
+                && self.opts.posix
+                && !self.specials.interactive_shell
+            {
+                return Err(Flow::Exit(n));
+            }
             return flow_status(f);
         }
         let Some(name) = args.first() else {

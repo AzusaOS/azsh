@@ -402,8 +402,8 @@ impl Shell {
                 index: None,
             });
         }
-        self.error(format!("{}: invalid variable name", lossy(&r)));
-        Err(self.discard(false))
+        let msg = format!("{}: invalid variable name", lossy(&r));
+        Err(self.report_error(msg).unwrap_or(Flow::Discard(false)))
     }
 
     /// One element of an array: by key, or by arithmetic index.
@@ -428,8 +428,11 @@ impl Shell {
                 None => 0,
             });
             if end + i < 0 {
-                if end > 0 {
-                    self.error(format!("{}: bad array subscript", lossy(name)));
+                if end > 0
+                    && let Some(f) =
+                        self.report_error(format!("{}: bad array subscript", lossy(name)))
+                {
+                    return Err(f);
                 }
                 return Ok(None);
             }
@@ -939,7 +942,13 @@ impl Shell {
     }
 
     fn unset_error(&self, name: &[u8]) -> Flow {
-        self.error(format!("{}: unbound variable", lossy(name)));
+        // A positional parameter is named with its `$`, as in bash.
+        let dollar = if name.iter().all(u8::is_ascii_digit) {
+            "$"
+        } else {
+            ""
+        };
+        self.error(format!("{dollar}{}: unbound variable", lossy(name)));
         self.fatal()
     }
 
@@ -1024,8 +1033,8 @@ impl Shell {
         if !matches.is_empty() {
             out.extend(matches);
         } else if self.shopt.failglob {
-            self.error(format!("no match: {}", lossy(&text)));
-            return Err(self.discard(false));
+            let msg = format!("no match: {}", lossy(&text));
+            return Err(self.report_error(msg).unwrap_or(Flow::Discard(false)));
         } else if !self.shopt.nullglob {
             out.push(text);
         }
