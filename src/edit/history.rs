@@ -127,7 +127,6 @@ impl History {
 
     /// Adds a line as `filter` says. Returns whether it was added.
     pub fn add(&mut self, line: &[u8], filter: &Filter) -> bool {
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
         if line.iter().all(u8::is_ascii_whitespace) {
             return false;
         }
@@ -881,15 +880,48 @@ pub fn expand(
 /// operator that already separates them.
 pub fn join_lines(text: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
+    // A quote left open, and here-documents waiting for their bodies:
+    // as bash, the lines go on after a newline then.
+    let mut quote: Option<u8> = None;
+    let mut heredocs: std::collections::VecDeque<(Vec<u8>, bool)> = Default::default();
+    let mut first = true;
     for line in text
         .strip_suffix(b"\n")
         .unwrap_or(text)
         .split(|&c| c == b'\n')
     {
-        if out.is_empty() {
+        if first {
+            first = false;
             out.extend_from_slice(line);
+            scan_line(line, &mut quote, &mut heredocs);
             continue;
         }
+        if let Some((delim, tabs)) = heredocs.front() {
+            let l = if *tabs {
+                let n = line.iter().take_while(|&&c| c == b'\t').count();
+                &line[n..]
+            } else {
+                line
+            };
+            let end = l == delim.as_slice();
+            if end {
+                heredocs.pop_front();
+            }
+            out.push(b'\n');
+            out.extend_from_slice(line);
+            // (The body's last newline stays, as in bash.)
+            if end && heredocs.is_empty() {
+                out.push(b'\n');
+            }
+            continue;
+        }
+        if quote.is_some() {
+            out.push(b'\n');
+            out.extend_from_slice(line);
+            scan_line(line, &mut quote, &mut heredocs);
+            continue;
+        }
+        scan_line(line, &mut quote, &mut heredocs);
         let t = out.trim_ascii_end();
         let last_word = t.rsplit(|c| c.is_ascii_whitespace()).next().unwrap_or(t);
         let no_sep = t.is_empty()
@@ -911,6 +943,64 @@ pub fn join_lines(text: &[u8]) -> Vec<u8> {
         out.extend_from_slice(line.trim_ascii_start());
     }
     out
+}
+
+/// Follows the quotes of `line` (starting in `quote`), and notes the
+/// here-documents it starts (`<<WORD`, `<<-WORD`).
+fn scan_line(
+    line: &[u8],
+    quote: &mut Option<u8>,
+    heredocs: &mut std::collections::VecDeque<(Vec<u8>, bool)>,
+) {
+    let mut i = 0;
+    while i < line.len() {
+        let c = line[i];
+        match *quote {
+            Some(b'\'') => {
+                if c == b'\'' {
+                    *quote = None;
+                }
+            }
+            Some(q) => {
+                if c == b'\\' {
+                    i += 1;
+                } else if c == q {
+                    *quote = None;
+                }
+            }
+            None => match c {
+                b'\\' => i += 1,
+                b'\'' | b'"' | b'`' => *quote = Some(c),
+                b'#' if i == 0 || line[i - 1].is_ascii_whitespace() => return,
+                b'<' if line.get(i + 1) == Some(&b'<') && line.get(i + 2) != Some(&b'<') => {
+                    i += 2;
+                    let tabs = line.get(i) == Some(&b'-');
+                    if tabs {
+                        i += 1;
+                    }
+                    while i < line.len() && line[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let mut delim = Vec::new();
+                    while i < line.len()
+                        && !line[i].is_ascii_whitespace()
+                        && !b";&|<>()".contains(&line[i])
+                    {
+                        if !b"'\"\\".contains(&line[i]) {
+                            delim.push(line[i]);
+                        }
+                        i += 1;
+                    }
+                    if !delim.is_empty() {
+                        heredocs.push_back((delim, tabs));
+                    }
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
 }
 
 #[cfg(test)]
@@ -1029,7 +1119,7 @@ mod tests {
     fn filters() {
         let f = Filter::new(Some(b"ignoreboth"), Some(b"ls:history*"), None);
         let mut hl = History::default();
-        assert!(hl.add(b"echo a\n", &f));
+        assert!(hl.add(b"echo a", &f));
         assert!(!hl.add(b"echo a", &f));
         assert!(!hl.add(b" secret", &f));
         assert!(!hl.add(b"ls", &f));
@@ -1086,5 +1176,13 @@ mod tests {
             b"if true; then echo x; fi"
         );
         assert_eq!(join_lines(b"f() {\necho\n}"), b"f() { echo; }");
+        // A newline in quotes, or in a here-document, stays.
+        assert_eq!(join_lines(b"echo \"a\nb\"\n"), b"echo \"a\nb\"");
+        assert_eq!(join_lines(b"echo 'a\nb' x\necho"), b"echo 'a\nb' x; echo");
+        assert_eq!(join_lines(b"cat <<E\nx\nE\n"), b"cat <<E\nx\nE\n");
+        assert_eq!(
+            join_lines(b"cat <<-'E'\n\tx\n\tE\n"),
+            b"cat <<-'E'\n\tx\n\tE\n"
+        );
     }
 }
