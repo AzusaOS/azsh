@@ -638,3 +638,26 @@ fn set_b_reports_while_editing() {
     assert!(after.contains("P> ech"), "{text}");
     assert!(after.contains("\r\nx\r\n"), "{text}");
 }
+
+/// `\M-x` is the meta character, or `ESC x` with `convert-meta` (or
+/// `force-meta-prefix`) on; `Meta-x` is always the meta character.
+#[test]
+fn meta_key_notation() {
+    let d = scratch("meta");
+    let script = r#"bind '"\M-q": "hello"' 'Meta-w: "world"' '"\M-\C-e": "ce"'; bind -s"#;
+    let (o, _, _) = c(&d, script);
+    assert_eq!(
+        o,
+        "\"\\205\": \"ce\"\n\"\\361\": \"hello\"\n\"\\367\": \"world\"\n"
+    );
+    let (o, _, _) = c(&d, &format!("bind 'set convert-meta on'; {script}"));
+    assert_eq!(
+        o,
+        "\"\\e\\C-e\": \"ce\"\n\"\\eq\": \"hello\"\n\"\\367\": \"world\"\n"
+    );
+    let (o, _, _) = c(
+        &d,
+        "bind 'set input-meta off'; bind -v | grep -e meta-flag -e input-meta",
+    );
+    assert_eq!(o, "set input-meta off\nset meta-flag off\n");
+}

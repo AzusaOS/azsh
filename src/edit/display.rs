@@ -323,6 +323,21 @@ pub struct Drawn {
     pub cursor_col: usize,
     /// Last row used.
     pub end_row: usize,
+    /// The text filled its last row exactly: the cursor, at its end,
+    /// went down to the start of the next one.
+    pub wrapped: bool,
+}
+
+/// A part of the line shown highlighted (readline's active region):
+/// its byte range, and what starts and ends the highlight.
+#[derive(Clone, Copy, Debug)]
+pub struct Highlight<'a> {
+    /// The bytes highlighted.
+    pub range: (usize, usize),
+    /// Written before them (`active-region-start-color`).
+    pub start: &'a [u8],
+    /// Written after them (`active-region-end-color`).
+    pub end: &'a [u8],
 }
 
 /// Draws `prompt` and `buf` from the start of the prompt's first row,
@@ -330,6 +345,18 @@ pub struct Drawn {
 /// of the previous drawing, to go back up to the start first (and erase
 /// it).
 pub fn draw(prompt: &[u8], buf: &[u8], pos: usize, width: usize, prev_row: usize) -> Drawn {
+    draw_highlighted(prompt, buf, pos, width, prev_row, None)
+}
+
+/// [`draw`], with part of the line highlighted.
+pub fn draw_highlighted(
+    prompt: &[u8],
+    buf: &[u8],
+    pos: usize,
+    width: usize,
+    prev_row: usize,
+    hl: Option<Highlight>,
+) -> Drawn {
     let width = width.max(2);
     let mut out = Vec::new();
     if prev_row > 0 {
@@ -339,14 +366,34 @@ pub fn draw(prompt: &[u8], buf: &[u8], pos: usize, width: usize, prev_row: usize
     let mut p = walk_prompt(prompt, width, &mut out);
     let mut cursor = None;
     let mut i = 0;
+    let mut lit = false;
     while i < buf.len() {
         if i == pos {
             cursor = Some(p.settled(width));
+        }
+        if let Some(h) = hl {
+            if i == h.range.0 && h.range.0 < h.range.1 {
+                out.extend_from_slice(h.start);
+                lit = true;
+            } else if i == h.range.1 && lit {
+                out.extend_from_slice(h.end);
+                lit = false;
+            }
         }
         let n = char_len(buf, i);
         if buf[i] == b'\n' {
             out.extend_from_slice(b"\r\n");
             p.newline();
+            i += 1;
+            continue;
+        }
+        if buf[i] == b'\t' {
+            // As readline: spaces to the next multiple of 8 columns.
+            let p2 = p.settled(width);
+            let w = (8 - p2.col % 8).min(width - p2.col);
+            p = p2;
+            p.advance(w, width);
+            out.extend(std::iter::repeat_n(b' ', w));
             i += 1;
             continue;
         }
@@ -361,7 +408,11 @@ pub fn draw(prompt: &[u8], buf: &[u8], pos: usize, width: usize, prev_row: usize
         out.extend_from_slice(&g);
         i += n;
     }
-    if p.col >= width {
+    if lit && let Some(h) = hl {
+        out.extend_from_slice(h.end);
+    }
+    let wrapped = p.col >= width;
+    if wrapped {
         // Leave the pending wrap so that the cursor really is below.
         out.extend_from_slice(b"\r\n");
         p = p.settled(width);
@@ -379,6 +430,7 @@ pub fn draw(prompt: &[u8], buf: &[u8], pos: usize, width: usize, prev_row: usize
         cursor_row: c.row,
         cursor_col: c.col,
         end_row: p.row,
+        wrapped,
     }
 }
 

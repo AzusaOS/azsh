@@ -308,3 +308,112 @@ fn listings() {
         s.out
     );
 }
+
+/// Bracketed paste is on while a line is read (when the terminal is
+/// known); pasted text goes in as it is, carriage returns as newlines.
+#[test]
+fn bracketed_paste() {
+    let d = scratch("paste");
+    let Some(s) = session(
+        &d,
+        &Opts::default(),
+        &[b"echo \x1b[200~one\rtwo\tthree\x1b[201~\r"],
+    ) else {
+        return;
+    };
+    assert!(s.out.starts_with("\x1b[?2004h"), "{:?}", s.out);
+    assert!(s.out.contains("\r\n\x1b[?2004l\r"), "{:?}", s.out);
+    assert_eq!(s.history[0], "echo one");
+    assert_eq!(s.history[1], "two\tthree");
+    // `enable-bracketed-paste off`, or a dumb terminal: none of it.
+    let Some(s) = session(
+        &d,
+        &Opts {
+            inputrc: "set enable-bracketed-paste off\n",
+            ..Opts::default()
+        },
+        &[b"echo x\r"],
+    ) else {
+        return;
+    };
+    assert!(!s.out.contains("2004"), "{:?}", s.out);
+    let Some(s) = session(
+        &d,
+        &Opts {
+            env: &[("TERM", "dumb")],
+            ..Opts::default()
+        },
+        &[b"echo x\r"],
+    ) else {
+        return;
+    };
+    assert!(!s.out.contains("2004"), "{:?}", s.out);
+}
+
+/// `show-mode-in-prompt` and the mode strings, at the start of the
+/// prompt's last line.
+#[test]
+fn mode_in_prompt() {
+    let d = scratch("modestr");
+    let Some(s) = session(
+        &d,
+        &Opts {
+            inputrc: "set show-mode-in-prompt on\nset vi-cmd-mode-string \"C> \"\n",
+            env: &[("PS1", "top\\nP> ")],
+            ..Opts::default()
+        },
+        &[b"set -o vi\r", b"ab", b"\x1b", b"0i#\r"],
+    ) else {
+        return;
+    };
+    assert!(s.out.contains("top\r\n@P> "), "{:?}", s.out);
+    assert!(s.out.contains("(ins)P> ab"), "{:?}", s.out);
+    assert!(s.out.contains("C> P> ab"), "{:?}", s.out);
+}
+
+/// `bind -x`: `READLINE_POINT` and `READLINE_MARK` count characters,
+/// both ways.
+#[test]
+fn bind_x_point_and_mark() {
+    let d = scratch("bindx");
+    let Some(s) = session(
+        &d,
+        &Opts::default(),
+        &[
+            b"bind -x '\"\\C-xp\": echo \"<$READLINE_POINT $READLINE_MARK>\"'\r",
+            "éèabc\x01\x06\x00\x06\x18p\x05\x15".as_bytes(),
+            b"bind -x '\"\\C-xq\": READLINE_POINT=1'\r",
+            "éèabc\x18qX\x01#\r".as_bytes(),
+            b"bind -x '\"\\C-xr\": READLINE_MARK=4'\r",
+            "éèabc\x18r\x18\x18Y\x01#\r".as_bytes(),
+        ],
+    ) else {
+        return;
+    };
+    assert!(s.out.contains("<2 1>"), "{}", s.out);
+    assert_eq!(s.history[2], "#éXèabc");
+    assert_eq!(s.history[4], "#éèabYc");
+}
+
+/// A line that fills its last row exactly: the output starts on the
+/// next row, with no empty one between.
+#[test]
+fn exact_width_line() {
+    let d = scratch("exact");
+    let Some(s) = session(
+        &d,
+        &Opts {
+            cols: 20,
+            ..Opts::default()
+        },
+        &[b"echo 345678901234\r"],
+    ) else {
+        return;
+    };
+    assert!(
+        s.out
+            .contains("echo 345678901234\r\n\r\x1b[?2004l\r345678901234\r\n"),
+        "{:?}",
+        s.out
+    );
+}

@@ -1201,7 +1201,7 @@ pub fn bind(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     for r in &remove {
         let mut seq = target.prefix.clone();
-        seq.extend_from_slice(&km::parse_keyseq(r));
+        seq.extend_from_slice(&km::parse_keyseq_with(r, sh.edit.editor.vars.meta_prefix()));
         sh.edit.editor.keys.get_mut(target.map).unbind(&seq);
     }
     for x in &execs {
@@ -1230,7 +1230,7 @@ pub fn bind(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             status = 1;
             continue;
         }
-        let seq = km::parse_keyseq(&x[1..k]);
+        let seq = km::parse_keyseq_with(&x[1..k], sh.edit.editor.vars.meta_prefix());
         let rest = x[k + 1..].trim_ascii_start();
         let Some(rest) = rest.strip_prefix(b":") else {
             sh.error(format!("bind: {}: missing colon separator", lossy(x)));

@@ -5,7 +5,7 @@
 //! directives.
 
 use super::editor::Editor;
-use super::keymap::{self, Binding, Map, keymap_by_name, parse_keyname, parse_keyseq};
+use super::keymap::{self, Binding, Map, keymap_by_name, parse_keyname};
 
 /// The readline version `$if version` compares with.
 const VERSION: (u32, u32) = (8, 3);
@@ -121,7 +121,7 @@ pub fn apply_line(ed: &mut Editor, target: &mut Target, line: &[u8]) -> Result<(
     // A binding: `"keyseq": value` or `keyname: value`.
     let (seq, rest) = if line[0] == b'"' {
         let (q, rest) = quoted(line);
-        (parse_keyseq(q), rest)
+        (keymap::parse_keyseq_with(q, ed.vars.meta_prefix()), rest)
     } else {
         let Some(colon) = line.iter().position(|&c| c == b':') else {
             return Err(format!("{}: no key sequence terminator", lossy(line)));
@@ -142,7 +142,9 @@ pub fn apply_line(ed: &mut Editor, target: &mut Target, line: &[u8]) -> Result<(
     let km = ed.keys.get_mut(target.map);
     if value.first().is_some_and(|&c| c == b'"' || c == b'\'') {
         let (text, _) = quoted(value);
-        km.bind(&full, Binding::Macro(parse_keyseq(text)));
+        let m = keymap::parse_keyseq_with(text, ed.vars.meta_prefix());
+        let km = ed.keys.get_mut(target.map);
+        km.bind(&full, Binding::Macro(m));
         return Ok(());
     }
     let end = value

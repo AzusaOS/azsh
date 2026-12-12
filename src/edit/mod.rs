@@ -62,6 +62,9 @@ pub struct EditState {
     pub login: bool,
     /// The `exit` builtin ran (in this process).
     pub exit_called: bool,
+    /// Lines of an edited line (a paste) after its first: read next,
+    /// one at a time, without a prompt.
+    pending_lines: Vec<u8>,
 }
 
 impl Default for EditState {
@@ -82,6 +85,7 @@ impl Default for EditState {
             interrupted: false,
             login: false,
             exit_called: false,
+            pending_lines: Vec::new(),
         }
     }
 }
@@ -313,11 +317,22 @@ pub fn expand_line(sh: &mut Shell, line: &[u8], edited: bool) -> Option<Vec<u8>>
 /// lines of the command so far): shows the prompt, edits the line when
 /// input is a terminal, expands history, and records complete commands.
 pub fn read_input(sh: &mut Shell, fd: i32, buf: &mut Vec<u8>) -> Read {
-    let which: &[u8] = if buf.is_empty() { b"PS1" } else { b"PS2" };
-    let prompt = sh.prompt(which);
     let mut line = Vec::new();
     let mut edited = false;
-    let r = if sh.edit.editing && sys::isatty(fd) {
+    let r = if !sh.edit.pending_lines.is_empty() {
+        // The next line of a pasted text: as bash, each line is read
+        // (and goes to the history) on its own.
+        let p = &mut sh.edit.pending_lines;
+        let n = p
+            .iter()
+            .position(|&c| c == b'\n')
+            .map_or(p.len(), |i| i + 1);
+        line = p.drain(..n).collect();
+        edited = true;
+        Read::Line
+    } else if sh.edit.editing && sys::isatty(fd) {
+        let which: &[u8] = if buf.is_empty() { b"PS1" } else { b"PS2" };
+        let prompt = sh.prompt(which);
         match terminal::RawMode::enter(fd) {
             Ok(raw) => {
                 edited = true;
@@ -327,8 +342,16 @@ pub fn read_input(sh: &mut Shell, fd: i32, buf: &mut Vec<u8>) -> Read {
             Err(_) => plain(fd, &prompt, &mut line),
         }
     } else {
+        let which: &[u8] = if buf.is_empty() { b"PS1" } else { b"PS2" };
+        let prompt = sh.prompt(which);
         plain(fd, &prompt, &mut line)
     };
+    if let Some(i) = line.iter().position(|&c| c == b'\n')
+        && i + 1 < line.len()
+    {
+        let rest = line.split_off(i + 1);
+        sh.edit.pending_lines.splice(0..0, rest);
+    }
     match r {
         Read::Eof if line.is_empty() => {
             if buf.is_empty() && ignore_eof(sh) {
@@ -461,7 +484,19 @@ struct Screen {
 impl Screen {
     fn draw(&mut self, ed: &Editor, prompt: &[u8]) {
         let (p, b, pos) = ed.view(prompt);
-        let d = display::draw(&p, &b, pos, self.width, self.row);
+        let colors = ed.region.filter(|_| !ed.searching()).map(|r| {
+            (
+                r,
+                keymap::parse_keyseq(ed.vars.string("active-region-start-color").as_bytes()),
+                keymap::parse_keyseq(ed.vars.string("active-region-end-color").as_bytes()),
+            )
+        });
+        let hl = colors.as_ref().map(|(r, a, b)| display::Highlight {
+            range: *r,
+            start: a,
+            end: b,
+        });
+        let d = display::draw_highlighted(&p, &b, pos, self.width, self.row, hl);
         let _ = sys::write_all(self.fd_out, &d.out);
         self.row = d.cursor_row;
     }
@@ -487,8 +522,18 @@ impl Screen {
 
     /// Draws the line with the cursor at its end, then `end`.
     fn leave_with(&mut self, ed: &Editor, prompt: &[u8], end: &[u8]) {
-        let d = display::draw(prompt, &ed.buf, ed.buf.len(), self.width, self.row);
+        let p = if ed.searching() {
+            prompt.into()
+        } else {
+            ed.view(prompt).0
+        };
+        let d = display::draw(&p, &ed.buf, ed.buf.len(), self.width, self.row);
         let mut out = d.out;
+        // A full last row already put the cursor on the next one.
+        let end = match end.strip_prefix(b"\r\n") {
+            Some(rest) if d.wrapped => rest,
+            _ => end,
+        };
         out.extend_from_slice(end);
         let _ = sys::write_all(self.fd_out, &out);
         self.row = 0;
@@ -557,6 +602,25 @@ fn edit_line(
         fd_out: 2,
         width: terminal::columns(sh.vars.get(b"COLUMNS")),
         row: 0,
+    };
+    // Bracketed paste, as readline: on while the line is read, when the
+    // terminal is known.
+    let paste = sh.edit.editor.vars.on("enable-bracketed-paste")
+        && !matches!(sh.vars.get(b"TERM"), None | Some(b"" | b"dumb"));
+    if paste {
+        let _ = sys::write_all(2, b"\x1b[?2004h");
+    }
+    let paste_off = |eof: bool| {
+        if paste {
+            let _ = sys::write_all(
+                2,
+                if eof {
+                    b"\x1b[?2004l\r\n"
+                } else {
+                    b"\x1b[?2004l\r"
+                },
+            );
+        }
     };
     scr.draw(&sh.edit.editor, prompt);
     let result = loop {
@@ -791,6 +855,7 @@ fn edit_line(
             }
             Outcome::EditExternal => {
                 scr.leave(&sh.edit.editor, prompt, b"");
+                paste_off(false);
                 drop(raw.take());
                 let text = sh.edit.editor.buf.clone();
                 return match edit_in_editor(sh, &text, None) {
@@ -807,29 +872,58 @@ fn edit_line(
             }
         }
     };
+    paste_off(result == Read::Eof && sh.edit.editor.buf.is_empty());
     sh.opts.vi = sh.edit.editor.vi_mode;
     drop(raw);
     result
 }
 
+/// Characters of `buf` before byte `pos` (`READLINE_POINT` and
+/// `READLINE_MARK` count characters, as in bash).
+fn char_index(buf: &[u8], pos: usize) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < pos.min(buf.len()) {
+        i = display::next_boundary(buf, i);
+        n += 1;
+    }
+    n
+}
+
+/// The byte offset of character `n` of `buf` (its end, past the last).
+fn byte_index(buf: &[u8], n: usize) -> usize {
+    let mut i = 0;
+    for _ in 0..n {
+        if i >= buf.len() {
+            break;
+        }
+        i = display::next_boundary(buf, i);
+    }
+    i
+}
+
 /// Runs the command of a `bind -x` binding, with the line in
-/// `READLINE_LINE` and the cursor in `READLINE_POINT`, and takes back
-/// what it left there.
+/// `READLINE_LINE`, the cursor in `READLINE_POINT` and the mark in
+/// `READLINE_MARK`, and takes back what it left there.
 fn run_bound_command(sh: &mut Shell) {
     let cmd = sh.edit.editor.shell_command.clone();
     let (buf, pos) = (sh.edit.editor.buf.clone(), sh.edit.editor.pos);
-    let _ = sh.vars.set(b"READLINE_LINE", buf);
-    let _ = sh.vars.set(b"READLINE_POINT", pos.to_string().into_bytes());
-    let _ = sh.vars.set(b"READLINE_MARK", b"0".to_vec());
+    let mark = sh.edit.editor.mark().unwrap_or(0);
+    let num = |n: usize| n.to_string().into_bytes();
+    let _ = sh.vars.set(b"READLINE_LINE", buf.clone());
+    let _ = sh.vars.set(b"READLINE_POINT", num(char_index(&buf, pos)));
+    let _ = sh.vars.set(b"READLINE_MARK", num(char_index(&buf, mark)));
     let saved = sh.status;
     let _ = sh.run_source(&cmd);
     sh.status = saved;
     let line = sh.vars.get(b"READLINE_LINE").unwrap_or_default().to_vec();
-    let point = sh
-        .vars
-        .get(b"READLINE_POINT")
-        .and_then(|p| std::str::from_utf8(p).ok()?.trim().parse::<usize>().ok())
-        .unwrap_or(line.len());
+    let get = |sh: &Shell, v: &[u8]| {
+        sh.vars
+            .get(v)
+            .and_then(|p| std::str::from_utf8(p).ok()?.trim().parse::<i64>().ok())
+    };
+    let point = get(sh, b"READLINE_POINT");
+    let new_mark = get(sh, b"READLINE_MARK");
     let _ = sh.vars.unset(b"READLINE_LINE");
     let _ = sh.vars.unset(b"READLINE_POINT");
     let _ = sh.vars.unset(b"READLINE_MARK");
@@ -838,11 +932,14 @@ fn run_bound_command(sh: &mut Shell) {
         let len = ed.buf.len();
         ed.replace(0, len, &line);
     }
-    let mut p = point.min(ed.buf.len());
-    while p > 0 && p < ed.buf.len() && (ed.buf[p] & 0xc0) == 0x80 {
-        p -= 1;
+    let at = |n: Option<i64>, default: usize| match n {
+        Some(n) => byte_index(&line, n.max(0) as usize),
+        None => default,
+    };
+    ed.pos = at(point, line.len()).min(ed.buf.len());
+    if new_mark != Some(char_index(&buf, mark) as i64) || line != buf {
+        ed.set_mark(at(new_mark, 0).min(ed.buf.len()));
     }
-    ed.pos = p;
 }
 
 /// `alias-expand-line`: the command words that are aliases are replaced

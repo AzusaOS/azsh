@@ -638,7 +638,15 @@ fn build(table: &[(&str, &str)], self_insert: bool) -> Keymap {
 
 /// Translates the escapes of a key sequence or macro as written between
 /// quotes in an inputrc file (`\C-x`, `\M-x`, `\e`, `\n`, `\177`, `\x7f`).
+/// `\M-x` is the meta character (`x` with its eighth bit set), as
+/// readline has it by default.
 pub fn parse_keyseq(s: &[u8]) -> Vec<u8> {
+    parse_keyseq_with(s, false)
+}
+
+/// [`parse_keyseq`]; with `meta_prefix` (`convert-meta` or
+/// `force-meta-prefix` on), `\M-x` is `ESC x`.
+pub fn parse_keyseq_with(s: &[u8], meta_prefix: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut ctrl = false;
@@ -702,7 +710,11 @@ pub fn parse_keyseq(s: &[u8]) -> Vec<u8> {
         }
         if meta {
             meta = false;
-            out.push(0x1b);
+            if meta_prefix {
+                out.push(0x1b);
+            } else {
+                c |= 0x80;
+            }
         }
         out.push(c);
     }
@@ -760,12 +772,11 @@ pub fn parse_keyname(name: &[u8]) -> Vec<u8> {
             c.to_ascii_uppercase() & 0x1f
         };
     }
-    let mut out = Vec::new();
+    // `Meta-x` is always the meta character, as in readline.
     if meta {
-        out.push(0x1b);
+        c |= 0x80;
     }
-    out.push(c);
-    out
+    vec![c]
 }
 
 /// A key sequence in the notation `bind -p` prints (`\C-x\C-r`, `\e[A`,
@@ -915,6 +926,12 @@ impl Vars {
         self.strings.get(name).map_or("", String::as_str)
     }
 
+    /// Whether `\M-x` in a key sequence means `ESC x` (`convert-meta`
+    /// or `force-meta-prefix`).
+    pub fn meta_prefix(&self) -> bool {
+        self.on("convert-meta") || self.on("force-meta-prefix")
+    }
+
     /// A numeric variable, or `default`.
     pub fn number(&self, name: &str, default: i64) -> i64 {
         self.string(name).trim().parse().unwrap_or(default)
@@ -926,7 +943,14 @@ impl Vars {
         let lname = name.to_ascii_lowercase();
         if let Some((k, _)) = BOOL_VARS.iter().find(|(k, _)| *k == lname) {
             let v = value.to_ascii_lowercase();
-            self.bools.insert(k, v.is_empty() || v == "on" || v == "1");
+            let on = v.is_empty() || v == "on" || v == "1";
+            self.bools.insert(k, on);
+            // Two names of one variable.
+            match *k {
+                "input-meta" => self.bools.insert("meta-flag", on),
+                "meta-flag" => self.bools.insert("input-meta", on),
+                _ => None,
+            };
             return true;
         }
         if let Some((k, _)) = STRING_VARS.iter().find(|(k, _)| *k == lname) {
@@ -954,13 +978,15 @@ mod tests {
     #[test]
     fn keyseq_notation() {
         assert_eq!(parse_keyseq(b"\\C-x\\C-r"), b"\x18\x12");
-        assert_eq!(parse_keyseq(b"\\M-f"), b"\x1bf");
+        assert_eq!(parse_keyseq(b"\\M-f"), b"\xe6");
+        assert_eq!(parse_keyseq_with(b"\\M-f", true), b"\x1bf");
+        assert_eq!(parse_keyseq(b"\\M-\\C-e"), b"\x85");
         assert_eq!(parse_keyseq(b"\\e[A"), b"\x1b[A");
         assert_eq!(parse_keyseq(b"\\C-?"), b"\x7f");
         assert_eq!(parse_keyseq(b"\\177\\x41\\\\\\\""), b"\x7fA\\\"");
-        assert_eq!(parse_keyseq(b"\\C-\\M-a"), b"\x1b\x01");
+        assert_eq!(parse_keyseq_with(b"\\C-\\M-a", true), b"\x1b\x01");
         assert_eq!(parse_keyname(b"Control-u"), b"\x15");
-        assert_eq!(parse_keyname(b"Meta-Rubout"), b"\x1b\x7f");
+        assert_eq!(parse_keyname(b"Meta-Rubout"), b"\xff");
         assert_eq!(parse_keyname(b"C-x"), b"\x18");
         assert_eq!(parse_keyname(b"TAB"), b"\t");
         assert_eq!(parse_keyname(b"a"), b"a");

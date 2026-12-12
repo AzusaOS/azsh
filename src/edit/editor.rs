@@ -132,6 +132,8 @@ pub struct Editor {
     /// After `Outcome::Complete`/`List`: which completion (0 for the
     /// usual one, `c`ommand, `f`ile, `u`ser, `h`ost, `v`ariable).
     pub comp_kind: u8,
+    /// The active region, shown highlighted (what was just pasted).
+    pub region: Option<(usize, usize)>,
     /// The command of a `bind -x` binding that just ran.
     pub shell_command: Vec<u8>,
     /// After `C-o`: the history entry to start the next line with.
@@ -182,6 +184,7 @@ impl Default for Editor {
             mode: Map::Emacs,
             vi_mode: false,
             comp_kind: 0,
+            region: None,
             shell_command: Vec::new(),
             operate_next: None,
             last_func: "",
@@ -242,6 +245,7 @@ impl Editor {
         self.mark = None;
         self.overwrite = false;
         self.paste = None;
+        self.region = None;
         self.vi.reset();
         self.mode = if self.vi_mode {
             Map::ViInsert
@@ -280,6 +284,23 @@ impl Editor {
             return (prompt.into(), line.into(), n);
         }
         match &self.search {
+            None if self.vars.on("show-mode-in-prompt") => {
+                // The mode's string starts the prompt's last line.
+                let var = match self.mode {
+                    Map::Emacs => "emacs-mode-string",
+                    Map::ViInsert => "vi-ins-mode-string",
+                    Map::ViCommand => "vi-cmd-mode-string",
+                };
+                let mode = super::keymap::parse_keyseq(self.vars.string(var).as_bytes());
+                let at = prompt
+                    .iter()
+                    .rposition(|&c| c == b'\n')
+                    .map_or(0, |i| i + 1);
+                let mut p = prompt[..at].to_vec();
+                p.extend_from_slice(&mode);
+                p.extend_from_slice(&prompt[at..]);
+                (p.into(), self.buf.as_slice().into(), self.pos)
+            }
             None => (prompt.into(), self.buf.as_slice().into(), self.pos),
             Some(s) => {
                 let mut p = Vec::new();
@@ -632,6 +653,7 @@ impl Editor {
 
     fn feed_inner(&mut self, b: u8, hist: &[Vec<u8>]) -> Outcome {
         let from_queue = std::mem::take(&mut self.from_queue);
+
         if let Some(m) = self.kbd_macro.as_mut()
             && !from_queue
         {
@@ -640,10 +662,30 @@ impl Editor {
         if let Some(p) = self.paste.as_mut() {
             p.push(b);
             if p.ends_with(b"\x1b[201~") {
-                let mut text = self.paste.take().unwrap_or_default();
-                text.truncate(text.len() - 6);
+                let mut raw = self.paste.take().unwrap_or_default();
+                raw.truncate(raw.len() - 6);
+                // As readline: the text goes in as it is, but for its
+                // carriage returns, which become newlines.
+                let mut text = Vec::with_capacity(raw.len());
+                let mut k = 0;
+                while k < raw.len() {
+                    if raw[k] == b'\r' {
+                        text.push(b'\n');
+                        if raw.get(k + 1) == Some(&b'\n') {
+                            k += 1;
+                        }
+                    } else {
+                        text.push(raw[k]);
+                    }
+                    k += 1;
+                }
                 self.push_undo();
+                let start = self.pos;
                 self.insert(&text);
+                if self.vars.on("enable-active-region") {
+                    self.region = Some((start, self.pos));
+                }
+                self.last = Some(Last::Other);
                 return Outcome::Redraw;
             }
             return Outcome::Nothing;
@@ -789,6 +831,8 @@ impl Editor {
 
     /// Runs what a sequence is bound to.
     fn run(&mut self, bind: Binding, seq: &[u8], hist: &[Vec<u8>]) -> Outcome {
+        // The active region (a paste) lasts until the next command.
+        self.region = None;
         match bind {
             Binding::Macro(text) => {
                 for &c in text.iter().rev() {
@@ -1730,6 +1774,16 @@ impl Editor {
         (self.pos < self.buf.len())
             .then(|| char_at(&self.buf, self.pos))
             .flatten()
+    }
+
+    /// The mark (`set-mark`), if set.
+    pub fn mark(&self) -> Option<usize> {
+        self.mark
+    }
+
+    /// Sets the mark.
+    pub fn set_mark(&mut self, at: usize) {
+        self.mark = Some(at);
     }
 
     /// The kill ring's newest entry.
