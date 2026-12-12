@@ -395,6 +395,9 @@ pub struct Regex {
     insts: Vec<Inst>,
     groups: usize,
     icase: bool,
+    /// `^` and `$` also match around newlines, which `.` and `[^...]`
+    /// do not match (GNU sed's `M` flag, `REG_NEWLINE`).
+    multiline: bool,
     backrefs: bool,
     loops: usize,
 }
@@ -526,9 +529,16 @@ impl Regex {
             insts: c.insts,
             groups: p.groups,
             icase,
+            multiline: false,
             backrefs: p.backrefs,
             loops: c.loops,
         })
+    }
+
+    /// Makes `^` and `$` match at line starts and ends inside the text,
+    /// and `.` and non-matching lists not match a newline.
+    pub fn set_multiline(&mut self, on: bool) {
+        self.multiline = on;
     }
 
     /// The number of groups.
@@ -574,8 +584,10 @@ impl Regex {
         let before = pos.checked_sub(1).and_then(|p| text.get(p));
         let after = text.get(pos);
         match l {
-            Look::Bol | Look::BufStart => pos == 0,
-            Look::Eol | Look::BufEnd => pos == text.len(),
+            Look::Bol => pos == 0 || (self.multiline && before == Some(&0x0a)),
+            Look::Eol => pos == text.len() || (self.multiline && after == Some(&0x0a)),
+            Look::BufStart => pos == 0,
+            Look::BufEnd => pos == text.len(),
             Look::WordB => is_word(before) != is_word(after),
             Look::NotWordB => is_word(before) == is_word(after),
             Look::WordStart => !is_word(before) && is_word(after),
@@ -587,8 +599,8 @@ impl Regex {
     fn takes(&self, pc: usize, c: u32) -> bool {
         match &self.insts[pc] {
             Inst::Char(x) => *x == c || (self.icase && lower(*x) == lower(c)),
-            Inst::Any => true,
-            Inst::Set(s) => s.matches(c, self.icase),
+            Inst::Any => !(self.multiline && c == 0x0a),
+            Inst::Set(s) => s.matches(c, self.icase) && !(self.multiline && s.negate && c == 0x0a),
             _ => false,
         }
     }

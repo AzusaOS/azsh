@@ -1,19 +1,25 @@
-//! `sed`: the commands `s y p P d D n N g G h H x q Q = a i c r b t T :`,
-//! blocks `{ }`, `!`; addresses by line number, `$`, `/regex/`,
-//! `\cregexc`, `first~step`, ranges `a,b`, `a,+N`, `a,~N`, `0,/re/`;
-//! options `-n -e -f -E/-r -i[SUFFIX] -s -z`, as GNU sed. Regular
-//! expressions are basic unless `-E`.
+//! `sed`, as GNU sed: the commands `s y p P d D n N g G h H x q Q = a i
+//! c r R w W e F l z v b t T :`, blocks `{ }`, `!`; addresses by line
+//! number, `$`, `/regex/` and `\cregexc` (flags `I`, `M`), `first~step`,
+//! ranges `a,b`, `a,+N`, `a,~N`, `0,/re/`; the `s` flags `g p N i I m M
+//! e w`; options `-n -e -f -E/-r -i[SUFFIX] -s -z -l N -u --posix
+//! --sandbox --debug`. Input is read as it comes (`yes | sed 3q` ends).
+//! Regular expressions are basic unless `-E`.
 
-use super::{err, fail, read_input};
+use super::{err, getenv, quote};
 use crate::regex::Regex;
 use crate::sys;
+use std::collections::VecDeque;
 use std::rc::Rc;
+
+/// A regular expression of the script; `None`: the last one used.
+type Re = Option<Rc<Regex>>;
 
 #[derive(Clone)]
 enum Addr {
     Line(usize),
     Last,
-    Re(Rc<Regex>),
+    Re(Re),
     Step(usize, usize),
     Zero,
 }
@@ -34,15 +40,24 @@ enum Rep {
     Case(u8),
 }
 
+/// Where `w` writes: a file of the table, or standard output.
+#[derive(Clone, Copy)]
+enum Dest {
+    File(usize),
+    Stdout,
+}
+
 enum Kind {
     Block(usize),
     End,
     Subst {
-        re: Rc<Regex>,
+        re: Re,
         rep: Vec<Rep>,
         global: bool,
         nth: usize,
-        print: bool,
+        print: u8,
+        eval: bool,
+        write: Option<Dest>,
     },
     Translate(Box<[u8; 256]>),
     Print,
@@ -62,11 +77,17 @@ enum Kind {
     Insert(Vec<u8>),
     Change(Vec<u8>),
     ReadFile(Vec<u8>),
+    ReadLine(Vec<u8>),
+    Write(Dest),
+    WriteFirst(Dest),
+    Exec(Option<Vec<u8>>),
+    FileName,
     Branch(Option<usize>),
     BranchIf(Option<usize>, bool),
     Label,
     Zap,
-    List,
+    List(Option<usize>),
+    Nop,
 }
 
 struct Cmd {
@@ -76,15 +97,63 @@ struct Cmd {
     kind: Kind,
 }
 
+/// A parse error and where it was found.
+struct ParseError {
+    pos: usize,
+    msg: String,
+    status: i32,
+}
+
+fn perr<T>(pos: usize, msg: impl Into<String>) -> Result<T, ParseError> {
+    Err(ParseError {
+        pos,
+        msg: msg.into(),
+        status: 1,
+    })
+}
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     ere: bool,
-    last_re: Option<Rc<Regex>>,
+    posix: bool,
+    sandbox: bool,
+    /// Files `w` writes to, opened as the script is read.
+    wfiles: Vec<(Vec<u8>, i32)>,
 }
 
 fn is_blank(c: u8) -> bool {
     c == b' ' || c == b'\t'
+}
+
+/// GNU sed's escapes producing one byte: `\a \f \n \r \t \v \cX \dNNN
+/// \oNNN \xHH`. Returns the byte and the length used after the `\`.
+fn escape_byte(s: &[u8]) -> Option<(u8, usize)> {
+    let digits = |radix: u32, max: usize| -> Option<(u8, usize)> {
+        let n = s[1..]
+            .iter()
+            .take(max)
+            .take_while(|c| (**c as char).is_digit(radix))
+            .count();
+        if n == 0 {
+            return None;
+        }
+        let v = u32::from_str_radix(std::str::from_utf8(&s[1..=n]).ok()?, radix).ok()?;
+        Some(((v & 0xff) as u8, n + 1))
+    };
+    match s.first()? {
+        b'a' => Some((7, 1)),
+        b'f' => Some((12, 1)),
+        b'n' => Some((b'\n', 1)),
+        b'r' => Some((b'\r', 1)),
+        b't' => Some((b'\t', 1)),
+        b'v' => Some((11, 1)),
+        b'c' => s.get(1).map(|c| (c.to_ascii_uppercase() ^ 0x40, 2)),
+        b'd' => digits(10, 3),
+        b'o' => digits(8, 3),
+        b'x' => digits(16, 2),
+        _ => None,
+    }
 }
 
 impl Parser<'_> {
@@ -107,8 +176,9 @@ impl Parser<'_> {
     }
 
     /// Text up to the unescaped delimiter `d` (consumed). `\d` becomes
-    /// `d`; `\n` stays as written unless `newline_escape`.
-    fn delimited(&mut self, d: u8, regex: bool) -> Result<Vec<u8>, String> {
+    /// `d` (`\` and `d` when `d` is special in a regex), `\n` a newline;
+    /// other escapes are kept for the regex or replacement.
+    fn delimited(&mut self, d: u8, regex: bool) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let mut in_bracket = false;
         while let Some(c) = self.peek() {
@@ -130,18 +200,21 @@ impl Parser<'_> {
                 if c == b']' {
                     in_bracket = false;
                 }
+                if c == b'\n' {
+                    return None;
+                }
                 out.push(c);
                 continue;
             }
             if c == b'\\' {
-                let Some(n) = self.peek() else {
-                    out.push(c);
-                    break;
-                };
+                let n = self.peek()?;
                 self.i += 1;
                 if n == d {
+                    if regex && d != b'\n' && b"$*.[]^|+?(){}".contains(&d) && d != b'/' {
+                        out.push(b'\\');
+                    }
                     out.push(d);
-                } else if (n == b'n' && regex) || n == b'\n' {
+                } else if n == b'n' || n == b'\n' {
                     out.push(b'\n');
                 } else {
                     out.push(b'\\');
@@ -150,32 +223,38 @@ impl Parser<'_> {
                 continue;
             }
             if c == d {
-                return Ok(out);
+                return Some(out);
             }
             if c == b'\n' && regex {
-                break;
+                return None;
             }
             out.push(c);
         }
-        Err("unterminated address regex".to_string())
+        None
     }
 
-    fn regex(&mut self, pat: Vec<u8>, icase: bool) -> Result<Rc<Regex>, String> {
+    /// Compiles a regex of the script (`None`: empty, the last one used).
+    fn regex(&self, pat: &[u8], icase: bool, multi: bool, at: usize) -> Result<Re, ParseError> {
         if pat.is_empty() {
-            return self
-                .last_re
-                .clone()
-                .ok_or_else(|| "no previous regular expression".to_string());
+            return Ok(None);
         }
-        let mut p = pat;
-        // `\t` is a tab here, as GNU sed.
+        // The byte escapes, then the BRE dialect.
+        let mut p = Vec::with_capacity(pat.len());
         let mut k = 0;
-        while k + 1 < p.len() {
-            if p[k] == b'\\' && p[k + 1] == b't' {
-                p.splice(k..k + 2, *b"\t");
-            } else if p[k] == b'\\' {
-                k += 1;
+        while k < pat.len() {
+            if pat[k] == b'\\' && k + 1 < pat.len() {
+                if let Some((b, n)) = escape_byte(&pat[k + 1..])
+                    && pat[k + 1] != b'n'
+                {
+                    p.push(b);
+                    k += 1 + n;
+                    continue;
+                }
+                p.extend_from_slice(&pat[k..k + 2]);
+                k += 2;
+                continue;
             }
+            p.push(pat[k]);
             k += 1;
         }
         let ere = if self.ere {
@@ -183,20 +262,24 @@ impl Parser<'_> {
         } else {
             super::grep::bre_to_ere(&p)
         };
-        let re = Rc::new(Regex::new(&ere, icase)?);
-        self.last_re = Some(re.clone());
-        Ok(re)
+        match Regex::new(&ere, icase) {
+            Ok(mut re) => {
+                re.set_multiline(multi);
+                Ok(Some(Rc::new(re)))
+            }
+            Err(e) => perr(at, e),
+        }
     }
 
-    fn address(&mut self) -> Result<Option<Addr>, String> {
+    fn address(&mut self) -> Result<Option<Addr>, ParseError> {
         match self.peek() {
             Some(b'$') => {
                 self.i += 1;
                 Ok(Some(Addr::Last))
             }
             Some(c) if c.is_ascii_digit() => {
-                let n = self.number().ok_or("invalid line number")?;
-                if self.peek() == Some(b'~') {
+                let n = self.number().unwrap_or(usize::MAX);
+                if self.peek() == Some(b'~') && !self.posix {
                     self.i += 1;
                     let step = self.number().unwrap_or(0);
                     return Ok(Some(Addr::Step(n, step)));
@@ -206,43 +289,67 @@ impl Parser<'_> {
             Some(b'/') | Some(b'\\') => {
                 let d = if self.peek() == Some(b'\\') {
                     self.i += 1;
-                    let d = self.peek().ok_or("unexpected end")?;
+                    let Some(d) = self.peek() else {
+                        return perr(self.i, "unexpected end of file");
+                    };
                     self.i += 1;
                     d
                 } else {
                     self.i += 1;
                     b'/'
                 };
-                let pat = self.delimited(d, true)?;
-                let mut icase = false;
-                while matches!(self.peek(), Some(b'I' | b'M')) {
-                    icase |= self.peek() == Some(b'I');
+                let Some(pat) = self.delimited(d, true) else {
+                    return perr(self.i, "unterminated address regex");
+                };
+                let (mut icase, mut multi) = (false, false);
+                while let Some(f @ (b'I' | b'M')) = self.peek() {
+                    if f == b'I' {
+                        icase = true;
+                    } else {
+                        multi = true;
+                    }
                     self.i += 1;
                 }
-                Ok(Some(Addr::Re(self.regex(pat, icase)?)))
+                Ok(Some(Addr::Re(self.regex(&pat, icase, multi, self.i)?)))
             }
             _ => Ok(None),
         }
     }
 
-    /// The text of `a`, `i`, `c`: `a\` then lines, or `a text`
-    /// (one-liner); a backslash at the end of a line continues it.
-    fn text(&mut self) -> Vec<u8> {
+    /// The text of `a`, `i`, `c`: `a\` then lines, `a\text`, or `a text`
+    /// (GNU's one-liner, leading blanks dropped). A backslash at the end
+    /// of a line continues the text; other backslashes are dropped, or
+    /// start an escape (`\t`).
+    fn text(&mut self, cmd: u8) -> Result<Vec<u8>, ParseError> {
         self.skip_blanks();
+        if self.peek().is_none() {
+            return perr(self.i, "expected \\ after 'a', 'c' or 'i'");
+        }
+        let mut classic = false;
         if self.peek() == Some(b'\\') {
             self.i += 1;
             if self.peek() == Some(b'\n') {
                 self.i += 1;
+                classic = true;
             }
+        } else if self.posix {
+            return perr(self.i, "expected \\ after 'a', 'c' or 'i'");
         }
+        let _ = cmd;
         let mut out = Vec::new();
         while let Some(c) = self.peek() {
             self.i += 1;
             if c == b'\\' {
-                if let Some(n) = self.peek() {
-                    self.i += 1;
-                    out.push(n);
+                let Some(n) = self.peek() else {
+                    break;
+                };
+                if let Some((b, len)) = escape_byte(&self.s[self.i..]) {
+                    out.push(b);
+                    self.i += len;
+                    continue;
                 }
+                self.i += 1;
+                out.push(n);
                 continue;
             }
             if c == b'\n' {
@@ -250,25 +357,76 @@ impl Parser<'_> {
             }
             out.push(c);
         }
-        out
+        // What is written: the text and a newline (only the newline for
+        // an empty `a\` line, nothing at the end of the script).
+        if !out.is_empty() || classic {
+            out.push(b'\n');
+        }
+        Ok(out)
     }
 
-    fn label(&mut self) -> Vec<u8> {
+    /// A label or file name: the rest of the line (`;` ends a label).
+    fn label(&mut self, semicolon: bool) -> Vec<u8> {
         self.skip_blanks();
         let start = self.i;
-        while self.peek().is_some_and(|c| c != b'\n' && c != b';') {
+        while self
+            .peek()
+            .is_some_and(|c| c != b'\n' && !(semicolon && c == b';'))
+        {
             self.i += 1;
         }
-        self.s[start..self.i].trim_ascii_end().to_vec()
+        let l = &self.s[start..self.i];
+        if semicolon {
+            l.trim_ascii_end().to_vec()
+        } else {
+            l.to_vec()
+        }
     }
 
-    fn replacement(&mut self, d: u8) -> Result<Vec<Rep>, String> {
+    /// A file name for `r R w W` (and the `w` flag).
+    fn filename(&mut self) -> Result<Vec<u8>, ParseError> {
+        let f = self.label(false);
+        if f.is_empty() {
+            return perr(self.i, "missing filename in r/R/w/W commands");
+        }
+        Ok(f)
+    }
+
+    /// Opens (truncating) a file `w` writes to.
+    fn wfile(&mut self, name: Vec<u8>) -> Result<Dest, ParseError> {
+        if name == b"/dev/stdout" {
+            return Ok(Dest::Stdout);
+        }
+        if let Some(k) = self.wfiles.iter().position(|(n, _)| *n == name) {
+            return Ok(Dest::File(k));
+        }
+        let fd = if name == b"/dev/stderr" {
+            2
+        } else {
+            match sys::open(&name, sys::OpenMode::Truncate) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    return Err(ParseError {
+                        pos: usize::MAX,
+                        msg: format!(
+                            "couldn't open file {}: {}",
+                            String::from_utf8_lossy(&name),
+                            sys::strerror(e)
+                        ),
+                        status: 4,
+                    });
+                }
+            }
+        };
+        self.wfiles.push((name, fd));
+        Ok(Dest::File(self.wfiles.len() - 1))
+    }
+
+    fn replacement(&mut self, d: u8) -> Option<Vec<Rep>> {
         let mut out = Vec::new();
         let mut text = Vec::new();
         loop {
-            let Some(c) = self.peek() else {
-                return Err("unterminated `s' command".into());
-            };
+            let c = self.peek()?;
             self.i += 1;
             if c == d {
                 break;
@@ -281,27 +439,31 @@ impl Parser<'_> {
                     out.push(Rep::Group(0));
                 }
                 b'\\' => {
-                    let Some(n) = self.peek() else {
-                        return Err("unterminated `s' command".into());
-                    };
-                    self.i += 1;
+                    let n = self.peek()?;
                     match n {
                         b'0'..=b'9' => {
+                            self.i += 1;
                             if !text.is_empty() {
                                 out.push(Rep::Text(std::mem::take(&mut text)));
                             }
                             out.push(Rep::Group(usize::from(n - b'0')));
                         }
                         b'U' | b'L' | b'E' | b'u' | b'l' => {
+                            self.i += 1;
                             if !text.is_empty() {
                                 out.push(Rep::Text(std::mem::take(&mut text)));
                             }
                             out.push(Rep::Case(n));
                         }
-                        b'n' => text.push(b'\n'),
-                        b't' => text.push(b'\t'),
-                        b'r' => text.push(b'\r'),
-                        other => text.push(other),
+                        _ => {
+                            if let Some((b, len)) = escape_byte(&self.s[self.i..]) {
+                                text.push(b);
+                                self.i += len;
+                            } else {
+                                self.i += 1;
+                                text.push(n);
+                            }
+                        }
                     }
                 }
                 other => text.push(other),
@@ -310,11 +472,11 @@ impl Parser<'_> {
         if !text.is_empty() {
             out.push(Rep::Text(text));
         }
-        Ok(out)
+        Some(out)
     }
 
     /// Parses the script: commands, with `{`/`}` and labels resolved.
-    fn script(&mut self) -> Result<Vec<Cmd>, String> {
+    fn script(&mut self) -> Result<Vec<Cmd>, ParseError> {
         let mut cmds: Vec<Cmd> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         let mut labels: Vec<(Vec<u8>, usize)> = Vec::new();
@@ -326,14 +488,8 @@ impl Parser<'_> {
             {
                 self.i += 1;
             }
-            let Some(_) = self.peek() else {
+            if self.peek().is_none() {
                 break;
-            };
-            if self.peek() == Some(b'#') {
-                while self.peek().is_some_and(|c| c != b'\n') {
-                    self.i += 1;
-                }
-                continue;
             }
             let a1 = self.address()?;
             let mut a2 = None;
@@ -341,104 +497,82 @@ impl Parser<'_> {
                 self.i += 1;
                 self.skip_blanks();
                 a2 = Some(match self.peek() {
-                    Some(b'+') => {
+                    Some(b'+') if !self.posix => {
                         self.i += 1;
-                        Addr2::Plus(self.number().ok_or("expected number")?)
+                        let Some(n) = self.number() else {
+                            return perr(self.i, "expected newer version of sed");
+                        };
+                        Addr2::Plus(n)
                     }
-                    Some(b'~') => {
+                    Some(b'~') if !self.posix => {
                         self.i += 1;
-                        Addr2::Mult(self.number().ok_or("expected number")?)
+                        let Some(n) = self.number() else {
+                            return perr(self.i, "expected newer version of sed");
+                        };
+                        Addr2::Mult(n)
                     }
-                    _ => Addr2::At(self.address()?.ok_or("unexpected `,'")?),
+                    _ => match self.address()? {
+                        Some(Addr::Zero) => {
+                            return perr(self.i, "invalid usage of line address 0");
+                        }
+                        Some(Addr::Step(n, _)) => Addr2::At(Addr::Line(n)),
+                        Some(a) => Addr2::At(a),
+                        None => return perr(self.i + 1, "unexpected ','"),
+                    },
                 });
+            }
+            if matches!(a1, Some(Addr::Zero)) && !matches!(&a2, Some(Addr2::At(Addr::Re(_)))) {
+                return perr(self.i + 1, "invalid usage of line address 0");
             }
             self.skip_blanks();
             let mut negate = false;
-            while self.peek() == Some(b'!') {
+            if self.peek() == Some(b'!') {
                 negate = true;
                 self.i += 1;
                 self.skip_blanks();
+                if self.peek() == Some(b'!') {
+                    return perr(self.i + 1, "multiple '!'s");
+                }
             }
             let Some(c) = self.peek() else {
-                return Err("missing command".into());
+                return perr(self.i, "missing command");
             };
             self.i += 1;
+            let has_addr = a1.is_some();
+            let one_addr = |p: &Self| -> Result<(), ParseError> {
+                if a2.is_some() {
+                    return perr(p.i, "command only uses one address");
+                }
+                Ok(())
+            };
+            let mut line_cmd = false;
             let kind = match c {
+                b'#' => {
+                    if has_addr {
+                        return perr(self.i, "comments don't accept any addresses");
+                    }
+                    while self.peek().is_some_and(|c| c != b'\n') {
+                        self.i += 1;
+                    }
+                    continue;
+                }
                 b'{' => {
                     open.push(cmds.len());
                     Kind::Block(0)
                 }
                 b'}' => {
+                    if has_addr {
+                        return perr(self.i, "} doesn't want any addresses");
+                    }
                     let Some(o) = open.pop() else {
-                        return Err("unexpected `}'".into());
+                        return perr(self.i, "unexpected '}'");
                     };
                     let here = cmds.len();
                     cmds[o].kind = Kind::Block(here);
                     Kind::End
                 }
-                b's' => {
-                    let d = self.peek().ok_or("unterminated `s' command")?;
-                    self.i += 1;
-                    let pat = self
-                        .delimited(d, true)
-                        .map_err(|_| "unterminated `s' command".to_string())?;
-                    let rep = self.replacement(d)?;
-                    let (mut global, mut nth, mut print, mut icase) = (false, 1, false, false);
-                    loop {
-                        match self.peek() {
-                            Some(b'g') => global = true,
-                            Some(b'p') => print = true,
-                            Some(b'i' | b'I') => icase = true,
-                            Some(b'm' | b'M' | b'e') => {}
-                            Some(c) if c.is_ascii_digit() => {
-                                nth = self.number().unwrap_or(1).max(1);
-                                continue;
-                            }
-                            _ => break,
-                        }
-                        self.i += 1;
-                    }
-                    Kind::Subst {
-                        re: self.regex(pat, icase)?,
-                        rep,
-                        global,
-                        nth,
-                        print,
-                    }
-                }
-                b'y' => {
-                    let d = self.peek().ok_or("unterminated `y' command")?;
-                    self.i += 1;
-                    let a = self.delimited(d, false)?;
-                    let b = self.delimited(d, false)?;
-                    let unesc = |v: Vec<u8>| -> Vec<u8> {
-                        let mut out = Vec::new();
-                        let mut k = 0;
-                        while k < v.len() {
-                            if v[k] == b'\\' && k + 1 < v.len() {
-                                out.push(match v[k + 1] {
-                                    b'n' => b'\n',
-                                    b't' => b'\t',
-                                    o => o,
-                                });
-                                k += 2;
-                            } else {
-                                out.push(v[k]);
-                                k += 1;
-                            }
-                        }
-                        out
-                    };
-                    let (a, b) = (unesc(a), unesc(b));
-                    if a.len() != b.len() {
-                        return Err("strings for `y' command are different lengths".into());
-                    }
-                    let mut map: [u8; 256] = std::array::from_fn(|i| i as u8);
-                    for (x, y) in a.iter().zip(&b) {
-                        map[usize::from(*x)] = *y;
-                    }
-                    Kind::Translate(Box::new(map))
-                }
+                b's' => self.subst()?,
+                b'y' => self.translate()?,
                 b'p' => Kind::Print,
                 b'P' => Kind::PrintFirst,
                 b'd' => Kind::Delete,
@@ -450,26 +584,82 @@ impl Parser<'_> {
                 b'h' => Kind::Hold,
                 b'H' => Kind::HoldAppend,
                 b'x' => Kind::Exchange,
+                b'z' => Kind::Zap,
+                b'F' => Kind::FileName,
                 b'=' => Kind::LineNo,
                 b'q' | b'Q' => {
+                    one_addr(self)?;
                     self.skip_blanks();
                     let code = self.number().unwrap_or(0) as i32;
                     Kind::Quit(code, c == b'q')
                 }
-                b'a' => Kind::Append(self.text()),
-                b'i' => Kind::Insert(self.text()),
-                b'c' => Kind::Change(self.text()),
-                b'r' => Kind::ReadFile(self.label()),
+                b'l' => {
+                    self.skip_blanks();
+                    Kind::List(self.number())
+                }
+                b'a' | b'i' | b'c' => {
+                    if c == b'i' || c == b'a' {
+                        // GNU allows two addresses.
+                    }
+                    line_cmd = true;
+                    let t = self.text(c)?;
+                    match c {
+                        b'a' => Kind::Append(t),
+                        b'i' => Kind::Insert(t),
+                        _ => Kind::Change(t),
+                    }
+                }
+                b'r' | b'R' | b'w' | b'W' => {
+                    if self.sandbox {
+                        return perr(self.i, "e/r/w commands disabled in sandbox mode");
+                    }
+                    line_cmd = true;
+                    let f = self.filename()?;
+                    match c {
+                        b'r' => Kind::ReadFile(f),
+                        b'R' => Kind::ReadLine(f),
+                        b'w' => Kind::Write(self.wfile(f)?),
+                        _ => Kind::WriteFirst(self.wfile(f)?),
+                    }
+                }
+                b'e' => {
+                    if self.sandbox {
+                        return perr(self.i, "e/r/w commands disabled in sandbox mode");
+                    }
+                    line_cmd = true;
+                    let cmd = self.label(false);
+                    Kind::Exec((!cmd.is_empty()).then_some(cmd))
+                }
+                b'v' => {
+                    if has_addr {
+                        return perr(self.i, ": doesn't want any addresses");
+                    }
+                    let v = self.label(true);
+                    let newer = std::str::from_utf8(&v)
+                        .ok()
+                        .and_then(|s| {
+                            let mut it = s.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+                            Some((it.next()?, it.next().unwrap_or(0)))
+                        })
+                        .is_some_and(|(maj, min)| (maj, min) > (4, 10));
+                    if newer {
+                        return perr(self.i, "expected newer version of sed");
+                    }
+                    Kind::Nop
+                }
                 b':' => {
-                    let l = self.label();
+                    if has_addr {
+                        return perr(self.i, ": doesn't want any addresses");
+                    }
+                    let l = self.label(true);
                     if l.is_empty() {
-                        return Err("\":\" lacks a label".into());
+                        return perr(self.i, "\":\" lacks a label");
                     }
                     labels.push((l, cmds.len()));
                     Kind::Label
                 }
                 b'b' | b't' | b'T' => {
-                    let l = self.label();
+                    let l = self.label(true);
                     if !l.is_empty() {
                         jumps.push((cmds.len(), l));
                     }
@@ -478,12 +668,9 @@ impl Parser<'_> {
                         _ => Kind::BranchIf(None, c == b't'),
                     }
                 }
-                b'z' => Kind::Zap,
-                b'l' => Kind::List,
-                b'w' | b'W' | b'e' | b'F' => {
-                    return Err(format!("unsupported command {}", c as char));
+                other => {
+                    return perr(self.i, format!("unknown command: '{}'", other as char));
                 }
-                other => return Err(format!("unknown command: `{}'", other as char)),
             };
             cmds.push(Cmd {
                 a1,
@@ -491,25 +678,29 @@ impl Parser<'_> {
                 negate,
                 kind,
             });
-            self.skip_blanks();
-            if self.peek() == Some(b'}') {
+            if line_cmd {
                 continue;
             }
+            self.skip_blanks();
             match self.peek() {
-                None | Some(b'\n' | b';' | b'#') => {}
+                None | Some(b'\n' | b';' | b'#' | b'}') => {}
                 Some(_) if matches!(cmds.last().map(|c| &c.kind), Some(Kind::Block(_))) => {}
-                Some(c) => return Err(format!("extra characters after command ({})", c as char)),
+                Some(_) => return perr(self.i + 1, "extra characters after command"),
             }
         }
         if !open.is_empty() {
-            return Err("unmatched `{'".into());
+            return perr(0, "unmatched '{'");
         }
         for (at, l) in jumps {
             let Some(&(_, target)) = labels.iter().find(|(n, _)| *n == l) else {
-                return Err(format!(
-                    "can't find label for jump to '{}'",
-                    String::from_utf8_lossy(&l)
-                ));
+                return Err(ParseError {
+                    pos: usize::MAX,
+                    msg: format!(
+                        "can't find label for jump to '{}'",
+                        String::from_utf8_lossy(&l)
+                    ),
+                    status: 4,
+                });
             };
             match &mut cmds[at].kind {
                 Kind::Branch(t) | Kind::BranchIf(t, _) => *t = Some(target),
@@ -518,25 +709,303 @@ impl Parser<'_> {
         }
         Ok(cmds)
     }
+
+    fn subst(&mut self) -> Result<Kind, ParseError> {
+        let Some(d) = self.peek().filter(|&d| d != b'\n' && d != b'\\') else {
+            return perr(self.i, "unterminated 's' command");
+        };
+        self.i += 1;
+        let Some(pat) = self.delimited(d, true) else {
+            return perr(self.i, "unterminated 's' command");
+        };
+        let Some(rep) = self.replacement(d) else {
+            return perr(self.i, "unterminated 's' command");
+        };
+        let (mut global, mut nth, mut print, mut icase, mut multi, mut eval) =
+            (false, 0usize, 0u8, false, false, false);
+        let mut write = None;
+        loop {
+            match self.peek() {
+                Some(b'g') => {
+                    if global {
+                        return perr(self.i + 1, "multiple 'g' options to 's' command");
+                    }
+                    global = true;
+                }
+                Some(b'p') => {
+                    if print > 0 && self.posix {
+                        return perr(self.i + 1, "multiple 'p' options to 's' command");
+                    }
+                    print += 1;
+                }
+                Some(b'i' | b'I') => icase = true,
+                Some(b'm' | b'M') => multi = true,
+                Some(b'e') => {
+                    if self.sandbox {
+                        return perr(self.i + 1, "e/r/w commands disabled in sandbox mode");
+                    }
+                    eval = true;
+                }
+                Some(b'w') => {
+                    if self.sandbox {
+                        return perr(self.i + 1, "e/r/w commands disabled in sandbox mode");
+                    }
+                    self.i += 1;
+                    let f = self.filename()?;
+                    write = Some(self.wfile(f)?);
+                    break;
+                }
+                Some(c) if c.is_ascii_digit() => {
+                    if nth != 0 {
+                        return perr(self.i + 1, "multiple number options to 's' command");
+                    }
+                    let n = self.number().unwrap_or(0);
+                    if n == 0 {
+                        return perr(self.i, "number option to 's' command may not be zero");
+                    }
+                    nth = n;
+                    continue;
+                }
+                None | Some(b'\n' | b';' | b'}' | b'#' | b' ' | b'\t') => break,
+                Some(_) => return perr(self.i + 1, "unknown option to 's'"),
+            }
+            self.i += 1;
+        }
+        let re = self.regex(&pat, icase, multi, self.i)?;
+        if let Some(r) = &re {
+            let max = rep
+                .iter()
+                .filter_map(|p| match p {
+                    Rep::Group(g) => Some(*g),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            if max > r.groups() {
+                return perr(
+                    self.i,
+                    format!("invalid reference \\{max} on 's' command's RHS"),
+                );
+            }
+        }
+        Ok(Kind::Subst {
+            re,
+            rep,
+            global,
+            nth: nth.max(1),
+            print,
+            eval,
+            write,
+        })
+    }
+
+    fn translate(&mut self) -> Result<Kind, ParseError> {
+        let Some(d) = self.peek().filter(|&d| d != b'\n' && d != b'\\') else {
+            return perr(self.i, "unterminated 'y' command");
+        };
+        self.i += 1;
+        let mut sides = Vec::new();
+        for _ in 0..2 {
+            let mut out = Vec::new();
+            loop {
+                let Some(c) = self.peek() else {
+                    return perr(self.i, "unterminated 'y' command");
+                };
+                self.i += 1;
+                if c == d {
+                    break;
+                }
+                if c == b'\\' {
+                    let Some(n) = self.peek() else {
+                        return perr(self.i, "unterminated 'y' command");
+                    };
+                    if n == d {
+                        out.push(d);
+                        self.i += 1;
+                    } else if n == b'\\' {
+                        out.push(b'\\');
+                        self.i += 1;
+                    } else if n == b'\n' {
+                        out.push(b'\n');
+                        self.i += 1;
+                    } else if let Some((b, len)) = escape_byte(&self.s[self.i..]) {
+                        out.push(b);
+                        self.i += len;
+                    } else {
+                        return perr(self.i, "unknown option to 'y'");
+                    }
+                    continue;
+                }
+                out.push(c);
+            }
+            sides.push(out);
+        }
+        if sides[0].len() != sides[1].len() {
+            return perr(self.i, "'y' command strings have different lengths");
+        }
+        let mut map: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for (x, y) in sides[0].iter().zip(&sides[1]) {
+            map[usize::from(*x)] = *y;
+        }
+        Ok(Kind::Translate(Box::new(map)))
+    }
 }
 
-/// The input: lines of every file in turn (or of one, with `-s`/`-i`).
+/// An input file read as it comes.
+struct Source {
+    name: Vec<u8>,
+    fd: i32,
+    buf: Vec<u8>,
+    start: usize,
+    eof: bool,
+}
+
+impl Source {
+    /// The next record and whether it ended with `eol`.
+    fn record(&mut self, eol: u8) -> Option<(Vec<u8>, bool)> {
+        loop {
+            if let Some(i) = self.buf[self.start..].iter().position(|&b| b == eol) {
+                let r = self.buf[self.start..self.start + i].to_vec();
+                self.start += i + 1;
+                return Some((r, true));
+            }
+            if self.eof {
+                if self.start < self.buf.len() {
+                    let r = self.buf[self.start..].to_vec();
+                    self.start = self.buf.len();
+                    return Some((r, false));
+                }
+                return None;
+            }
+            if self.start > 0 {
+                self.buf.drain(..self.start);
+                self.start = 0;
+            }
+            let old = self.buf.len();
+            self.buf.resize(old + 64 * 1024, 0);
+            match sys::read(self.fd, &mut self.buf[old..]) {
+                Ok(n) => {
+                    self.buf.truncate(old + n);
+                    if n == 0 {
+                        self.eof = true;
+                    }
+                }
+                Err(e) => {
+                    self.buf.truncate(old);
+                    err(
+                        "sed",
+                        format!(
+                            "read error on {}: {}",
+                            String::from_utf8_lossy(&self.name),
+                            sys::strerror(e)
+                        ),
+                    );
+                    self.eof = true;
+                }
+            }
+        }
+    }
+}
+
+/// The input: the records of the files in turn.
 struct Input {
-    lines: Vec<Vec<u8>>,
-    pos: usize,
-    /// Whether the last line had no newline.
+    files: VecDeque<Vec<u8>>,
+    cur: Option<Source>,
+    /// The next record (read ahead to know the last one), its newline,
+    /// its file.
+    ahead: Option<(Vec<u8>, bool, Vec<u8>)>,
+    eol: u8,
+    /// The file of the current record (`F`).
+    name: Vec<u8>,
+    /// Whether the current record lacked its newline.
     no_eol: bool,
+    status: i32,
 }
 
 impl Input {
-    fn next(&mut self) -> Option<Vec<u8>> {
-        let l = self.lines.get(self.pos)?.clone();
-        self.pos += 1;
-        Some(l)
+    fn new(files: Vec<Vec<u8>>, eol: u8) -> Self {
+        Input {
+            files: files.into(),
+            cur: None,
+            ahead: None,
+            eol,
+            name: Vec::new(),
+            no_eol: false,
+            status: 0,
+        }
     }
 
-    fn is_last(&self) -> bool {
-        self.pos >= self.lines.len()
+    fn fill(&mut self) {
+        while self.ahead.is_none() {
+            if self.cur.is_none() {
+                let Some(f) = self.files.pop_front() else {
+                    return;
+                };
+                let fd = if f == b"-" {
+                    0
+                } else {
+                    match sys::open(&f, sys::OpenMode::Read) {
+                        Ok(fd) => {
+                            if oscall::fs::metadata(&f[..]).is_ok_and(|m| m.is_dir()) {
+                                sys::close(fd);
+                                err(
+                                    "sed",
+                                    format!(
+                                        "couldn't edit {}: not a regular file",
+                                        String::from_utf8_lossy(&f)
+                                    ),
+                                );
+                                self.status = 4;
+                                continue;
+                            }
+                            fd
+                        }
+                        Err(e) => {
+                            err(
+                                "sed",
+                                format!(
+                                    "can't read {}: {}",
+                                    String::from_utf8_lossy(&f),
+                                    sys::strerror(e)
+                                ),
+                            );
+                            self.status = 2;
+                            continue;
+                        }
+                    }
+                };
+                self.cur = Some(Source {
+                    name: f,
+                    fd,
+                    buf: Vec::new(),
+                    start: 0,
+                    eof: false,
+                });
+            }
+            let src = self.cur.as_mut().expect("a source");
+            match src.record(self.eol) {
+                Some((r, had_eol)) => self.ahead = Some((r, had_eol, src.name.clone())),
+                None => {
+                    if src.fd != 0 {
+                        sys::close(src.fd);
+                    }
+                    self.cur = None;
+                }
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<Vec<u8>> {
+        self.fill();
+        let (r, had_eol, name) = self.ahead.take()?;
+        self.no_eol = !had_eol;
+        self.name = name;
+        Some(r)
+    }
+
+    fn is_last(&mut self) -> bool {
+        self.fill();
+        self.ahead.is_none()
     }
 }
 
@@ -549,15 +1018,48 @@ struct State {
     append: Vec<Vec<u8>>,
     replaced: bool,
     eol: u8,
-    /// Something was appended after the last line: it keeps its newline.
-    force_eol: bool,
+    /// The regex used last (for `//`).
+    last_re: Option<Rc<Regex>>,
+    wfiles: Vec<(Vec<u8>, i32)>,
+    /// Files `R` reads a line at a time.
+    rfiles: Vec<(Vec<u8>, Option<Source>)>,
+    line_len: usize,
+    unbuffered: bool,
+    /// Where the output goes (standard output, or the file for `-i`).
+    out_fd: i32,
+    /// A fatal error: the exit status.
+    fatal: Option<i32>,
+    /// The last line written lacked its newline: it comes before more.
+    pending_eol: bool,
 }
 
-fn addr_matches(a: &Addr, st: &State, ps: &[u8], last: bool) -> bool {
+impl State {
+    /// The regex `re` stands for (the last one used when empty).
+    fn re(&mut self, re: &Re) -> Option<Rc<Regex>> {
+        match re {
+            Some(r) => {
+                self.last_re = Some(r.clone());
+                Some(r.clone())
+            }
+            None => {
+                if self.last_re.is_none() {
+                    err(
+                        "sed",
+                        "-e expression #1, char 0: no previous regular expression",
+                    );
+                    self.fatal = Some(1);
+                }
+                self.last_re.clone()
+            }
+        }
+    }
+}
+
+fn addr_matches(a: &Addr, st: &mut State, ps: &[u8], last: bool) -> bool {
     match a {
         Addr::Line(n) => st.line == *n,
         Addr::Last => last,
-        Addr::Re(r) => r.is_match(ps),
+        Addr::Re(r) => st.re(r).is_some_and(|r| r.is_match(ps)),
         Addr::Step(f, s) => {
             if *s == 0 {
                 st.line == *f
@@ -577,7 +1079,14 @@ fn selected(k: usize, c: &Cmd, st: &mut State, ps: &[u8], last: bool) -> bool {
             let (active, end) = st.ranges[k];
             if active {
                 let done = match a2 {
-                    Addr2::At(Addr::Line(n)) => st.line >= *n,
+                    Addr2::At(Addr::Line(n)) => {
+                        if st.line > *n {
+                            // Past the end already: this line is out.
+                            st.ranges[k].0 = false;
+                            return c.negate;
+                        }
+                        st.line >= *n
+                    }
                     Addr2::At(a) => addr_matches(a, st, ps, last),
                     Addr2::Plus(_) | Addr2::Mult(_) => st.line >= end,
                 };
@@ -694,15 +1203,57 @@ fn render(rep: &[Rep], caps: &[Option<(usize, usize)>], text: &[u8], out: &mut V
 }
 
 enum End {
-    /// Go on with the next line.
-    Next,
+    /// The input is over.
+    Done,
     /// Stop: the exit status.
     Quit(i32),
 }
 
-fn emit_line(out: &mut Vec<u8>, l: &[u8], eol: u8) {
-    out.extend_from_slice(l);
-    out.push(eol);
+/// Adds `data` to the output, after the newline a last line lacked.
+fn put(st: &mut State, out: &mut Vec<u8>, data: &[u8]) {
+    if st.pending_eol {
+        out.push(st.eol);
+        st.pending_eol = false;
+    }
+    out.extend_from_slice(data);
+}
+
+/// Adds a line to the output; `no_eol`: it is the last line and lacked
+/// its newline, which then comes only if more output follows.
+fn emit(st: &mut State, out: &mut Vec<u8>, l: &[u8], no_eol: bool) {
+    put(st, out, l);
+    if no_eol {
+        st.pending_eol = true;
+    } else {
+        out.push(st.eol);
+    }
+}
+
+/// Writes `out` to where the output goes.
+fn flush(st: &State, out: &mut Vec<u8>) {
+    if !out.is_empty() {
+        let _ = sys::write_all(st.out_fd, out);
+        out.clear();
+    }
+}
+
+/// Writes `data` (and an end of line) for `w`/`W`.
+fn write_to(st: &mut State, out: &mut Vec<u8>, dest: Dest, data: &[u8]) {
+    match dest {
+        Dest::Stdout => emit(st, out, data, false),
+        Dest::File(k) => {
+            let fd = st.wfiles[k].1;
+            let mut v = data.to_vec();
+            v.push(st.eol);
+            let _ = sys::write_all(fd, &v);
+        }
+    }
+}
+
+/// Runs `cmd` with sh; returns its output.
+fn shell_output(cmd: &[u8]) -> Vec<u8> {
+    let argv = vec![b"sh".to_vec(), b"-c".to_vec(), cmd.to_vec()];
+    super::capture(&argv, &super::environ())
 }
 
 /// Runs the script over `input`, writing to `out`.
@@ -718,21 +1269,26 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
                     ps = l;
                     st.line += 1;
                 }
-                None => return End::Next,
+                None => return End::Done,
             }
         }
         st.replaced = false;
         let mut pc = 0;
         let mut autoprint = !st.quiet;
         let mut quit: Option<i32> = None;
+        let mut no_eol = input.no_eol && input.is_last();
         while pc < cmds.len() {
             let c = &cmds[pc];
-            let last = input.is_last();
-            if matches!(c.kind, Kind::End | Kind::Label) {
+            if matches!(c.kind, Kind::End | Kind::Label | Kind::Nop) {
                 pc += 1;
                 continue;
             }
-            if !selected(pc, c, st, &ps, last) {
+            let last = input.is_last();
+            let sel = selected(pc, c, st, &ps, last);
+            if let Some(code) = st.fatal {
+                return End::Quit(code);
+            }
+            if !sel {
                 pc = match c.kind {
                     Kind::Block(end) => end + 1,
                     _ => pc + 1,
@@ -741,18 +1297,34 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
             }
             pc += 1;
             match &c.kind {
-                Kind::Block(_) | Kind::End | Kind::Label => {}
+                Kind::Block(_) | Kind::End | Kind::Label | Kind::Nop => {}
                 Kind::Subst {
                     re,
                     rep,
                     global,
                     nth,
                     print,
+                    eval,
+                    write,
                 } => {
-                    if substitute(re, rep, *global, *nth, &mut ps) {
+                    let Some(re) = st.re(re) else {
+                        return End::Quit(st.fatal.unwrap_or(1));
+                    };
+                    if substitute(&re, rep, *global, *nth, &mut ps) {
                         st.replaced = true;
-                        if *print {
-                            emit_line(out, &ps, st.eol);
+                        if *eval {
+                            flush(st, out);
+                            let mut o = shell_output(&ps);
+                            if o.last() == Some(&b'\n') {
+                                o.pop();
+                            }
+                            ps = o;
+                        }
+                        for _ in 0..*print {
+                            emit(st, out, &ps, no_eol);
+                        }
+                        if let Some(d) = write {
+                            write_to(st, out, *d, &ps);
                         }
                     }
                 }
@@ -761,37 +1333,40 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
                         *b = map[usize::from(*b)];
                     }
                 }
-                Kind::Print => emit_line(out, &ps, st.eol),
+                Kind::Print => emit(st, out, &ps, no_eol),
                 Kind::PrintFirst => {
-                    let end = ps.iter().position(|&b| b == b'\n').unwrap_or(ps.len());
-                    emit_line(out, &ps[..end], st.eol);
+                    let end = ps.iter().position(|&b| b == st.eol).unwrap_or(ps.len());
+                    let first = ps[..end].to_vec();
+                    emit(st, out, &first, no_eol && end == ps.len());
                 }
                 Kind::Delete => {
                     autoprint = false;
                     break;
                 }
                 Kind::DeleteFirst => {
-                    if let Some(i) = ps.iter().position(|&b| b == b'\n') {
-                        restart = Some(ps[i + 1..].to_vec());
-                        autoprint = false;
-                        break;
-                    }
                     autoprint = false;
+                    if let Some(i) = ps.iter().position(|&b| b == st.eol) {
+                        restart = Some(ps[i + 1..].to_vec());
+                    }
                     break;
                 }
                 Kind::Next => {
                     if input.is_last() {
-                        // No next line: end as at the end of the script.
+                        // No next line: GNU prints and ends.
                         pc = cmds.len();
+                        if st.quiet {
+                            autoprint = false;
+                        }
                         quit = Some(0);
                         continue;
                     }
                     if !st.quiet {
-                        emit_line(out, &ps, st.eol);
+                        emit(st, out, &ps, false);
                     }
                     flush_append(st, out);
                     ps = input.next().unwrap_or_default();
                     st.line += 1;
+                    no_eol = input.no_eol && input.is_last();
                 }
                 Kind::NextAppend => {
                     if input.is_last() {
@@ -800,20 +1375,25 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
                         continue;
                     }
                     flush_append(st, out);
-                    ps.push(b'\n');
+                    ps.push(st.eol);
                     ps.extend_from_slice(&input.next().unwrap_or_default());
                     st.line += 1;
+                    no_eol = input.no_eol && input.is_last();
                 }
                 Kind::Zap => ps.clear(),
-                Kind::List => out.extend_from_slice(&list_text(&ps)),
+                Kind::List(n) => {
+                    let w = n.unwrap_or(st.line_len);
+                    let t = list_text(&ps, w, st.eol);
+                    put(st, out, &t);
+                }
                 Kind::Get => ps = st.hold.clone(),
                 Kind::GetAppend => {
-                    ps.push(b'\n');
+                    ps.push(st.eol);
                     ps.extend_from_slice(&st.hold);
                 }
                 Kind::Hold => st.hold = ps.clone(),
                 Kind::HoldAppend => {
-                    st.hold.push(b'\n');
+                    st.hold.push(st.eol);
                     st.hold.extend_from_slice(&ps);
                 }
                 Kind::Exchange => std::mem::swap(&mut ps, &mut st.hold),
@@ -824,36 +1404,99 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
                     quit = Some(*code);
                     break;
                 }
-                Kind::LineNo => out.extend_from_slice(format!("{}\n", st.line).as_bytes()),
-                Kind::Append(t) => {
-                    let mut t = t.clone();
-                    if t.is_empty() {
-                        // `$a\` only ends the output with a newline.
-                        st.force_eol = true;
+                Kind::LineNo => {
+                    let t = format!("{}\n", st.line);
+                    put(st, out, t.as_bytes());
+                }
+                Kind::FileName => {
+                    let name = if input.name == b"-" || input.name.is_empty() {
+                        b"-".to_vec()
                     } else {
-                        t.push(b'\n');
-                    }
-                    st.append.push(t);
+                        input.name.clone()
+                    };
+                    let mut t = name;
+                    t.push(b'\n');
+                    put(st, out, &t);
                 }
-                Kind::Insert(t) => {
-                    out.extend_from_slice(t);
-                    out.push(b'\n');
-                }
+                Kind::Append(t) => st.append.push(t.clone()),
+                Kind::Insert(t) => put(st, out, t),
                 Kind::Change(t) => {
                     // In a range, the text replaces the whole range.
                     let in_range = c.a2.is_some() && st.ranges[pc - 1].0;
                     if !in_range || c.negate {
-                        out.extend_from_slice(t);
-                        out.push(b'\n');
+                        put(st, out, t);
                     }
                     autoprint = false;
                     break;
                 }
                 Kind::ReadFile(f) => {
-                    if let Ok(d) = std::fs::read(
-                        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(f),
-                    ) {
+                    let data = if f == b"/dev/stdin" {
+                        let mut d = Vec::new();
+                        let _ = sys::read_to_end(0, &mut d);
+                        Some(d)
+                    } else {
+                        std::fs::read(
+                            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(f),
+                        )
+                        .ok()
+                    };
+                    if let Some(mut d) = data
+                        && !d.is_empty()
+                    {
+                        if d.last() != Some(&b'\n') {
+                            d.push(b'\n');
+                        }
                         st.append.push(d);
+                    }
+                }
+                Kind::ReadLine(f) => {
+                    let k = match st.rfiles.iter().position(|(n, _)| n == f) {
+                        Some(k) => k,
+                        None => {
+                            let fd = if f == b"/dev/stdin" {
+                                Ok(0)
+                            } else {
+                                sys::open(f, sys::OpenMode::Read)
+                            };
+                            let src = fd.ok().map(|fd| Source {
+                                name: f.clone(),
+                                fd,
+                                buf: Vec::new(),
+                                start: 0,
+                                eof: false,
+                            });
+                            st.rfiles.push((f.clone(), src));
+                            st.rfiles.len() - 1
+                        }
+                    };
+                    let eol = st.eol;
+                    if let Some(src) = st.rfiles[k].1.as_mut()
+                        && let Some((mut l, _)) = src.record(eol)
+                    {
+                        l.push(b'\n');
+                        st.append.push(l);
+                    }
+                }
+                Kind::Write(d) => write_to(st, out, *d, &ps),
+                Kind::WriteFirst(d) => {
+                    let end = ps.iter().position(|&b| b == st.eol).unwrap_or(ps.len());
+                    let first = ps[..end].to_vec();
+                    write_to(st, out, *d, &first);
+                }
+                Kind::Exec(cmd) => {
+                    flush(st, out);
+                    match cmd {
+                        Some(cmd) => {
+                            let o = shell_output(cmd);
+                            put(st, out, &o);
+                        }
+                        None => {
+                            let mut o = shell_output(&ps);
+                            if o.last() == Some(&b'\n') {
+                                o.pop();
+                            }
+                            ps = o;
+                        }
                     }
                 }
                 Kind::Branch(t) => pc = t.unwrap_or(cmds.len()),
@@ -866,9 +1509,12 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
             }
         }
         if autoprint {
-            emit_line(out, &ps, st.eol);
+            emit(st, out, &ps, no_eol);
         }
         flush_append(st, out);
+        if st.unbuffered || out.len() > 1 << 16 {
+            flush(st, out);
+        }
         if let Some(code) = quit {
             return End::Quit(code);
         }
@@ -876,8 +1522,9 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
 }
 
 /// The `l` command's view of the pattern space: escapes, octal for
-/// other unprintable bytes, lines folded at 70 columns, a final `$`.
-fn list_text(ps: &[u8]) -> Vec<u8> {
+/// other unprintable bytes, lines folded to `width` (0: not folded), a
+/// final `$`.
+fn list_text(ps: &[u8], width: usize, eol: u8) -> Vec<u8> {
     let mut out = Vec::new();
     let mut col = 0;
     for &b in ps {
@@ -893,136 +1540,243 @@ fn list_text(ps: &[u8]) -> Vec<u8> {
             32..=126 => vec![b],
             _ => format!("\\{b:03o}").into_bytes(),
         };
-        if col + piece.len() > 69 {
+        if width > 0 && col + piece.len() > width - 1 {
             out.extend_from_slice(b"\\\n");
             col = 0;
         }
         col += piece.len();
         out.extend_from_slice(&piece);
     }
-    out.extend_from_slice(b"$\n");
+    out.extend_from_slice(b"$");
+    out.push(eol);
     out
 }
 
 fn flush_append(st: &mut State, out: &mut Vec<u8>) {
-    for t in st.append.drain(..) {
-        out.extend_from_slice(&t);
+    for t in std::mem::take(&mut st.append) {
+        put(st, out, &t);
     }
 }
 
-/// `sed [-n] [-E] [-s] [-i[SUFFIX]] [-z] {SCRIPT | -e SCRIPT... | -f FILE}
-/// [FILE]...`
-pub fn sed(argv: &[Vec<u8>]) -> i32 {
-    let mut scripts: Vec<Vec<u8>> = Vec::new();
-    let mut quiet = false;
-    let mut ere = false;
-    let mut separate = false;
-    let mut in_place: Option<Vec<u8>> = None;
-    let mut zero = false;
-    let mut files = Vec::new();
-    let mut i = 1;
-    let mut only_files = false;
-    while i < argv.len() {
-        let a = &argv[i];
-        i += 1;
-        if only_files || a.len() < 2 || a[0] != b'-' {
-            files.push(a.clone());
-            continue;
-        }
-        if let Some(long) = a.strip_prefix(b"--") {
-            match long {
-                b"" => only_files = true,
-                b"quiet" | b"silent" => quiet = true,
-                b"regexp-extended" => ere = true,
-                b"separate" => separate = true,
-                b"null-data" => zero = true,
-                b"posix" | b"debug" | b"sandbox" | b"follow-symlinks" => {}
-                _ if long.starts_with(b"expression=") => scripts.push(long[11..].to_vec()),
-                _ if long.starts_with(b"in-place") => {
-                    in_place = Some(long.strip_prefix(b"in-place=").unwrap_or(b"").to_vec());
-                }
-                _ => {
-                    err(
-                        "sed",
-                        format!("unknown option -- '{}'", String::from_utf8_lossy(long)),
-                    );
-                    return 1;
-                }
-            }
-            continue;
-        }
-        let mut j = 1;
-        while j < a.len() {
-            let c = a[j];
-            j += 1;
-            match c {
-                b'n' => quiet = true,
-                b'E' | b'r' => ere = true,
-                b's' => separate = true,
-                b'z' => zero = true,
-                b'u' => {}
-                b'i' => {
-                    in_place = Some(a[j..].to_vec());
-                    break;
-                }
-                b'e' | b'f' => {
-                    let v = if j < a.len() {
-                        let v = a[j..].to_vec();
-                        j = a.len();
-                        Some(v)
-                    } else {
-                        i += 1;
-                        argv.get(i - 1).cloned()
-                    };
-                    let Some(v) = v else {
-                        err(
-                            "sed",
-                            format!("option requires an argument -- '{}'", c as char),
-                        );
-                        return 1;
-                    };
-                    if c == b'e' {
-                        scripts.push(v);
-                    } else {
-                        let Some(mut d) = read_input("sed", &v) else {
-                            return 1;
-                        };
-                        if d.ends_with(b"\n") {
-                            d.pop();
-                        }
-                        scripts.push(d);
-                    }
-                }
-                _ => {
-                    err("sed", format!("invalid option -- '{}'", c as char));
-                    return 1;
-                }
-            }
+const USAGE: &str = "Usage: sed [OPTION]... {script-only-if-no-other-script} [input-file]...
+
+  -n, --quiet, --silent
+                 suppress automatic printing of pattern space
+      --debug
+                 annotate program execution
+  -e script, --expression=script
+                 add the script to the commands to be executed
+  -f script-file, --file=script-file
+                 add the contents of script-file to the commands to be executed
+  --follow-symlinks
+                 follow symlinks when processing in place
+  -i[SUFFIX], --in-place[=SUFFIX]
+                 edit files in place (makes backup if SUFFIX supplied)
+  -l N, --line-length=N
+                 specify the desired line-wrap length for the 'l' command
+  --posix
+                 disable all GNU extensions.
+  -E, -r, --regexp-extended
+                 use extended regular expressions in the script
+                 (for portability use POSIX -E).
+  -s, --separate
+                 consider files as separate rather than as a single,
+                 continuous long stream.
+      --sandbox
+                 operate in sandbox mode (disable e/r/w commands).
+  -u, --unbuffered
+                 load minimal amounts of data from the input files and flush
+                 the output buffers more often
+  -z, --null-data
+                 separate lines by NUL characters
+      --help     display this help and exit
+      --version  output version information and exit
+
+If no -e, --expression, -f, or --file option is given, then the first
+non-option argument is taken as the sed script to interpret.  All
+remaining arguments are names of input files; if no input files are
+specified, then the standard input is read.
+
+";
+
+/// Where a piece of the script came from, for error messages.
+enum Origin {
+    Expr(usize),
+    File(Vec<u8>),
+}
+
+/// The backup name for `-i SUFFIX`: `*` stands for the file's name.
+fn backup_name(file: &[u8], suffix: &[u8]) -> Vec<u8> {
+    if !suffix.contains(&b'*') {
+        let mut b = file.to_vec();
+        b.extend_from_slice(suffix);
+        return b;
+    }
+    let (dir, name) = match file.iter().rposition(|&c| c == b'/') {
+        Some(i) => (&file[..=i], &file[i + 1..]),
+        None => (&b""[..], file),
+    };
+    let mut b = Vec::new();
+    for &c in suffix {
+        if c == b'*' {
+            b.extend_from_slice(name);
+        } else {
+            b.push(c);
         }
     }
-    if scripts.is_empty() {
+    if b.contains(&b'/') {
+        b
+    } else {
+        let mut full = dir.to_vec();
+        full.extend_from_slice(&b);
+        full
+    }
+}
+
+/// `sed [-nEsuz] [-i[SUFFIX]] [-l N] {SCRIPT | -e SCRIPT... | -f FILE...} [FILE]...`
+pub fn sed(argv: &[Vec<u8>]) -> i32 {
+    use super::HasArg::{No, Optional, Yes};
+    const LONG: &[super::LongOpt] = &[
+        ("quiet", b'n', No),
+        ("silent", b'n', No),
+        ("debug", 0x80, No),
+        ("expression", b'e', Yes),
+        ("file", b'f', Yes),
+        ("follow-symlinks", 0x81, No),
+        ("in-place", b'i', Optional),
+        ("line-length", b'l', Yes),
+        ("null-data", b'z', No),
+        ("zero-terminated", b'z', No),
+        ("posix", 0x82, No),
+        ("regexp-extended", b'E', No),
+        ("separate", b's', No),
+        ("sandbox", 0x83, No),
+        ("unbuffered", b'u', No),
+        ("binary", b'b', No),
+        ("help", 0x84, No),
+        ("version", 0x85, No),
+    ];
+    // GNU prints its usage after an option error.
+    let mut quiet_errors = Vec::new();
+    let parsed = {
+        let r = super::getopt("sed", argv, "bnrsuEe:f:l:i::z", LONG, false);
+        if r.is_none() {
+            quiet_errors.push(());
+        }
+        r
+    };
+    let Some((opts, mut files)) = parsed else {
+        let _ = sys::write_all(2, USAGE.as_bytes());
+        return 1;
+    };
+    let mut pieces: Vec<(Vec<u8>, Origin)> = Vec::new();
+    let (mut quiet, mut ere, mut separate, mut zero, mut posix, mut sandbox, mut unbuffered) =
+        (false, false, false, false, false, false, false);
+    let mut in_place: Option<Vec<u8>> = None;
+    let mut line_len = getenv(b"COLS")
+        .and_then(|c| super::number::<usize>(&c))
+        .map_or(70, |c| c.saturating_sub(1).max(1));
+    let mut nexpr = 0;
+    for (c, v) in &opts {
+        let v = v.clone().unwrap_or_default();
+        match c {
+            b'n' => quiet = true,
+            b'E' | b'r' => ere = true,
+            b's' => separate = true,
+            b'z' => zero = true,
+            b'u' => unbuffered = true,
+            0x82 => posix = true,
+            0x83 => sandbox = true,
+            b'i' => {
+                in_place = Some(v);
+                separate = true;
+            }
+            b'l' => match super::number::<usize>(&v) {
+                Some(n) => line_len = n,
+                None => {
+                    err("sed", format!("invalid line length: {}", quote(&v)));
+                    return 1;
+                }
+            },
+            b'e' => {
+                nexpr += 1;
+                pieces.push((v, Origin::Expr(nexpr)));
+            }
+            b'f' => {
+                let Some(mut d) = super::read_input("sed", &v) else {
+                    return 1;
+                };
+                if d.ends_with(b"\n") {
+                    d.pop();
+                }
+                pieces.push((d, Origin::File(v)));
+            }
+            0x84 => {
+                let mut t = USAGE.to_string();
+                t.push_str("azsh's built-in sed.\n");
+                return i32::from(sys::write_all(1, t.as_bytes()).is_err());
+            }
+            0x85 => return super::version("sed"),
+            _ => {}
+        }
+    }
+    if pieces.is_empty() {
         if files.is_empty() {
-            err("sed", "no script specified");
+            let _ = sys::write_all(2, USAGE.as_bytes());
             return 1;
         }
-        scripts.push(files.remove(0));
+        pieces.push((files.remove(0), Origin::Expr(1)));
     }
-    let script = scripts.join(&b'\n');
+    // `#n` alone on the first line is -n.
+    let first = &pieces[0].0;
+    if first.starts_with(b"#n") && matches!(first.get(2), None | Some(b'\n')) {
+        quiet = true;
+    }
+    // The pieces make one script, a newline between them.
+    let mut script = Vec::new();
+    let mut starts = Vec::new();
+    for (k, (p, _)) in pieces.iter().enumerate() {
+        if k > 0 {
+            script.push(b'\n');
+        }
+        starts.push(script.len());
+        script.extend_from_slice(p);
+    }
     let mut p = Parser {
         s: &script,
         i: 0,
         ere,
-        last_re: None,
+        posix,
+        sandbox,
+        wfiles: Vec::new(),
     };
     let cmds = match p.script() {
         Ok(c) => c,
-        Err(e) if e.starts_with("can't find label") => {
-            err("sed", e);
-            return 4;
-        }
         Err(e) => {
-            err("sed", format!("-e expression #1, char {}: {e}", p.i));
-            return 1;
+            if e.pos == usize::MAX {
+                err("sed", e.msg);
+                return e.status;
+            }
+            // Which piece, and where in it.
+            let k = starts.iter().rposition(|&s| s < e.pos.max(1)).unwrap_or(0);
+            let pos = if e.pos == 0 { 0 } else { e.pos - starts[k] };
+            match &pieces[k].1 {
+                Origin::Expr(n) => {
+                    err("sed", format!("-e expression #{n}, char {pos}: {}", e.msg));
+                }
+                Origin::File(f) => {
+                    let line = pieces[k].0[..pos.min(pieces[k].0.len())]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count()
+                        + 1;
+                    err(
+                        "sed",
+                        format!("file {} line {line}: {}", String::from_utf8_lossy(f), e.msg),
+                    );
+                }
+            }
+            return e.status;
         }
     };
     let eol = if zero { 0 } else { b'\n' };
@@ -1034,114 +1788,165 @@ pub fn sed(argv: &[Vec<u8>]) -> i32 {
         append: Vec::new(),
         replaced: false,
         eol,
-        force_eol: false,
+        last_re: None,
+        wfiles: std::mem::take(&mut p.wfiles),
+        rfiles: Vec::new(),
+        line_len,
+        unbuffered,
+        out_fd: 1,
+        fatal: None,
+        pending_eol: false,
     };
+    let status = sed_files(&cmds, &mut st, files, separate, in_place.as_deref());
+    for (_, fd) in &st.wfiles {
+        if *fd > 2 {
+            sys::close(*fd);
+        }
+    }
+    status
+}
+
+/// Runs the script over the files: as one stream, or one at a time
+/// (`-s`, `-i`: then line numbers, ranges and the hold space start
+/// afresh for each).
+fn sed_files(
+    cmds: &[Cmd],
+    st: &mut State,
+    mut files: Vec<Vec<u8>>,
+    separate: bool,
+    in_place: Option<&[u8]>,
+) -> i32 {
     if files.is_empty() {
         if in_place.is_some() {
             err("sed", "no input files");
-            return 1;
+            return 4;
         }
         files.push(b"-".to_vec());
     }
-    let read = |f: &[u8]| -> Option<(Vec<Vec<u8>>, bool)> {
-        let d = if f == b"-" {
-            read_input("sed", f)?
-        } else {
-            match std::fs::read(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(f)) {
-                Ok(d) => d,
+    let mut out = Vec::new();
+    if !separate {
+        let mut input = Input::new(files, st.eol);
+        let end = run(cmds, st, &mut input, &mut out);
+        flush(st, &mut out);
+        return match end {
+            End::Quit(code) => code,
+            End::Done => input.status,
+        };
+    }
+    let mut status = 0;
+    for f in files {
+        st.line = 0;
+        st.ranges.fill((false, 0));
+        st.hold.clear();
+        let mut tmp: Option<(Vec<u8>, i32)> = None;
+        if in_place.is_some() {
+            if f == b"-" {
+                err("sed", "couldn't edit -: not a regular file");
+                status = 4;
+                continue;
+            }
+            let meta = match oscall::fs::metadata(&f[..]) {
+                Ok(m) => m,
                 Err(e) => {
-                    let e = sys::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0));
                     err(
                         "sed",
                         format!(
                             "can't read {}: {}",
-                            String::from_utf8_lossy(f),
+                            String::from_utf8_lossy(&f),
                             sys::strerror(e)
                         ),
                     );
-                    return None;
+                    status = 2;
+                    continue;
                 }
-            }
-        };
-        let no_eol = !d.is_empty() && d.last() != Some(&eol);
-        let mut v: Vec<Vec<u8>> = d.split(|&b| b == eol).map(<[u8]>::to_vec).collect();
-        if d.is_empty() || !no_eol {
-            v.pop();
-        }
-        Some((v, no_eol))
-    };
-    let mut status = 0;
-    if in_place.is_some() || separate {
-        for f in &files {
-            let Some((lines, no_eol)) = read(f) else {
-                status = 2;
+            };
+            if !meta.is_file() {
+                err(
+                    "sed",
+                    format!(
+                        "couldn't edit {}: not a regular file",
+                        String::from_utf8_lossy(&f)
+                    ),
+                );
+                status = 4;
                 continue;
-            };
-            let mut input = Input {
-                lines,
-                pos: 0,
-                no_eol,
-            };
-            st.line = 0;
-            st.ranges.fill((false, 0));
-            let mut out = Vec::new();
-            let end = run(&cmds, &mut st, &mut input, &mut out);
-            if input.no_eol && input.is_last() && !st.force_eol && out.last() == Some(&eol) {
-                out.pop();
             }
-            if let Some(suffix) = &in_place {
-                if !suffix.is_empty() {
-                    let mut backup = f.clone();
-                    backup.extend_from_slice(suffix);
-                    let _ = oscall::fs::rename(&f[..], &backup[..]);
+            let dir_end = f.iter().rposition(|&c| c == b'/').map_or(0, |i| i + 1);
+            let mut t = f[..dir_end].to_vec();
+            t.extend_from_slice(format!("sed{}", sys::getpid()).as_bytes());
+            use oscall::fs::unix::MetadataExt as _;
+            let o = oscall::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(meta.raw_mode() & 0o7777);
+            match oscall::fs::open(&t[..], &o) {
+                Ok(h) => {
+                    let fd = sys::into_raw(h);
+                    let _ = oscall::fs::set_permissions(
+                        &t[..],
+                        oscall::fs::Permissions::from_mode(meta.raw_mode() & 0o7777),
+                    );
+                    tmp = Some((t, fd));
                 }
-                match sys::open(f, sys::OpenMode::Truncate) {
-                    Ok(fd) => {
-                        let _ = sys::write_all(fd, &out);
-                        sys::close(fd);
-                    }
-                    Err(e) => {
-                        fail("sed", f, e);
-                        status = 4;
-                    }
+                Err(e) => {
+                    err(
+                        "sed",
+                        format!(
+                            "couldn't open temporary file {}: {}",
+                            String::from_utf8_lossy(&t),
+                            sys::strerror(e)
+                        ),
+                    );
+                    return 4;
                 }
-            } else if sys::write_all(1, &out).is_err() {
+            }
+        }
+        st.out_fd = tmp.as_ref().map_or(1, |t| t.1);
+        let mut input = Input::new(vec![f.clone()], st.eol);
+        let end = run(cmds, st, &mut input, &mut out);
+        if matches!(end, End::Done) || in_place.is_some() {
+            // `q` stops reading; with -i the rest of the file is lost, as GNU.
+        }
+        flush(st, &mut out);
+        status = status.max(input.status);
+        if let Some((t, fd)) = tmp {
+            sys::close(fd);
+            st.out_fd = 1;
+            if let Some(suffix) = in_place
+                && !suffix.is_empty()
+            {
+                let b = backup_name(&f, suffix);
+                if let Err(e) = oscall::fs::rename(&f[..], &b[..]) {
+                    err(
+                        "sed",
+                        format!(
+                            "cannot rename {}: {}",
+                            String::from_utf8_lossy(&f),
+                            sys::strerror(e)
+                        ),
+                    );
+                    let _ = oscall::fs::remove_file(&t[..]);
+                    return 4;
+                }
+            }
+            if let Err(e) = oscall::fs::rename(&t[..], &f[..]) {
+                err(
+                    "sed",
+                    format!(
+                        "cannot rename {}: {}",
+                        String::from_utf8_lossy(&t),
+                        sys::strerror(e)
+                    ),
+                );
                 return 4;
             }
-            if let End::Quit(code) = end {
-                return code;
-            }
         }
-        return status;
-    }
-    let mut lines = Vec::new();
-    let mut no_eol = false;
-    for f in &files {
-        match read(f) {
-            Some((l, n)) => {
-                lines.extend(l);
-                no_eol = n;
-            }
-            None => status = 2,
+        if let End::Quit(code) = end {
+            return code;
         }
     }
-    let mut input = Input {
-        lines,
-        pos: 0,
-        no_eol,
-    };
-    let mut out = Vec::new();
-    let end = run(&cmds, &mut st, &mut input, &mut out);
-    if input.no_eol && input.is_last() && !st.force_eol && out.last() == Some(&eol) {
-        out.pop();
-    }
-    if sys::write_all(1, &out).is_err() {
-        return 4;
-    }
-    match end {
-        End::Quit(code) => code,
-        End::Next => status,
-    }
+    status
 }
 
 #[cfg(test)]
@@ -1153,9 +1958,11 @@ mod tests {
             s: script.as_bytes(),
             i: 0,
             ere: false,
-            last_re: None,
+            posix: false,
+            sandbox: false,
+            wfiles: Vec::new(),
         };
-        let cmds = p.script().unwrap();
+        let cmds = p.script().ok().unwrap();
         let mut st = State {
             hold: Vec::new(),
             line: 0,
@@ -1164,15 +1971,29 @@ mod tests {
             append: Vec::new(),
             replaced: false,
             eol: b'\n',
-            force_eol: false,
+            last_re: None,
+            wfiles: Vec::new(),
+            rfiles: Vec::new(),
+            line_len: 70,
+            unbuffered: false,
+            out_fd: 1,
+            fatal: None,
+            pending_eol: false,
         };
-        let mut input = Input {
-            lines: input.lines().map(|l| l.as_bytes().to_vec()).collect(),
-            pos: 0,
-            no_eol: false,
-        };
+        let (r, w) = sys::pipe().unwrap();
+        let _ = sys::write_all(w, input.as_bytes());
+        sys::close(w);
+        let mut input = Input::new(Vec::new(), b'\n');
+        input.cur = Some(Source {
+            name: b"-".to_vec(),
+            fd: r,
+            buf: Vec::new(),
+            start: 0,
+            eof: false,
+        });
         let mut out = Vec::new();
         run(&cmds, &mut st, &mut input, &mut out);
+        sys::close(r);
         String::from_utf8(out).unwrap()
     }
 
@@ -1199,5 +2020,14 @@ mod tests {
             sed_str(":a;s/^.\\{1,4\\}$/ &/;ta", "ab\n", false),
             "   ab\n"
         );
+        assert_eq!(sed_str("N;s/^c/X/M", "ab\ncd\n", false), "ab\nXd\n");
+        assert_eq!(sed_str("y/abc/\\n\\t\\\\/", "abc\n", false), "\n\t\\\n");
+    }
+
+    #[test]
+    fn backups() {
+        assert_eq!(backup_name(b"d/f", b".bak"), b"d/f.bak");
+        assert_eq!(backup_name(b"d/f", b"old_*"), b"d/old_f");
+        assert_eq!(backup_name(b"d/f", b"bk/*.orig"), b"bk/f.orig");
     }
 }

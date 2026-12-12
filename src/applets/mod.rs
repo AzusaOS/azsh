@@ -257,6 +257,29 @@ fn start(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>], what: &str) -> Started {
     }
 }
 
+/// Runs a command with `env`, its standard output into a pipe: returns
+/// what it wrote.
+fn capture(argv: &[Vec<u8>], env: &[Vec<u8>]) -> Vec<u8> {
+    let Ok((r, w)) = sys::pipe() else {
+        return Vec::new();
+    };
+    let saved = sys::dup_above(1, 10).ok();
+    let _ = sys::dup2(w, 1);
+    sys::close(w);
+    let started = start("sed", argv, env, "");
+    if let Some(s) = saved {
+        let _ = sys::dup2(s, 1);
+        sys::close(s);
+    }
+    let mut out = Vec::new();
+    let _ = sys::read_to_end(r, &mut out);
+    sys::close(r);
+    if let Started::Child(pid) = started {
+        wait_child(pid);
+    }
+    out
+}
+
 /// Waits for child `pid` to end.
 fn wait_child(pid: u32) -> sys::WaitStatus {
     loop {

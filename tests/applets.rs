@@ -544,3 +544,32 @@ fn date_gnu() {
         "2001-09-08 23:46:40\n2020-01-16 11:00:00\n2020-03-02 00:00:00\n2020-01-05 22:30:00\n2020-01-05 00:00:00\n2020-01-05 00:00:00\n2020-01-01 00:00:00\n2004-03-01 00:21:42\n2020-01-10 00:00:00\n2020-06-01 17:00:00\n2020-06-01 03:00:00\n2001-09-09 01:46:00\n1970-01-01 00:20:34\n0100-01-01 00:00:00\n0003-01-02 00:00:00\n2020-01-14 21:00:00\ndate: invalid date '2020-01-01 noon'\nrc=1\n",
     );
 }
+
+#[test]
+fn sed_gnu() {
+    check(
+        "printf \"one\\ntwo\\nthree\\nfour\\nfive\\n\" > n.txt; printf \"x\\ny\\n\" > s.txt; printf \"a\\necho FROM_CMD\\nb\\n\" > cmd.txt; printf '%080d\\001\\t\\\\\\n' 0 > w.txt",
+        "(sed -n '2{p;w out\n}' n.txt; cat out; sed 's/o/0/w out2' n.txt >/dev/null; cat out2; sed -n '/t/W out3' n.txt; cat out3; sed -n 'w /dev/stdout' s.txt; sed '1d;w never' s.txt; ls never; sed F n.txt s.txt | head -4; sed -s '1F' n.txt s.txt; sed -s -n '$=' n.txt s.txt; sed 'R s.txt' n.txt; sed -n 'l 20' w.txt) 2>&1",
+        "two\ntwo\n0ne\ntw0\nf0ur\ntwo\nthree\nx\ny\ny\nnever\nn.txt\none\nn.txt\ntwo\nn.txt\none\ntwo\nthree\nfour\nfive\ns.txt\nx\ny\n5\n2\none\nx\ntwo\ny\nthree\nfour\nfive\n0000000000000000000\\\n0000000000000000000\\\n0000000000000000000\\\n0000000000000000000\\\n0000\\001\\t\\\\$\n",
+    );
+    check(
+        "printf \"one\\ntwo\\nthree\\nfour\\nfive\\n\" > n.txt; printf \"x\\ny\\n\" > s.txt; printf \"a\\necho FROM_CMD\\nb\\n\" > cmd.txt; printf '%080d\\001\\t\\\\\\n' 0 > w.txt",
+        "(sed '1e echo hi' s.txt; sed '2e' cmd.txt; sed 's/.*/echo X&/e' s.txt; cp n.txt i1; sed -i.bak 's/one/ONE/' i1; cat i1 i1.bak | head -2; cp n.txt i3; mkdir bk; sed -i'bk/*.orig' 's/two/2/' i3; ls bk; cp n.txt i4; sed --in-place=_x '1q' i4; cat i4; ls i4*; sed -i 1d; echo rc=$?) 2>&1",
+        "hi\nx\ny\na\nFROM_CMD\nb\nXx\nXy\nONE\ntwo\ni3.orig\none\ni4\ni4_x\nsed: no input files\nrc=4\n",
+    );
+    check(
+        "printf \"one\\ntwo\\nthree\\nfour\\nfive\\n\" > n.txt; printf \"x\\ny\\n\" > s.txt; printf \"a\\necho FROM_CMD\\nb\\n\" > cmd.txt; printf '%080d\\001\\t\\\\\\n' 0 > w.txt",
+        "(sed '1a\\\n  multi\\\nline' s.txt; sed '1a foo\\tbar' s.txt; sed '1a\\ttab' s.txt; sed -e '1a hello' -e '2i\\' -e 'world' s.txt; sed '1c\\' s.txt; sed '$a end' s.txt; printf a | sed '$a\\'; echo 'hello' | sed 'y/abcdefghij/ABCDEFGHIJ/'; echo abc | sed 'y/abc/\\x41\\o102\\d067/'; echo 'a b' | sed 'y/ /\\n/'; echo abc | sed 'y/ab/x/'; echo rc=$?) 2>&1",
+        "x\n  multi\nline\ny\nx\nfoo	bar\ny\nx\nttab\ny\nx\nhello\nworld\ny\ny\nx\ny\nend\na\nHEllo\nABC\na\nb\nsed: -e expression #1, char 7: 'y' command strings have different lengths\nrc=1\n",
+    );
+    check(
+        "printf \"one\\ntwo\\nthree\\nfour\\nfive\\n\" > n.txt; printf \"x\\ny\\n\" > s.txt; printf \"a\\necho FROM_CMD\\nb\\n\" > cmd.txt; printf '%080d\\001\\t\\\\\\n' 0 > w.txt",
+        "(printf 'ab\\ncd\\n' | sed 'N;s/^c/X/M'; printf 'ab\\ncd\\n' | sed 'N;s/b$/X/M'; printf 'ab\\ncd\\n' | sed 'N;s/a.*/X/M'; printf 'Ab\\nab\\n' | sed -n '/A/Ip'; sed '0,/o/s//0/' n.txt; sed '1,/o/s//0/' n.txt; echo rc=$?; sed -n '0~2p' n.txt; sed '/two/,+1d' n.txt; sed '2,~4d' n.txt; sed '0,5d' n.txt; sed -n '2,/o/p' n.txt; yes | sed 3q; printf 'a\\nb' | sed p; echo; printf 'x\\n' | sed '#n') 2>&1",
+        "ab\nXd\naX\ncd\nX\ncd\nAb\nab\n0ne\ntwo\nthree\nfour\nfive\nsed: -e expression #1, char 0: no previous regular expression\nrc=1\ntwo\nfour\none\nfour\nfive\none\nfive\nsed: -e expression #1, char 4: invalid usage of line address 0\ntwo\nthree\nfour\ny\ny\ny\na\na\nb\nb\n",
+    );
+    check(
+        "printf \"one\\ntwo\\nthree\\nfour\\nfive\\n\" > n.txt; printf \"x\\ny\\n\" > s.txt; printf \"a\\necho FROM_CMD\\nb\\n\" > cmd.txt; printf '%080d\\001\\t\\\\\\n' 0 > w.txt",
+        "(for s in k s/a 'b foo' '}' '{p' s/x/y/q y/a/ 0p 2!!p s/a/b/gg a ': ' /x 's/\\(/x/' 's/x/\\1/' 'q 5 6' r dp 1#x 'v 9.0' 1,p; do echo x | sed \"$s\"; echo \"rc=$?\"; done) 2>&1",
+        "sed: -e expression #1, char 1: unknown command: 'k'\nrc=1\nsed: -e expression #1, char 3: unterminated 's' command\nrc=1\nsed: can't find label for jump to 'foo'\nrc=4\nsed: -e expression #1, char 1: unexpected '}'\nrc=1\nsed: -e expression #1, char 0: unmatched '{'\nrc=1\nsed: -e expression #1, char 7: unknown option to 's'\nrc=1\nsed: -e expression #1, char 4: unterminated 'y' command\nrc=1\nsed: -e expression #1, char 2: invalid usage of line address 0\nrc=1\nsed: -e expression #1, char 3: multiple '!'s\nrc=1\nsed: -e expression #1, char 8: multiple 'g' options to 's' command\nrc=1\nsed: -e expression #1, char 1: expected \\ after 'a', 'c' or 'i'\nrc=1\nsed: -e expression #1, char 2: \":\" lacks a label\nrc=1\nsed: -e expression #1, char 2: unterminated address regex\nrc=1\nsed: -e expression #1, char 7: Unmatched ( or \\(\nrc=1\nsed: -e expression #1, char 7: invalid reference \\1 on 's' command's RHS\nrc=1\nsed: -e expression #1, char 5: extra characters after command\nrc=1\nsed: -e expression #1, char 1: missing filename in r/R/w/W commands\nrc=1\nsed: -e expression #1, char 2: extra characters after command\nrc=1\nsed: -e expression #1, char 2: comments don't accept any addresses\nrc=1\nsed: -e expression #1, char 5: expected newer version of sed\nrc=1\nsed: -e expression #1, char 3: unexpected ','\nrc=1\n",
+    );
+}
