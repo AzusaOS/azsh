@@ -2,7 +2,7 @@
 # Run bash's own test suite (the tests/ dir of a bash source tarball) under
 # azsh, the way bash's tests/run-* scripts do, and print a pass/fail table.
 #
-# usage: tools/bash-suite.sh [-s SHELL] [-j JOBS] [-t SECS] TESTS_DIR DIFF_DIR [run-NAME...]
+# usage: tools/bash-suite.sh [-n] [-s SHELL] [-j JOBS] [-t SECS] TESTS_DIR DIFF_DIR [run-NAME...]
 #
 #   TESTS_DIR  the tests/ dir of an extracted bash source tree (bash-5.3).
 #              Its sibling support/ dir supplies recho.c, zecho.c, printenv.c
@@ -15,6 +15,9 @@
 #   -j JOBS    tests run at once (default 1; timing-sensitive tests may
 #              fail when the machine is busy).
 #   -t SECS    time limit for one run-* script (default 120).
+#   -n         no sandbox: by default, with bwrap installed, each test
+#              runs with / read-only, a private /tmp, and only its own
+#              work dir writable.
 #   run-NAME   only these tests (default: every run-* but run-all,
 #              run-minimal and run-gprof).
 #
@@ -39,8 +42,10 @@ set -u
 shell=
 jobs=1
 limit=120
-while getopts s:j:t: opt; do
+use_bwrap=yes
+while getopts s:j:t:n opt; do
 	case $opt in
+	n) use_bwrap=no ;;
 	s) shell=$OPTARG ;;
 	j) jobs=$OPTARG ;;
 	t) limit=$OPTARG ;;
@@ -104,6 +109,20 @@ if [ $# -eq 0 ]; then
 	done)
 fi
 
+# The tests write and delete files (some outside TMPDIR, as /tmp/x): with
+# bwrap, each runs with the whole file system read-only but for the work
+# dir, and a private /tmp. -n turns that off.
+sandbox=
+if [ "$use_bwrap" = yes ] && command -v bwrap >/dev/null 2>&1; then
+	sandbox="bwrap --ro-bind / / --tmpfs /tmp --bind $work $work --dev /dev --proc /proc --die-with-parent"
+	# The shell itself may be under /tmp.
+	shelldir=$(dirname "$(readlink -f "$shell")")
+	case $shelldir in /tmp/*) sandbox="$sandbox --ro-bind $shelldir $shelldir" ;; esac
+	sandbox="$sandbox --"
+elif [ "$use_bwrap" = yes ]; then
+	echo "bash-suite: bwrap not found, running the tests unsandboxed" >&2
+fi
+
 # Run one test: $1 is the run-* name. Writes $work/res/NAME (PASS/FAIL/TIME).
 run_one() {
 	name=${1#run-}
@@ -117,7 +136,7 @@ run_one() {
 		# azsh keeps the host's /usr/bin in PATH, as the tests want awk
 		# and others from it.
 		AZSH_SYSTEM_PATH=1 THIS_SH=$this_sh BASH_TSTOUT=$dir/tstout BUILD_DIR=$dir TMPDIR=$dir/tmp \
-			PATH=.:$dir/tests:$PATH timeout -k 5 "$limit" sh "./run-$name" </dev/null >"$dir/out" 2>"$dir/err"
+			PATH=.:$dir/tests:$PATH timeout -k 5 "$limit" $sandbox sh "./run-$name" </dev/null >"$dir/out" 2>"$dir/err"
 	)
 	st=$?
 	if [ $st -eq 124 ] || [ $st -eq 137 ]; then

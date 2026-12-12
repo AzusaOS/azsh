@@ -202,3 +202,7 @@ unset BASHOPTS
 declare -p SHELLOPTS
 # more-exp.tests, posixexp2.sub: `${!-word}` is `$!` with a default.
 echo ${!-posparams} ${!:-pp} "${!-ok 27}"
+# source6.sub: sourcing a pipe reads it once (the binary-file check does
+# not consume it).
+. <(echo "echo two - OK")
+echo "echo three - OK" | . /dev/stdin

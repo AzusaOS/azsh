@@ -106,11 +106,21 @@ files), each run under azsh and compared with the `.out` bash produced;
 Autoconf `configure` runs, libtool, `eselect` and the git completion
 script give the same results under azsh as under bash.
 
+Bash's own test suite runs too: `tools/bash-suite.sh TESTS_DIR DIFF_DIR`,
+given the `tests/` dir of an extracted bash-5.3 tarball, runs each
+`run-*` script with `THIS_SH` set to azsh (in a `bwrap` sandbox when
+available), prints a pass/fail table and saves the diffs against the
+`.right` files. Currently 24 of the 75 tests that pass under bash 5.3 on
+the reference machine pass under azsh (11 more fail under bash itself
+there: no tty, no bash build tree); most failures are a few lines of a
+long test. Known deliberate differences: `--help` text, `~/.azsh_logout`
+instead of `~/.bash_logout`, `BASH_VERSION` and `\v` as azsh sets them.
+
 - **Grammar**: pipelines (`|`, `|&`), lists, `!`, `time [-p]`, `if`,
   `while`, `until`, `for ... in`, `for ((;;))`, `select`, `case` (`;;`,
   `;&`, `;;&`), `{ }`, `( )`, functions, `coproc`, `[[ ]]` (with `=~`),
   `(( ))`, aliases, here-documents and here-strings, `set -v`, bash-style
-  syntax errors
+  syntax errors, bash 5.3's `${ list; }` and `${| list; }`
 - **Expansions**: brace expansion, tilde (`~`, `~user`, `~+`, `~-`, after
   `=`/`:` in assignments), every `${...}` operator (substrings,
   `/pat/rep`, case changes, `${!name}`, `${!prefix*}`, `@Q` and the other
