@@ -20,7 +20,8 @@
 #
 # Each run-* script runs with `sh`, in its own fresh copy of TESTS_DIR, with
 # THIS_SH, BASH_TSTOUT, BUILD_DIR, TMPDIR and PATH=.:$PATH set as run-all
-# sets them. A test passes when its run-* script prints nothing to stdout
+# sets them. THIS_SH is a link named bash to the shell, as the tests print
+# the shell's name; AZSH_SYSTEM_PATH=1 keeps /usr/bin in azsh's PATH. A test passes when its run-* script prints nothing to stdout
 # (bash's own rule: "any output indicates a possible anomaly"); what it does
 # print, the diff, is saved to DIFF_DIR.
 #
@@ -86,6 +87,14 @@ for h in recho zecho printenv xcase; do
 	fi
 done
 
+# The tests use the shell's name (`\s` in prompts, `type bash`, `$0` of
+# `-c`): run it under the name bash.
+this_sh=$shell
+if [ "$(basename "$shell")" != bash ]; then
+	ln -s "$shell" "$work/bin/bash"
+	this_sh=$work/bin/bash
+fi
+
 if [ $# -eq 0 ]; then
 	set -- $(cd "$tests" && for x in run-*; do
 		case $x in
@@ -107,7 +116,7 @@ run_one() {
 		unset BASH_ENV ENV CDPATH GLOBIGNORE POSIXLY_CORRECT OLDPWD
 		# azsh keeps the host's /usr/bin in PATH, as the tests want awk
 		# and others from it.
-		AZSH_SYSTEM_PATH=1 THIS_SH=$shell BASH_TSTOUT=$dir/tstout BUILD_DIR=$dir TMPDIR=$dir/tmp \
+		AZSH_SYSTEM_PATH=1 THIS_SH=$this_sh BASH_TSTOUT=$dir/tstout BUILD_DIR=$dir TMPDIR=$dir/tmp \
 			PATH=.:$dir/tests:$PATH timeout -k 5 "$limit" sh "./run-$name" </dev/null >"$dir/out" 2>"$dir/err"
 	)
 	st=$?

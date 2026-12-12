@@ -2079,7 +2079,7 @@ impl<'a> Parser<'a> {
                 b'`' => {
                     flush(&mut parts, &mut lit, text_quoted);
                     self.pos += 1;
-                    parts.push(self.parse_backquote()?);
+                    parts.push(self.parse_backquote(mode == Mode::DQuote)?);
                 }
                 _ => {
                     lit.push(b);
@@ -2095,7 +2095,9 @@ impl<'a> Parser<'a> {
         Ok(parts)
     }
 
-    fn parse_backquote(&mut self) -> R<WordPart> {
+    /// `` `...` ``, from after the opening backquote. In double quotes
+    /// (`in_dq`), `\"` stands for `"` too.
+    fn parse_backquote(&mut self, in_dq: bool) -> R<WordPart> {
         let start = self.pos;
         let line = self.line();
         let mut inner = Vec::new();
@@ -2106,7 +2108,10 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     break;
                 }
-                Some(b'\\') if matches!(self.peek_at(1), Some(b'$' | b'`' | b'\\')) => {
+                Some(b'\\')
+                    if matches!(self.peek_at(1), Some(b'$' | b'`' | b'\\'))
+                        || (in_dq && self.peek_at(1) == Some(b'"')) =>
+                {
                     inner.push(self.src[self.pos + 1]);
                     self.pos += 2;
                 }
@@ -2575,7 +2580,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let mut p = Parser::new(self.src);
                     p.pos = self.pos;
-                    p.parse_backquote()?;
+                    p.parse_backquote(false)?;
                     self.pos = p.pos;
                     continue;
                 }

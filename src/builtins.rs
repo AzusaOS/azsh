@@ -1235,7 +1235,10 @@ fn classify_all(
 ) -> Vec<Kind> {
     let mut found = Vec::new();
     if !files_only {
-        if let Some(v) = sh.misc.aliases.get(name) {
+        // Aliases count only while they are expanded (bash).
+        if let Some(v) = sh.misc.aliases.get(name)
+            && sh.shopt.expand_aliases
+        {
             found.push(Kind::Alias(v.clone()));
         }
         if KEYWORDS.contains(&name) {
@@ -1284,12 +1287,13 @@ fn classify_all(
                 found.push(Kind::File(f));
             }
         }
-    } else if let Some(f) = sh
-        .resolver
-        .get(name)
-        .filter(|f| sys::is_executable(f))
-        .or_else(|| sh.resolver.search(name, &p))
-    {
+    } else if let Some(f) = sh.resolver.get(name) {
+        // A hashed name is reported as hashed, and counts as a hit, as
+        // bash's `type` does.
+        let hits = sh.resolver.hits(name);
+        sh.resolver.set_hits(name, hits + 1);
+        found.push(Kind::File(f));
+    } else if let Some(f) = sh.resolver.search(name, &p) {
         found.push(Kind::File(f));
     }
     if found.is_empty() && applets::find(name).is_some() {
@@ -1366,7 +1370,9 @@ fn type_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 match k {
                     Kind::Alias(v) => format!("{n} is aliased to `{}'\n", lossy(&v)),
                     Kind::Keyword => format!("{n} is a shell keyword\n"),
-                    Kind::Special => format!("{n} is a special shell builtin\n"),
+                    // "special" only in posix mode (bash).
+                    Kind::Special if sh.opts.posix => format!("{n} is a special shell builtin\n"),
+                    Kind::Special => format!("{n} is a shell builtin\n"),
                     Kind::Function => {
                         let mut t = format!("{n} is a function\n");
                         if let Some(b) = sh.funcs.get(name.as_slice()).cloned() {
@@ -2073,8 +2079,17 @@ fn command_inner(sh: &mut Shell, args: &[Vec<u8>], short: bool, verbose: bool) -
                 Some(k) if verbose => match k {
                     Kind::Alias(v) => format!("{n} is aliased to `{}'\n", lossy(&v)),
                     Kind::Keyword => format!("{n} is a shell keyword\n"),
-                    Kind::Special => format!("{n} is a special shell builtin\n"),
-                    Kind::Function => format!("{n} is a function\n"),
+                    // "special" only in posix mode (bash).
+                    Kind::Special if sh.opts.posix => format!("{n} is a special shell builtin\n"),
+                    Kind::Special => format!("{n} is a shell builtin\n"),
+                    // With its definition, as `type`.
+                    Kind::Function => {
+                        let mut t = format!("{n} is a function\n");
+                        if let Some(b) = sh.funcs.get(name.as_slice()).cloned() {
+                            t.push_str(&crate::print::function(name, &b));
+                        }
+                        t
+                    }
                     Kind::Builtin => format!("{n} is a shell builtin\n"),
                     Kind::File(f) => format!("{n} is {}\n", lossy(&f)),
                     Kind::Applet => format!("{n} is an azsh applet\n"),

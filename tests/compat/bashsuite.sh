@@ -147,3 +147,44 @@ echo "status $? f=$f"
 unset FUNCNEST
 # func.tests: no function is exported.
 declare -xF
+
+# exp2.sub: an assignment before a command sees the ones before it.
+unset K A
+K=dvb0.net A=${K#dvb} eval 'echo "$A"'
+echo "[${K-unset}]"
+# exp.tests: `\"` in backquotes in double quotes.
+echo "`echo \"Hello world!\"`" `echo \"x\"`
+# exp8.sub: `${v@P}` keeps control characters.
+v=$'x\001y\177z'
+p=${v@P}
+echo "${#p} ${p@Q}"
+# dynvar.tests: `((` errors show the expression without leading blanks.
+(( 1 / 0 ))
+((  x = 1/0  ))
+
+# errors.tests: a `for` or `select` name that is not an identifier is an
+# error when the loop runs.
+for f\1 in a; do echo $f; done
+echo "status $?"
+bad() { select $1 in a; do :; done; }
+bad 'a b'
+echo "status $?"
+(set -o posix; for a-b in x; do :; done; echo not reached)
+echo "status $?"
+
+# type.tests
+alias morealias=more
+type morealias
+command -v morealias
+command -V morealias
+func() { echo this is func; }
+command -V func
+type break
+command -V break
+(set -o posix; type break)
+hash -p /nonexistent/x xx
+type -p xx
+type xx
+type -t xx
+hash
+hash -r

@@ -56,4 +56,31 @@ hi
 4 2 3 
 bashsuite.sh: line 143: foo: maximum function nesting level exceeded (20)
 status 1 f=20
+0.net
+[unset]
+Hello world! "x"
+5 $'x\001y\177z'
+bashsuite.sh: line 162: ((: 1 / 0 : division by 0 (error token is "0 ")
+bashsuite.sh: line 163: ((: x = 1/0  : division by 0 (error token is "0  ")
+bashsuite.sh: line 167: `f\1': not a valid identifier
+status 1
+bashsuite.sh: line 169: `$1': not a valid identifier
+status 1
+bashsuite.sh: line 172: `a-b': not a valid identifier
+status 2
+bashsuite.sh: line 177: type: morealias: not found
+bashsuite.sh: line 179: command: morealias: not found
+func is a function
+func () 
+{ 
+    echo this is func
+}
+break is a shell builtin
+break is a shell builtin
+break is a special shell builtin
+/nonexistent/x
+xx is hashed (/nonexistent/x)
+file
+hits	command
+   3	/nonexistent/x
 [exit 0]

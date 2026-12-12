@@ -1820,27 +1820,33 @@ impl Shell {
 
     fn run_argv(&mut self, cmd: &SimpleCommand, argv: Vec<Vec<u8>>, last: bool) -> Exec {
         let mut assigns = Vec::with_capacity(cmd.assigns.len());
+        // Each assignment is seen by the ones after it (`K=x A=${K#y} cmd`,
+        // as bash), until they are all made for the command.
+        let mut visible = Vec::new();
         for a in &cmd.assigns {
             // Only `NAME=value` and `NAME+=value` are temporary.
-            if let (AssignValue::Scalar(w), None) = (&a.value, &a.index) {
-                match self.expand_assignment(w) {
-                    Ok(mut v) => {
-                        if a.append {
-                            // `-i x; x+=5 cmd` adds.
-                            let cur = self.var_scalar(&a.name).unwrap_or_default();
-                            v = match self.convert_value(&a.name, v, Some(cur)) {
-                                Ok(v) => v,
-                                Err(f) => return flow_status(f),
-                            };
-                        }
-                        assigns.push((a.name.clone(), v))
+            let r = if let (AssignValue::Scalar(w), None) = (&a.value, &a.index) {
+                self.expand_assignment(w).and_then(|mut v| {
+                    if a.append {
+                        // `-i x; x+=5 cmd` adds.
+                        let cur = self.var_scalar(&a.name).unwrap_or_default();
+                        v = self.convert_value(&a.name, v, Some(cur))?;
                     }
-                    Err(f) => return flow_status(f),
-                }
-            } else if let Err(f) = self.run_assignment(a) {
+                    if !self.vars.var(&a.name).is_some_and(|v| v.readonly) {
+                        visible.extend(self.push_temp_assigns(&[(a.name.clone(), v.clone())]));
+                    }
+                    assigns.push((a.name.clone(), v));
+                    Ok(())
+                })
+            } else {
+                self.run_assignment(a).map(drop)
+            };
+            if let Err(f) = r {
+                self.pop_temp_assigns(visible);
                 return flow_status(f);
             }
         }
+        self.pop_temp_assigns(visible);
         if self.opts.xtrace {
             self.trace(&assigns, &argv);
         }

@@ -85,11 +85,19 @@ pub fn decode(sh: &Shell, raw: &[u8]) -> Vec<u8> {
             b'e' => out.push(0x1b),
             b'n' => out.push(b'\n'),
             b'r' => out.push(b'\r'),
+            // Markers for the line editor, only while it is on (bash).
+            b'[' | b']' if !sh.edit.editing => {}
             b'[' => out.push(1),
             b']' => out.push(2),
             b'\\' => out.extend_from_slice(b"\\\\"),
             b'$' => out.extend_from_slice(if is_root() { b"#" } else { b"\\$" }),
-            b's' => protect(b"azsh", &mut out),
+            // The shell's name: the base name of how it was started.
+            b's' => {
+                let name = &sh.specials.shell_name;
+                let base = name.rsplit(|&c| c == b'/').next().unwrap_or(name);
+                let base = base.strip_prefix(b"-").unwrap_or(base).to_vec();
+                protect(&base, &mut out)
+            }
             b'v' | b'V' => {
                 let v = crate::VERSION;
                 let v = if e == b'v' {

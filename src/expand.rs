@@ -1015,7 +1015,9 @@ impl Shell {
 
     /// Prompt expansion for `${v@P}`: as `PS1` is expanded.
     pub fn prompt_expand(&mut self, raw: &[u8]) -> Vec<u8> {
-        crate::edit::display::strip_markers(&crate::edit::prompt::expand(self, raw))
+        // The `\[ \]` markers stay, as bash leaves them (when the line
+        // editor is on); a literal \001 too.
+        crate::edit::prompt::expand(self, raw)
     }
 
     fn unset_error(&self, name: &[u8], bare: bool) -> Flow {
