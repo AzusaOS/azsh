@@ -769,6 +769,17 @@ pub fn help(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             _ => pats.push(arg.clone()),
         }
     }
+    // The topics: these, and those of the interactive builtins (with
+    // their long texts), by name.
+    let mut topics: Vec<(&str, &str, &str, &str)> =
+        HELP.iter().map(|&(n, s, d)| (n, s, d, "")).collect();
+    for &t in crate::builtins_interactive::HELP {
+        let at = topics
+            .iter()
+            .position(|o| o.0.starts_with(|c: char| c.is_ascii_alphabetic()) && o.0 > t.0)
+            .unwrap_or(topics.len());
+        topics.insert(at, t);
+    }
     let mut buf = Vec::new();
     if pats.is_empty() {
         buf.extend_from_slice(
@@ -778,7 +789,7 @@ pub fn help(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             )
             .as_bytes(),
         );
-        for (_, syn, _) in HELP {
+        for (_, syn, _, _) in &topics {
             buf.extend_from_slice(syn.as_bytes());
             buf.push(b'\n');
         }
@@ -786,9 +797,9 @@ pub fn help(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     let mut status = 0;
     for p in &pats {
-        let hits: Vec<_> = HELP
+        let hits: Vec<_> = topics
             .iter()
-            .filter(|(n, _, _)| crate::glob::matches(p, n.as_bytes()))
+            .filter(|(n, _, _, _)| crate::glob::matches(p, n.as_bytes()))
             .collect();
         if hits.is_empty() {
             sh.error(format!(
@@ -800,13 +811,17 @@ pub fn help(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             status = 1;
             continue;
         }
-        for (n, syn, d) in hits {
+        for (n, syn, d, body) in hits {
             let line = if short {
                 format!("{n}: {syn}\n")
             } else if desc {
                 format!("{n} - {d}\n")
             } else {
-                format!("{n}: {syn}\n    {d}\n")
+                let mut t = format!("{n}: {syn}\n    {d}\n");
+                for l in body.lines() {
+                    t.push_str(&format!("    {l}\n"));
+                }
+                t
             };
             buf.extend_from_slice(line.as_bytes());
         }

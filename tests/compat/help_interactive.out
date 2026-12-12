@@ -1,0 +1,169 @@
+bind: bind [-lpsvPSVX] [-m keymap] [-f filename] [-q name] [-u name] [-r keyseq] [-x keyseq:shell-command] [keyseq:readline-function or readline-command]
+    Set Readline key bindings and variables.
+    
+    Bind a key sequence to a Readline function or a macro, or set a
+    Readline variable.  The non-option argument syntax is equivalent to
+    that found in ~/.inputrc, but must be passed as a single argument:
+    e.g., bind '"\C-x\C-r": re-read-init-file'.
+    
+    Options:
+      -m  keymap         Use KEYMAP as the keymap for the duration of this
+                         command.  Acceptable keymap names are emacs,
+                         emacs-standard, emacs-meta, emacs-ctlx, vi, vi-move,
+                         vi-command, and vi-insert.
+      -l                 List names of functions.
+      -P                 List function names and bindings.
+      -p                 List functions and bindings in a form that can be
+                         reused as input.
+      -S                 List key sequences that invoke macros and their values
+      -s                 List key sequences that invoke macros and their values
+                         in a form that can be reused as input.
+      -V                 List variable names and values
+      -v                 List variable names and values in a form that can
+                         be reused as input.
+      -q  function-name  Query about which keys invoke the named function.
+      -u  function-name  Unbind all keys which are bound to the named function.
+      -r  keyseq         Remove the binding for KEYSEQ.
+      -f  filename       Read key bindings from FILENAME.
+      -x  keyseq:shell-command	Cause SHELL-COMMAND to be executed when
+    				KEYSEQ is entered.
+      -X                 List key sequences bound with -x and associated commands
+                         in a form that can be reused as input.
+    
+    If arguments remain after option processing, the -p and -P options treat
+    them as readline command names and restrict output to those names.
+    
+    Exit Status:
+    bind returns 0 unless an unrecognized option is given or an error occurs.
+history: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]
+    Display or manipulate the history list.
+    
+    Display the history list with line numbers, prefixing each modified
+    entry with a `*'.  An argument of N lists only the last N entries.
+    
+    Options:
+      -c	clear the history list by deleting all of the entries
+      -d offset	delete the history entry at position OFFSET. Negative
+    		offsets count back from the end of the history list
+      -d start-end	delete the history entries beginning at position START
+    		through position END.
+    
+      -a	append history lines from this session to the history file
+      -n	read all history lines not already read from the history file
+    		and append them to the history list
+      -r	read the history file and append the contents to the history
+    		list
+      -w	write the current history to the history file
+    
+      -p	perform history expansion on each ARG and display the result
+    		without storing it in the history list
+      -s	append the ARGs to the history list as a single entry
+    
+    If FILENAME is given, it is used as the history file.  Otherwise,
+    if HISTFILE has a value, that is used. If FILENAME is not supplied
+    and HISTFILE is unset or null, the -a, -n, -r, and -w options have
+    no effect and return success.
+    
+    The fc builtin also operates on the history list.
+    
+    If the HISTTIMEFORMAT variable is set and not null, its value is used
+    as a format string for strftime(3) to print the time stamp associated
+    with each displayed history entry.  No time stamps are printed otherwise.
+    
+    Exit Status:
+    Returns success unless an invalid option is given or an error occurs.
+fc: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]
+    Display or execute commands from the history list.
+    
+    fc is used to list or edit and re-execute commands from the history list.
+    FIRST and LAST can be numbers specifying the range, or FIRST can be a
+    string, which means the most recent command beginning with that
+    string.
+    
+    Options:
+      -e ENAME	select which editor to use.  Default is FCEDIT, then EDITOR,
+    		then vi
+      -l 	list lines instead of editing
+      -n	omit line numbers when listing
+      -r	reverse the order of the lines (newest listed first)
+    
+    With the `fc -s [pat=rep ...] [command]' format, COMMAND is
+    re-executed after the substitution OLD=NEW is performed.
+    
+    A useful alias to use with this is r='fc -s', so that typing `r cc'
+    runs the last command beginning with `cc' and typing `r' re-executes
+    the last command.
+    
+    The history builtin also operates on the history list.
+    
+    Exit Status:
+    Returns success or status of executed command; non-zero if an error occurs.
+complete: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]
+    Specify how arguments are to be completed by Readline.
+    
+    For each NAME, specify how arguments are to be completed.  If no options
+    or NAMEs are supplied, display existing completion specifications in a way
+    that allows them to be reused as input.
+    
+    Options:
+      -p	print existing completion specifications in a reusable format
+      -r	remove a completion specification for each NAME, or, if no
+    		NAMEs are supplied, all completion specifications
+      -D	apply the completions and actions as the default for commands
+    		without any specific completion defined
+      -E	apply the completions and actions to "empty" commands --
+    		completion attempted on a blank line
+      -I	apply the completions and actions to the initial (usually the
+    		command) word
+    
+    When completion is attempted, the actions are applied in the order the
+    uppercase-letter options are listed above. If multiple options are supplied,
+    the -D option takes precedence over -E, and both take precedence over -I.
+    
+    Exit Status:
+    Returns success unless an invalid option is supplied or an error occurs.
+compgen: compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]
+    Display possible completions depending on the options.
+    
+    Intended to be used from within a shell function generating possible
+    completions.  If the optional WORD argument is present, generate matches
+    against WORD.
+    
+    If the -V option is supplied, store the possible completions in the indexed
+    array VARNAME instead of printing them to the standard output.
+    
+    Exit Status:
+    Returns success unless an invalid option is supplied or an error occurs.
+compopt: compopt [-o|+o option] [-DEI] [name ...]
+    Modify or display completion options.
+    
+    Modify the completion options for each NAME, or, if no NAMEs are supplied,
+    the completion currently being executed.  If no OPTIONs are given, print
+    the completion options for each NAME or the current completion specification.
+    
+    Options:
+    	-o option	Set completion option OPTION for each NAME
+    	-D		Change options for the "default" command completion
+    	-E		Change options for the "empty" command completion
+    	-I		Change options for completion on the initial word
+    
+    Using `+o' instead of `-o' turns off the specified option.
+    
+    Arguments:
+    
+    Each NAME refers to a command for which a completion specification must
+    have previously been defined using the `complete' builtin.  If no NAMEs
+    are supplied, compopt must be called by a function currently generating
+    completions, and the options for that currently-executing completion
+    generator are modified.
+    
+    Exit Status:
+    Returns success unless an invalid option is supplied or NAME does not
+    have a completion specification defined.
+bind: bind [-lpsvPSVX] [-m keymap] [-f filename] [-q name] [-u name] [-r keyseq] [-x keyseq:shell-command] [keyseq:readline-function or readline-command]
+fc: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]
+complete - Specify how arguments are to be completed by Readline.
+compgen - Display possible completions depending on the options.
+compopt - Modify or display completion options.
+history - Display or manipulate the history list.
+[exit 0]
