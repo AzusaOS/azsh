@@ -29,3 +29,12 @@ echo "${x-"$(echo "\a")"}"
 (echo "${x?'a'}")
 (echo "${x?"\a"}")
 (echo "${x?\$y \a \\ \}}")
+echo "${x-'~'}" "${x-'~/a'}"
+a=4
+echo "${a#'$('\'}"
+echo "${a-'$('\'}"
+echo "${a#aaaa'$(aaaa'aaa)aaa\'}"
+echo "${a#aaaa'$(aaaa)'aaaa\'}"
+unset a
+echo "${a-'$(echo x)'}"
+echo "${a-'$(echo "x y")'}"

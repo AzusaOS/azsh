@@ -165,6 +165,9 @@ pub struct Parser<'a> {
     /// `$(...)` being read: a here-document line that starts with the
     /// delimiter and has a `)` after it ends the here-document there.
     comsub: usize,
+    /// The next [`parse_word`](Parser::parse_word) reads the inside of
+    /// a single-quoted span of `"${x-'w'}"`, up to the end of the input.
+    sq_span: bool,
 }
 
 fn is_meta(b: u8) -> bool {
@@ -212,6 +215,7 @@ impl<'a> Parser<'a> {
             cond_pattern: false,
             funsub: 0,
             comsub: 0,
+            sq_span: false,
         }
     }
 
@@ -527,8 +531,13 @@ impl<'a> Parser<'a> {
         let word = if hd.quoted {
             vec![WordPart::Quoted(body.clone())]
         } else {
+            // As bash, a body that does not parse is an error when it is
+            // expanded.
             let mut p = Parser::new(&body);
-            p.parse_word(Mode::HereDoc)?
+            match p.parse_word(Mode::HereDoc) {
+                Ok(w) => w,
+                Err(e) => vec![WordPart::Unparsed(body.clone(), e.msg, *line_no)],
+            }
         };
         *hd.body.borrow_mut() = HereDocBody {
             word,
@@ -1946,7 +1955,7 @@ impl<'a> Parser<'a> {
         let dq_word = mode == Mode::Brace && self.dq_default;
         // In `"${x-'w'}"`, a single-quoted span: text, in which `}`
         // does not end the word.
-        let mut in_sq = false;
+        let in_sq = std::mem::take(&mut self.sq_span);
 
         fn flush(parts: &mut Word, lit: &mut Vec<u8>, quoted: bool) {
             if !lit.is_empty() {
@@ -1990,8 +1999,7 @@ impl<'a> Parser<'a> {
         loop {
             let Some(b) = self.peek() else {
                 if in_sq {
-                    let line = self.line();
-                    return self.eof_err_at("matching `''", line);
+                    break;
                 }
                 if mode == Mode::Cond && group_depth > 0 {
                     // An open `(` of a pattern or regular expression.
@@ -2108,10 +2116,32 @@ impl<'a> Parser<'a> {
                     lit.push(b'\'');
                     self.pos += 1;
                 }
+                // As bash, the span is found first, then read as the
+                // rest of the word (`}` does not end it); if that fails,
+                // it is taken as text.
                 b'\'' if dq_word => {
-                    in_sq = !in_sq;
+                    let rest = &self.src[self.pos + 1..];
+                    let Some(end) = rest.iter().position(|&c| c == b'\'') else {
+                        let line = self.line();
+                        return self.eof_err_at("matching `''", line);
+                    };
+                    let span = &rest[..end];
+                    let mut sub = Parser::new(span).starting_at_line(self.line());
+                    (sub.dq_default, sub.in_dq_param, sub.sq_span) = (true, true, true);
+                    sub.extglob = self.extglob;
                     lit.push(b'\'');
-                    self.pos += 1;
+                    match sub.parse_word(Mode::Brace) {
+                        Ok(inner) => {
+                            flush(&mut parts, &mut lit, text_quoted);
+                            parts.extend(inner);
+                        }
+                        Err(e) => {
+                            flush(&mut parts, &mut lit, text_quoted);
+                            parts.push(WordPart::Unparsed(span.to_vec(), e.msg, e.line));
+                        }
+                    }
+                    lit.push(b'\'');
+                    self.pos += end + 2;
                 }
                 // `"` in such a span is removed.
                 b'"' if in_sq => self.pos += 1,
@@ -3130,7 +3160,8 @@ fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
             | WordPart::Arith(_)
             | WordPart::OldArith(_)
             | WordPart::ProcSub(..)
-            | WordPart::Assign(_) => {}
+            | WordPart::Assign(_)
+            | WordPart::Unparsed(..) => {}
         }
     }
 }

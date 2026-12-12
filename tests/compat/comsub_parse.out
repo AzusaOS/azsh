@@ -17,4 +17,6 @@ comsub_parse.sh: line 41: warning: here-document at line 39 delimited by end-of-
 [hi]
 [hi
 EOF;echo z]
+comsub_parse.sh: command substitution: line 53: unexpected EOF while looking for matching `)'
+1 [x]
 [exit 0]

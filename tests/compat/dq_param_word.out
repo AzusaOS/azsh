@@ -28,4 +28,11 @@ a a b '/h' $y
 dq_param_word.sh: line 29: x: a
 dq_param_word.sh: line 30: x: \a
 dq_param_word.sh: line 31: x: $y a \ }
-[exit 1]
+'~' '~/a'
+4
+4
+4
+4
+'x'
+'x y'
+[exit 0]

@@ -233,6 +233,14 @@ impl Shell {
                     }
                 }
                 WordPart::Quoted(s) | WordPart::Escaped(s) => f.quoted(s),
+                WordPart::Unparsed(_, msg, line) => {
+                    let mut text = self.error_name().to_vec();
+                    text.extend_from_slice(
+                        format!(": command substitution: line {line}: {msg}\n").as_bytes(),
+                    );
+                    let _ = sys::write_all(2, &text);
+                    return Err(self.discard_posix_fatal());
+                }
                 WordPart::DQuote(inner) => {
                     let was_used = f.used;
                     f.used = true;

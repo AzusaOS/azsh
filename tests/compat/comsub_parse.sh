@@ -46,3 +46,9 @@ EOF;echo z
 EOF
 )
 echo "[$foo]"
+# A here-document body that does not parse is an error when expanded.
+foo=x
+read foo <<EOF
+$(seq 10
+EOF
+echo "$? [$foo]"

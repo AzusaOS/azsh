@@ -46,6 +46,11 @@ pub enum WordPart {
     /// expanded as one (no splitting, tilde after `:`), and an array
     /// value is passed as `name=(...)` with its elements quoted.
     Assign(Box<Assign>),
+    /// Text that bash only parses when it expands it, and that does not
+    /// parse (a here-document body or the single-quoted span of
+    /// `"${x-'$('}"` holding an unclosed `$(`): its text, the error and
+    /// the line of the error, reported when expanded.
+    Unparsed(Vec<u8>, String, usize),
 }
 
 /// A parameter expansion.

@@ -280,7 +280,9 @@ fn single_quote(out: &mut String, s: &[u8]) {
 fn word_into(out: &mut String, w: &[WordPart], ctx: Ctx) {
     for part in w {
         match part {
-            WordPart::Lit(s) => out.push_str(&String::from_utf8_lossy(s)),
+            WordPart::Lit(s) | WordPart::Unparsed(s, ..) => {
+                out.push_str(&String::from_utf8_lossy(s))
+            }
             WordPart::Quoted(s) => {
                 if ctx == Ctx::Raw {
                     out.push_str(&String::from_utf8_lossy(s));
