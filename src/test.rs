@@ -577,14 +577,12 @@ impl C<'_> {
                             let r = sh.expand_string(rhs)?;
                             trace_cond(sh, &[&lhs, &op, &r]);
                             // As bash: an error makes this test false.
-                            let num = |sh: &mut Shell, t: &[u8]| {
-                                match sh.arith(t) {
-                                    Ok(v) => Ok(Some(v)),
-                                    Err(e) => match sh.arith_error("[[: ", &e) {
-                                        Some(f) => Err(f),
-                                        None => Ok(None),
-                                    },
-                                }
+                            let num = |sh: &mut Shell, t: &[u8]| match sh.arith(t) {
+                                Ok(v) => Ok(Some(v)),
+                                Err(e) => match sh.arith_error("[[: ", &e) {
+                                    Some(f) => Err(f),
+                                    None => Ok(None),
+                                },
                             };
                             let Some(a) = num(sh, &lhs)? else {
                                 return Ok(false);
