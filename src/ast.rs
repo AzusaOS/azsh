@@ -373,6 +373,9 @@ pub enum CondToken {
 pub struct Redirect {
     /// The descriptor redirected, when written (`2>`).
     pub fd: Option<i32>,
+    /// `{name}>file`: the shell picks a descriptor (10 or more) and
+    /// stores its number in `name`.
+    pub var: Option<Vec<u8>>,
     /// The operator.
     pub op: RedirOp,
     /// The file, descriptor or here-document.

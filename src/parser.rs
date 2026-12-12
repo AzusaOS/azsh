@@ -626,6 +626,7 @@ impl<'a> Parser<'a> {
             if both {
                 let redir = Redirect {
                     fd: Some(2),
+                    var: None,
                     op: RedirOp::DupOut,
                     target: RedirTarget::Word(vec![WordPart::Lit(b"1".to_vec())]),
                 };
@@ -1356,7 +1357,19 @@ impl<'a> Parser<'a> {
 
     fn try_redirect(&mut self) -> R<Option<Redirect>> {
         let start = self.pos;
-        let rest = &self.src[self.pos..];
+        let mut rest = &self.src[self.pos..];
+        // `{name}>`: a descriptor the shell chooses, kept in `name`.
+        let mut var = None;
+        if rest.first() == Some(&b'{')
+            && let Some(close) = rest.iter().position(|&b| b == b'}')
+            && is_name(&rest[1..close])
+            && matches!(rest.get(close + 1), Some(b'<' | b'>'))
+            && rest.get(close + 2) != Some(&b'(')
+        {
+            var = Some(rest[1..close].to_vec());
+            self.pos += close + 1;
+            rest = &rest[close + 1..];
+        }
         let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
         let after = &rest[digits..];
         let ops: &[(&[u8], RedirOp)] = &[
@@ -1416,7 +1429,12 @@ impl<'a> Parser<'a> {
         } else {
             RedirTarget::Word(word)
         };
-        Ok(Some(Redirect { fd, op, target }))
+        Ok(Some(Redirect {
+            fd,
+            var,
+            op,
+            target,
+        }))
     }
 
     /// At `<(` or `>(`: a process substitution.

@@ -509,6 +509,11 @@ impl Printer {
     fn redirects(&mut self, redirs: &[Redirect]) {
         for r in redirs {
             self.raw(" ");
+            if let Some(v) = &r.var {
+                self.raw("{");
+                self.raw(&String::from_utf8_lossy(v));
+                self.raw("}");
+            }
             if let Some(fd) = r.fd {
                 self.raw(&fd.to_string());
             }

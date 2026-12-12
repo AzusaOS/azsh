@@ -88,7 +88,46 @@ impl Shell {
         Ok(())
     }
 
+    /// `{name}>file`, `{name}>&-`: the descriptor is chosen (the lowest
+    /// free from 10) and named by the variable, or the one it names is
+    /// closed. It stays open after the command.
+    fn apply_var(&mut self, r: &Redirect, name: &[u8], saved: &mut Saved) -> Result<(), Flow> {
+        if matches!(r.op, RedirOp::DupIn | RedirOp::DupOut)
+            && let RedirTarget::Word(w) = &r.target
+            && self.expand_redirect_target(w)? == b"-"
+        {
+            let fd = self
+                .vars
+                .get(name)
+                .and_then(|v| std::str::from_utf8(v).ok()?.parse::<i32>().ok());
+            match fd {
+                Some(fd) if fd >= 0 => sys::close(fd),
+                _ => {
+                    let v = self.vars.get(name).unwrap_or_default().to_vec();
+                    self.error(format!("{}: ambiguous redirect", lossy(&v)));
+                    return Err(Flow::Error(1));
+                }
+            }
+            return Ok(());
+        }
+        let mut fd = sys::SAVE_FD_BASE;
+        while sys::is_open(fd) {
+            fd += 1;
+        }
+        let chosen = Redirect {
+            fd: Some(fd),
+            var: None,
+            op: r.op,
+            target: r.target.clone(),
+        };
+        self.apply_one(&chosen, false, saved)?;
+        self.set_var(name, fd.to_string().into_bytes())
+    }
+
     fn apply_one(&mut self, r: &Redirect, save: bool, saved: &mut Saved) -> Result<(), Flow> {
+        if let Some(name) = &r.var {
+            return self.apply_var(r, name, saved);
+        }
         let input = matches!(
             r.op,
             RedirOp::In
