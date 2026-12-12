@@ -141,8 +141,13 @@ pub fn declare_line(sh: &Shell, name: &[u8], var: &Var) -> Vec<u8> {
 }
 
 /// A value as `set` shows it: bare when safe, else quoted.
-fn set_quote(v: &[u8]) -> Vec<u8> {
-    if v.iter().any(|&c| c < 0x20 || c == 0x7f) {
+fn set_quote(v: &[u8], posix: bool) -> Vec<u8> {
+    // An empty value shows as `name=`; in POSIX mode control characters
+    // stay raw, in single quotes.
+    if v.is_empty() {
+        return Vec::new();
+    }
+    if !posix && v.iter().any(|&c| c < 0x20 || c == 0x7f) {
         return crate::params::ansi_c_quote(v);
     }
     let safe = !v.is_empty()
@@ -162,7 +167,7 @@ pub fn set_line(sh: &Shell, name: &[u8], var: &Var) -> Option<Vec<u8>> {
     let mut line = name.to_vec();
     line.push(b'=');
     match &value {
-        Value::Str(s) => line.extend_from_slice(&set_quote(s)),
+        Value::Str(s) => line.extend_from_slice(&set_quote(s, sh.opts.posix)),
         v => line.extend_from_slice(&array_literal(v)),
     }
     Some(line)

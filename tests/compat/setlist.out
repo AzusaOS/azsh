@@ -1,0 +1,9 @@
+ac_cv_empty=
+ac_cv_plain=yes
+ac_cv_space='a b'
+ac_cv_tab=$'sed -n -e \'s/[\t ]x/y/p\''
+ac_cv_empty=
+ac_cv_plain=yes
+ac_cv_space='a b'
+ac_cv_tab='sed -n -e '\''s/[	 ]x/y/p'\'''
+[exit 0]
