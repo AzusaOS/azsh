@@ -259,3 +259,104 @@ fn apkg_command_completion() {
         "{o}"
     );
 }
+
+/// A pseudo-terminal: (master, slave), or `None` where there is none.
+fn open_pty() -> Option<(std::fs::File, std::fs::File)> {
+    use oscall::raw::linux::syscall;
+    use std::os::fd::AsRawFd;
+    const TIOCGPTN: usize = 0x8004_5430;
+    const TIOCSPTLCK: usize = 0x4004_5431;
+    const TIOCSWINSZ: usize = 0x5414;
+    let master = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .ok()?;
+    let fd = master.as_raw_fd();
+    let mut unlock: i32 = 0;
+    let mut n: u32 = 0;
+    let ws: [u16; 4] = [24, 80, 0, 0];
+    // SAFETY: each ioctl reads or writes the one integer (or winsize)
+    // passed.
+    unsafe {
+        syscall!(IOCTL, fd, TIOCSPTLCK, &raw mut unlock).ok()?;
+        syscall!(IOCTL, fd, TIOCGPTN, &raw mut n).ok()?;
+        syscall!(IOCTL, fd, TIOCSWINSZ, ws.as_ptr()).ok()?;
+    }
+    let slave = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/dev/pts/{n}"))
+        .ok()?;
+    Some((master, slave))
+}
+
+#[test]
+fn line_editor_on_a_terminal() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let Some((mut master, slave)) = open_pty() else {
+        return;
+    };
+    let d = scratch("pty");
+    std::fs::write(d.join("unique_file.txt"), "").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .args(["-i", "--norc"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &*d)
+        .env("PS1", "P> ")
+        .current_dir(&*d)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .expect("start azsh");
+    let mut reader = master.try_clone().unwrap();
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let t = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    let keys: &[&[u8]] = &[
+        b"echo hel\x02l\x05o\r",                  // C-b, insert, C-e
+        b"\x1b[A\x17wor\x01\x1bf\x06X\x04\r",     // Up, C-w, C-a, M-f, C-f, C-d
+        b"cat uniq\t\r",                          // a unique completion
+        b"echo discarded\x03",                    // C-c
+        b"echo \xc3\xa9t\xc3\xa9\x02\x02\x7fe\r", // UTF-8 editing
+        b"\x12Xo",                                // reverse search
+        b"\r",
+        b"exit\r",
+    ];
+    // Typed before the editor runs, keys would be echoed by the terminal.
+    for _ in 0..100 {
+        if out.lock().unwrap().windows(3).any(|w| w == b"P> ") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for k in keys {
+        master.write_all(k).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let status = child.wait().unwrap();
+    drop(master);
+    let _ = t.join();
+    let text = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+    assert_eq!(status.code(), Some(0), "{text}");
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    let has = |s: &str| lines.contains(&s);
+    assert!(has("hello"), "{text}");
+    assert!(text.contains("P> echo Xor"), "{text}");
+    assert!(text.contains("cat unique_file.txt "), "{text}");
+    assert!(text.contains("^C"), "{text}");
+    assert!(!has("discarded"), "{text}");
+    assert!(has("eté"), "{text}");
+    assert_eq!(lines.iter().filter(|l| **l == "Xor").count(), 2, "{text}");
+}
