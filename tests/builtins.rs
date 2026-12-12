@@ -711,9 +711,38 @@ pwd: pwd [-LP]
 #[test]
 fn caller_logout() {
     check(
-        r#"caller; echo $?; logout 2>/dev/null; echo $?"#,
+        r#"caller; echo $?; logout 2>/dev/null; echo $?; f(){ caller; caller 0; g; }; g(){ caller 0; caller 1; caller 2; echo $?; }; f | sed "s|$0\$|ZERO|""#,
         r#"1
 1
+1 NULL
+1 f ZERO
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn dirstack_array() {
+    check(
+        r#"mkdir d1; b=$PWD; echo ${DIRSTACK[@]} | sed "s|$b|B|g"; pushd d1 >/dev/null; echo ${DIRSTACK[@]} ${#DIRSTACK[@]} | sed "s|$b|B|g"; popd >/dev/null; echo ${#DIRSTACK[@]}"#,
+        r#"B
+B/d1 B 2
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn hash_hits() {
+    check(
+        r#"hash cat; hash; cat </dev/null; cat </dev/null; hash; hash -p /bin/true t; hash | grep true"#,
+        r#"hits	command
+   0	/usr/bin/cat
+hits	command
+   2	/usr/bin/cat
+   0	/bin/true
 "#,
         0,
     );
@@ -800,4 +829,15 @@ end
 "#,
         0,
     );
+}
+
+#[test]
+fn caller_in_script() {
+    let dir = scratch();
+    let script = dir.join("c.sh");
+    std::fs::write(&script, "f(){ caller; caller 0; }\nf\n").unwrap();
+    let script = script.to_str().unwrap().to_string();
+    let (o, s) = run(&[&script], "");
+    assert_eq!(o, format!("2 {script}\n2 main {script}\n"));
+    assert_eq!(s, 0);
 }

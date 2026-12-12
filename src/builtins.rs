@@ -1134,8 +1134,7 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 buf.push(b' ');
                 buf.extend_from_slice(&k);
             } else {
-                // Hits are not counted.
-                buf.extend_from_slice(b"   1\t");
+                buf.extend_from_slice(format!("{:4}\t", sh.resolver.hits(&k)).as_bytes());
                 buf.extend_from_slice(&v);
             }
             buf.push(b'\n');
@@ -1165,6 +1164,9 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                         buf.push(b' ');
                         buf.extend_from_slice(name);
                     } else {
+                        // As bash, `hash -t` counts as a use.
+                        let n = sh.resolver.hits(name);
+                        sh.resolver.set_hits(name, n + 1);
                         if names.len() > 1 {
                             buf.extend_from_slice(name);
                             buf.push(b'\t');
@@ -1191,6 +1193,8 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         if sh.resolver.find(name, &p).is_none() {
             sh.error(format!("hash: {}: not found", lossy(name)));
             status = 1;
+        } else {
+            sh.resolver.set_hits(name, 0);
         }
     }
     out(&buf);

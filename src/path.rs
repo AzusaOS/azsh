@@ -67,6 +67,8 @@ pub fn filter(path: &[u8]) -> Vec<u8> {
 #[derive(Debug, Default)]
 pub struct Resolver {
     hash: HashMap<Vec<u8>, Vec<u8>>,
+    /// How many times each remembered location was used (`hash`).
+    hits: HashMap<Vec<u8>, u32>,
     /// The apkg mount, opened on first use; `Some(None)` once that failed.
     mount: Option<Option<apkg::Mount>>,
     /// `$HOME` when the mount was looked for, for `~/pkg/main`.
@@ -85,15 +87,30 @@ impl Resolver {
     /// Forgets every remembered location (`hash -r`, or `PATH` changed).
     pub fn clear(&mut self) {
         self.hash.clear();
+        self.hits.clear();
     }
 
     /// Remembers `path` for `name` (`hash -p`).
     pub fn insert(&mut self, name: &[u8], path: &[u8]) {
         self.hash.insert(name.to_vec(), path.to_vec());
+        self.hits.insert(name.to_vec(), 0);
+    }
+
+    /// How many times the remembered location of `name` was used.
+    pub fn hits(&self, name: &[u8]) -> u32 {
+        self.hits.get(name).copied().unwrap_or(0)
+    }
+
+    /// Sets the use count of `name` (`hash name` starts it at 0).
+    pub fn set_hits(&mut self, name: &[u8], n: u32) {
+        if self.hash.contains_key(name) {
+            self.hits.insert(name.to_vec(), n);
+        }
     }
 
     /// Forgets `name` (`hash -d`). Returns whether it was remembered.
     pub fn remove(&mut self, name: &[u8]) -> bool {
+        self.hits.remove(name);
         self.hash.remove(name).is_some()
     }
 
@@ -119,12 +136,14 @@ impl Resolver {
     pub fn find(&mut self, name: &[u8], path: &[u8]) -> Option<Vec<u8>> {
         if let Some(p) = self.hash.get(name) {
             if sys::is_executable(p) {
+                *self.hits.entry(name.to_vec()).or_default() += 1;
                 return Some(p.clone());
             }
             self.hash.remove(name);
         }
         let found = self.search(name, path)?;
         self.hash.insert(name.to_vec(), found.clone());
+        self.hits.insert(name.to_vec(), 1);
         Some(found)
     }
 

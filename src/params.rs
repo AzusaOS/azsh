@@ -121,6 +121,7 @@ const DYNAMIC: &[&[u8]] = &[
     b"BASH_SOURCE",
     b"BASH_LINENO",
     b"PIPESTATUS",
+    b"DIRSTACK",
 ];
 
 /// The version of bash azsh presents itself as.
@@ -254,6 +255,11 @@ impl Shell {
                     .map(|n| n.to_string().into_bytes())
                     .collect(),
             ),
+            b"DIRSTACK" => {
+                let mut v = vec![crate::builtins_misc::current_dir(self)];
+                v.extend(self.misc.dirstack.iter().cloned());
+                list(v)
+            }
             b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO" => {
                 if sp.frames.is_empty() {
                     return None;
@@ -376,7 +382,7 @@ impl Shell {
             || (self.is_dynamic(n)
                 && matches!(
                     n,
-                    b"PIPESTATUS" | b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO"
+                    b"PIPESTATUS" | b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO" | b"DIRSTACK"
                 ))
     }
 

@@ -111,7 +111,7 @@ pub fn declare_line(sh: &Shell, name: &[u8], var: &Var) -> Vec<u8> {
         let arr = matches!(value, Some(Value::Indexed(_)))
             || matches!(
                 name,
-                b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO" | b"PIPESTATUS"
+                b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO" | b"PIPESTATUS" | b"DIRSTACK"
             );
         if arr && !flags.contains('a') {
             flags.insert(0, 'a');

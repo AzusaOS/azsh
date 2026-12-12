@@ -225,7 +225,7 @@ pub fn test(sh: &Shell, args: &[Vec<u8>]) -> i32 {
     test_named(sh, "test", args)
 }
 
-/// [`test`], with errors reported as from `name` (`test` or `[`).
+/// [`test()`], with errors reported as from `name` (`test` or `[`).
 pub fn test_named(sh: &Shell, name: &str, args: &[Vec<u8>]) -> i32 {
     let three = |a: &Vec<u8>, op: &Vec<u8>, b: &Vec<u8>| -> Option<Result<bool, String>> {
         if is_binary(op) {

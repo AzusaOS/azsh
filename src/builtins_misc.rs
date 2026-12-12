@@ -300,7 +300,8 @@ fn home_tilde(sh: &Shell, d: &[u8]) -> Vec<u8> {
     d.to_vec()
 }
 
-fn current_dir(sh: &Shell) -> Vec<u8> {
+/// The current directory, as `dirs` shows it first.
+pub fn current_dir(sh: &Shell) -> Vec<u8> {
     match sh.vars.get(b"PWD") {
         Some(p) if !p.is_empty() => p.to_vec(),
         _ => sys::getcwd().unwrap_or_else(|_| b".".to_vec()),
@@ -827,11 +828,64 @@ pub fn enable(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     Ok(status)
 }
 
-/// `caller [expr]`: the call stack is not tracked yet, so it answers as
-/// bash does outside of any function.
-// TODO: report "line function file" once FUNCNAME/BASH_LINENO exist.
-pub fn caller(_: &mut Shell, _: &[Vec<u8>]) -> Exec {
-    Ok(1)
+/// The elements of an array variable (or the one of a scalar).
+fn list_of(sh: &Shell, name: &[u8]) -> Vec<Vec<u8>> {
+    use crate::vars::Value;
+    sh.with_value(name, |v| match v {
+        Some(Value::Indexed(m)) => m.values().cloned().collect(),
+        Some(Value::Str(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    })
+}
+
+/// `caller [expr]`: `line file` of the current call, or `line function
+/// file` of frame `expr`.
+pub fn caller(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let funcs = list_of(sh, b"FUNCNAME");
+    let lines = list_of(sh, b"BASH_LINENO");
+    let sources = list_of(sh, b"BASH_SOURCE");
+    if funcs.is_empty() {
+        return Ok(1);
+    }
+    let file = |i: usize| -> Vec<u8> {
+        match sources.get(i) {
+            Some(s) if !s.is_empty() => s.clone(),
+            _ => b"NULL".to_vec(),
+        }
+    };
+    let line = |i: usize| lines.get(i).cloned().unwrap_or_else(|| b"0".to_vec());
+    let mut buf = Vec::new();
+    match a.get(1) {
+        None => {
+            buf.extend_from_slice(&line(0));
+            buf.push(b' ');
+            buf.extend_from_slice(&file(1));
+        }
+        Some(n) => {
+            let Some(n) = std::str::from_utf8(n)
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+            else {
+                sh.error(format!("caller: {}: invalid number", lossy(n)));
+                crate::builtins::usage("caller: usage: caller [expr]");
+                return Ok(2);
+            };
+            let Some(f) = funcs.get(n + 1) else {
+                return Ok(1);
+            };
+            buf.extend_from_slice(&line(n));
+            buf.push(b' ');
+            buf.extend_from_slice(f);
+            buf.push(b' ');
+            // As bash: with no file (`-c`), `$0`.
+            match sources.get(n + 1) {
+                Some(s) if !s.is_empty() => buf.extend_from_slice(s),
+                _ => buf.extend_from_slice(&sh.arg0),
+            }
+        }
+    }
+    buf.push(b'\n');
+    Ok(out(&buf))
 }
 
 /// `logout [n]`
