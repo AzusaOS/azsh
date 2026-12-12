@@ -112,6 +112,25 @@ pub fn arith_part_into(out: &mut String, w: &Word) {
     out.push_str("))");
 }
 
+/// The text of an and-or list as `jobs` shows it: bash's layout, where
+/// compound commands take several lines.
+pub fn job_and_or(ao: &AndOr) -> String {
+    let mut pr = Layout::default();
+    let n = and_or_node(ao);
+    pr.node(Some(&n));
+    pr.pdh("");
+    pr.out
+}
+
+/// The text of a command as `jobs` shows it (see [`job_and_or`]).
+pub fn job_command(c: &Command) -> String {
+    let mut pr = Layout::default();
+    let n = Node::new(Kind::Cmd(c));
+    pr.node(Some(&n));
+    pr.pdh("");
+    pr.out
+}
+
 /// A function as `declare -f` prints it, with a final newline.
 pub fn function(name: &[u8], body: &Command) -> String {
     function_in(name, body, false)
