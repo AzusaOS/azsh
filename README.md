@@ -110,7 +110,7 @@ Bash's own test suite runs too: `tools/bash-suite.sh TESTS_DIR DIFF_DIR`,
 given the `tests/` dir of an extracted bash-5.3 tarball, runs each
 `run-*` script with `THIS_SH` set to azsh (in a `bwrap` sandbox when
 available), prints a pass/fail table and saves the diffs against the
-`.right` files. Currently 24 of the 75 tests that pass under bash 5.3 on
+`.right` files. Currently 28 of the 75 tests that pass under bash 5.3 on
 the reference machine pass under azsh (11 more fail under bash itself
 there: no tty, no bash build tree); most failures are a few lines of a
 long test. Known deliberate differences: `--help` text, `~/.azsh_logout`
