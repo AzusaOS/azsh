@@ -159,7 +159,7 @@ pub fn decode(sh: &Shell, raw: &[u8]) -> Vec<u8> {
                     protect(&shown, &mut out);
                 }
             }
-            b'j' => protect(sh.jobs.len().to_string().as_bytes(), &mut out),
+            b'j' => protect(sh.jobs.jobs.len().to_string().as_bytes(), &mut out),
             b'l' => protect(&tty_name(), &mut out),
             b'!' => {
                 let h = &sh.edit.history;
