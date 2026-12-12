@@ -68,6 +68,18 @@ pub fn decode(sh: &Shell, raw: &[u8]) -> Vec<u8> {
             i += 1;
             continue;
         }
+        if c == b'!' && sh.opts.posix {
+            // POSIX: `!` is the history number, `!!` a `!`.
+            if raw.get(i + 1) == Some(&b'!') {
+                out.push(b'!');
+                i += 2;
+            } else {
+                let h = &sh.edit.history;
+                protect((h.base + h.entries.len()).to_string().as_bytes(), &mut out);
+                i += 1;
+            }
+            continue;
+        }
         if c != b'\\' {
             out.push(c);
             i += 1;
@@ -98,8 +110,10 @@ pub fn decode(sh: &Shell, raw: &[u8]) -> Vec<u8> {
                 let base = base.strip_prefix(b"-").unwrap_or(base).to_vec();
                 protect(&base, &mut out)
             }
+            // The bash version azsh is compatible with, as `$BASH_VERSION`.
             b'v' | b'V' => {
-                let v = crate::VERSION;
+                let v = crate::params::BASH_COMPAT_VERSION;
+                let v = v.split('(').next().unwrap_or(v);
                 let v = if e == b'v' {
                     v.rsplit_once('.').map_or(v, |x| x.0)
                 } else {

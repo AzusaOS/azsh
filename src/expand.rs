@@ -1282,6 +1282,10 @@ fn replace(
             out.extend_from_slice(&v[e..]);
         }
         ReplaceMode::First | ReplaceMode::All => {
+            // An empty value is replaced when the pattern matches it.
+            if v.is_empty() && p.find(v, true, false, false).is_some() {
+                render(&mut out, b"");
+            }
             let mut pos = 0;
             while pos < v.len() {
                 let Some((s, e)) = p.find(&v[pos..], true, false, false) else {

@@ -205,7 +205,7 @@ fn login_shell(uid: u32) -> Option<Vec<u8>> {
 }
 
 /// The version of bash azsh presents itself as.
-pub const BASH_COMPAT_VERSION: &str = "5.2.0(1)-release";
+pub const BASH_COMPAT_VERSION: &str = "5.3.0(1)-release";
 
 /// Arithmetic that only reads (a nameref's subscript, evaluated where
 /// nothing may be assigned).
@@ -589,7 +589,7 @@ impl Shell {
         set(self, b"BASH", &bash);
         let _ = self.vars.set_array(
             b"BASH_VERSINFO",
-            ["5", "2", "0", "1", "release", machtype.as_str()]
+            ["5", "3", "0", "1", "release", machtype.as_str()]
                 .iter()
                 .map(|s| s.as_bytes().to_vec())
                 .collect(),
