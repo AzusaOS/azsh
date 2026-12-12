@@ -58,3 +58,6 @@ echo "$dir $base $stem $ext"
 # substring replacement with patterns and anchors
 x="aaa-bbb-aaa"
 echo "${x/a*-/X} ${x//a/} ${x//[ab]/.} ${x/#a/^} ${x/%a/$}"
+# [[ ]] integer comparisons take arithmetic expressions
+n=3; [[ n*2 -eq 6 && x -eq 0 && " 4 " -ge 4 ]] && echo "arith operands"
+[[ 1+ -gt 0 ]]; echo "bad expression: $?"

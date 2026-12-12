@@ -405,6 +405,26 @@ impl C<'_> {
                             Ok(if op == b"!=" { !m } else { m })
                         }
                         b"=~" => regex_match(sh, &lhs, rhs),
+                        // Operands of the integer comparisons are
+                        // arithmetic expressions in `[[ ]]`.
+                        b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
+                            let r = sh.expand_string(rhs)?;
+                            let num = |sh: &mut Shell, t: &[u8]| {
+                                sh.arith(t).map_err(|e| {
+                                    sh.error(format!("[[: {}: {e}", lossy(t)));
+                                    Flow::Error(1)
+                                })
+                            };
+                            let (a, b) = (num(sh, &lhs)?, num(sh, &r)?);
+                            Ok(match op.as_slice() {
+                                b"-eq" => a == b,
+                                b"-ne" => a != b,
+                                b"-lt" => a < b,
+                                b"-le" => a <= b,
+                                b"-gt" => a > b,
+                                _ => a >= b,
+                            })
+                        }
                         _ => {
                             let r = sh.expand_string(rhs)?;
                             binary(&lhs, &op, &r).map_err(|e| syntax(sh, &e))

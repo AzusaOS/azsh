@@ -22,4 +22,7 @@ SHOUT quiet
 /USR/LOCAL/LIB/LIBFOO.SO.1.2.3
 /a/b c.txt c txt
 Xaaa -bbb- ...-...-... ^aa-bbb-aaa aaa-bbb-aa$
+arith operands
+strings.sh: line 63: [[: 1+: arithmetic syntax error: operand expected (error token is "+")
+bad expression: 1
 [exit 0]
