@@ -270,6 +270,40 @@ pub enum Compound {
     Cond(Vec<CondToken>),
     /// `(( expression ))`
     Arith(Word),
+    /// `for (( init; cond; step )); do body; done` (each part may be empty)
+    ArithFor {
+        /// The initialization.
+        init: Word,
+        /// The condition: an empty one is true.
+        cond: Word,
+        /// The step.
+        step: Word,
+        /// The body.
+        body: Program,
+    },
+    /// `select name [in words]; do body; done`
+    Select {
+        /// The variable.
+        var: Vec<u8>,
+        /// The words, `None` for `"$@"`.
+        words: Option<Vec<Word>>,
+        /// The body.
+        body: Program,
+    },
+    /// `time [-p] pipeline`
+    Time {
+        /// `-p`: the POSIX output format.
+        posix: bool,
+        /// The pipeline timed; `None` for a bare `time`.
+        pipeline: Option<Box<Pipeline>>,
+    },
+    /// `coproc [NAME] command`
+    Coproc {
+        /// The name (`COPROC` when not given).
+        name: Vec<u8>,
+        /// The command run as a coprocess.
+        body: Box<Command>,
+    },
 }
 
 /// One arm of a `case`.

@@ -508,6 +508,9 @@ impl Shell {
         if resolved == b"PATH" {
             self.resolver.clear();
         }
+        if self.opts.allexport {
+            self.vars.export(&resolved, true);
+        }
         Ok(())
     }
 

@@ -56,7 +56,7 @@ impl Default for EditState {
             comp: complete::CompState::default(),
             history_on: false,
             hist_expand: false,
-            editing: true,
+            editing: false,
             command_number: 1,
             eof_count: 0,
         }
@@ -98,6 +98,8 @@ fn os(p: &[u8]) -> &std::ffi::OsStr {
 /// Turns history on for an interactive shell: sets `HISTFILE`,
 /// `HISTSIZE` and `HISTFILESIZE` defaults and reads the history file.
 pub fn start(sh: &mut Shell) {
+    // `set -o emacs`: on in interactive shells.
+    sh.edit.editing = true;
     sh.edit.history_on = true;
     sh.edit.hist_expand = true;
     if sh.vars.var(b"HISTFILE").is_none()

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use crate::applets;
 use crate::ast::*;
 use crate::builtins;
-use crate::parser::{ParseError, Parser};
+use crate::parser::{ParseError, Reader};
 use crate::path::{self, Resolver};
 use crate::sys;
 use crate::vars::Vars;
@@ -58,6 +58,34 @@ pub struct Options {
     /// `shopt huponexit`: an interactive shell sends `SIGHUP` to its jobs
     /// when it exits.
     pub huponexit: bool,
+    /// `-v`
+    pub verbose: bool,
+    /// `-a`
+    pub allexport: bool,
+    /// `-b`
+    pub notify: bool,
+    /// `-h`
+    pub hashall: bool,
+    /// `-k`
+    pub keyword: bool,
+    /// `-p`
+    pub privileged: bool,
+    /// `-t`
+    pub onecmd: bool,
+    /// `-B` (stored: brace expansion is done elsewhere)
+    pub braceexpand: bool,
+    /// `-P`
+    pub physical: bool,
+    /// `-o vi`
+    pub vi: bool,
+    /// `-o ignoreeof`
+    pub ignoreeof: bool,
+    /// `-o posix`
+    pub posix: bool,
+    /// `-o interactive-comments`
+    pub interactive_comments: bool,
+    /// `-o nolog` (ignored, as in bash)
+    pub nolog: bool,
 }
 
 /// A running shell.
@@ -122,6 +150,8 @@ pub struct Shell {
     pub edit: crate::edit::EditState,
     /// State of the special variables (`$RANDOM`, `$LINENO`...).
     pub specials: crate::params::Specials,
+    /// The state of aliases, the directory stack, `enable`, `getopts`...
+    pub misc: crate::builtins_misc::MiscState,
 }
 
 /// Bytes of a value, for messages.
@@ -172,7 +202,12 @@ impl Shell {
             status: 0,
             last_bg: None,
             pid,
-            opts: Options::default(),
+            opts: Options {
+                hashall: true,
+                braceexpand: true,
+                interactive_comments: true,
+                ..Options::default()
+            },
             resolver,
             jobs: Default::default(),
             traps: crate::trap::Traps::new(),
@@ -193,6 +228,7 @@ impl Shell {
             procsubs: Vec::new(),
             edit: crate::edit::EditState::default(),
             specials: Default::default(),
+            misc: Default::default(),
         };
         sh.init_vars();
         sh
@@ -219,10 +255,13 @@ impl Shell {
     /// Runs all of `src`, one complete command at a time. Returns the
     /// status, or the flow that stopped it (`exit`, `return`).
     pub fn run_source(&mut self, src: &[u8]) -> Exec {
-        let mut parser = Parser::new(src);
+        let mut parser = Reader::new(src);
         loop {
-            match parser.next_command() {
+            match parser.next_command(self.alias_table()) {
                 Ok(Some(prog)) => {
+                    if self.opts.verbose {
+                        let _ = sys::write_all(2, parser.last_text());
+                    }
                     if self.opts.noexec {
                         continue;
                     }
@@ -230,7 +269,7 @@ impl Shell {
                 }
                 Ok(None) => return Ok(self.status),
                 Err(e) => {
-                    self.syntax_error(&e);
+                    self.syntax_error_in(&e, &parser);
                     self.status = 2;
                     if !self.opts.interactive {
                         return Err(Flow::Exit(2));
@@ -241,11 +280,37 @@ impl Shell {
         }
     }
 
+    /// The aliases to expand, when they are.
+    pub fn alias_table(&self) -> Option<&crate::parser::Aliases> {
+        self.shopt.expand_aliases.then_some(&self.misc.aliases)
+    }
+
     fn syntax_error(&self, e: &ParseError) {
+        let where_ = if self.misc.command_string {
+            "-c".into()
+        } else {
+            lossy(&self.arg0)
+        };
         if self.opts.interactive {
             self.error(&e.msg);
+        } else if self.misc.command_string {
+            self.error(format!("{where_}: {e}"));
         } else {
-            self.error(format!("{}: {}", lossy(&self.arg0), e));
+            let _ = sys::write_all(2, format!("{where_}: {e}\n").as_bytes());
+        }
+    }
+
+    /// Reports a syntax error, with the line it is on as bash does.
+    fn syntax_error_in(&self, e: &ParseError, reader: &Reader) {
+        self.syntax_error(e);
+        if e.msg.contains("near unexpected token") && !self.opts.interactive {
+            let text = lossy(reader.line_text(e.line)).into_owned();
+            let quoted = ParseError {
+                msg: format!("`{text}'"),
+                incomplete: false,
+                line: e.line,
+            };
+            self.syntax_error(&quoted);
         }
     }
 
@@ -277,12 +342,15 @@ impl Shell {
                 }
                 break;
             }
-            let mut parser = Parser::new(&buf).starting_at_line(first_line);
+            let mut parser = Reader::new(&buf).starting_at_line(first_line);
             let mut need_more = false;
             let consumed = loop {
                 let start = parser.offset();
-                match parser.next_command() {
+                match parser.next_command(self.alias_table()) {
                     Ok(Some(prog)) => {
+                        if self.opts.verbose {
+                            let _ = sys::write_all(2, parser.last_text());
+                        }
                         if self.opts.noexec {
                             continue;
                         }
@@ -299,7 +367,7 @@ impl Shell {
                         break start;
                     }
                     Err(e) => {
-                        self.syntax_error(&e);
+                        self.syntax_error_in(&e, &parser);
                         self.status = 2;
                         if !self.opts.interactive {
                             return self.finish(2);
@@ -487,7 +555,7 @@ impl Shell {
 
     /// Registers a job started in the background: `$!`, and `[1] pid` in
     /// an interactive shell.
-    fn add_background(&mut self, job: crate::jobs::Job) {
+    pub(crate) fn add_background(&mut self, job: crate::jobs::Job) {
         let last = job.procs.last().map_or(0, |p| p.pid);
         self.last_bg = Some(last);
         let id = self.jobs.add(job);
@@ -841,7 +909,132 @@ impl Shell {
                     }
                 }
             }
+            Compound::ArithFor {
+                init,
+                cond,
+                step,
+                body,
+            } => self.run_arith_for(init, cond, step, body),
+            Compound::Select { var, words, body } => {
+                let items = match words {
+                    Some(ws) => self.expand_words(ws)?,
+                    None => self.positional.clone(),
+                };
+                self.run_select(var, &items, body)
+            }
+            Compound::Time { posix, pipeline } => {
+                crate::builtins_misc::time_pipeline(self, *posix, pipeline.as_deref())
+            }
+            Compound::Coproc { name, body } => crate::builtins_misc::coproc(self, name, body),
         }
+    }
+
+    /// Runs a pipeline: for `time`.
+    pub fn run_pipeline_pub(&mut self, pl: &Pipeline) -> Exec {
+        self.run_pipeline(pl)
+    }
+
+    /// Evaluates an arithmetic word of `for ((...))`; an empty one is 1.
+    fn arith_word(&mut self, w: &Word) -> Result<i64, Flow> {
+        let text = self.expand_string(w)?;
+        if text.trim_ascii().is_empty() {
+            return Ok(1);
+        }
+        self.arith(&text).map_err(|e| {
+            self.error(format!("((: {}: {e}", lossy(text.trim_ascii())));
+            Flow::Error(1)
+        })
+    }
+
+    /// Runs one pass of a loop body: `Ok(None)` to go on, `Ok(Some(r))`
+    /// to leave the loop with `r`.
+    fn loop_body(&mut self, body: &Program, status: &mut i32) -> Option<Exec> {
+        match self.run_program(body) {
+            Ok(s) => {
+                *status = s;
+                None
+            }
+            Err(Flow::Break(n)) => Some(if n > 1 {
+                Err(Flow::Break(n - 1))
+            } else {
+                Ok(*status)
+            }),
+            Err(Flow::Continue(n)) if n > 1 => Some(Err(Flow::Continue(n - 1))),
+            Err(Flow::Continue(_)) => None,
+            Err(f) => Some(Err(f)),
+        }
+    }
+
+    fn run_arith_for(&mut self, init: &Word, cond: &Word, step: &Word, body: &Program) -> Exec {
+        if let Err(f) = self.arith_word(init) {
+            return flow_status(f);
+        }
+        let mut status = 0;
+        self.loop_depth += 1;
+        let r = loop {
+            match self.arith_word(cond) {
+                Ok(0) => break Ok(status),
+                Ok(_) => {}
+                Err(f) => break flow_status(f),
+            }
+            if let Some(r) = self.loop_body(body, &mut status) {
+                break r;
+            }
+            if let Err(f) = self.arith_word(step) {
+                break flow_status(f);
+            }
+        };
+        self.loop_depth -= 1;
+        r
+    }
+
+    fn run_select(&mut self, var: &[u8], items: &[Vec<u8>], body: &Program) -> Exec {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut status = 0;
+        let mut show_menu = true;
+        self.loop_depth += 1;
+        let r = loop {
+            if show_menu {
+                let cols = self
+                    .vars
+                    .get(b"COLUMNS")
+                    .and_then(|c| std::str::from_utf8(c).ok()?.parse::<usize>().ok())
+                    .unwrap_or(80);
+                let menu = crate::builtins_misc::select_menu(items, cols);
+                let _ = sys::write_all(2, &menu);
+                show_menu = false;
+            }
+            let ps3 = self.vars.get(b"PS3").unwrap_or(b"#? ").to_vec();
+            let _ = sys::write_all(2, &ps3);
+            let st = match builtins::read(self, &[b"read".to_vec()]) {
+                Ok(s) => s,
+                Err(f) => break Err(f),
+            };
+            if st != 0 {
+                let _ = sys::write_all(1, b"\n");
+                break Ok(1);
+            }
+            let reply = self.vars.get(b"REPLY").unwrap_or_default().to_vec();
+            if reply.is_empty() {
+                show_menu = true;
+                continue;
+            }
+            let choice = std::str::from_utf8(&reply)
+                .ok()
+                .and_then(|r| r.trim_ascii().parse::<usize>().ok())
+                .filter(|n| (1..=items.len()).contains(n))
+                .map_or_else(Vec::new, |n| items[n - 1].clone());
+            if let Err(f) = self.set_var(var, choice) {
+                break Err(f);
+            }
+            if let Some(r) = self.loop_body(body, &mut status) {
+                break r;
+            }
+        };
+        self.loop_depth -= 1;
+        r
     }
 
     /// Runs a simple command. `last`: in a subshell that ends after it,
@@ -899,7 +1092,7 @@ impl Shell {
         if name == b"exec" {
             return self.run_exec(cmd, &assigns, &argv[1..]);
         }
-        if let Some(b) = builtins::special(name) {
+        if let Some(b) = builtins::special_enabled(self, name) {
             // Assignments before a special builtin stay.
             for (k, v) in &assigns {
                 self.set_var(k, v.clone())?;
@@ -912,7 +1105,7 @@ impl Shell {
             self.pop_temp_assigns(saved);
             return r;
         }
-        if let Some(b) = builtins::regular(name) {
+        if let Some(b) = builtins::regular_enabled(self, name) {
             let saved = self.push_temp_assigns(&assigns);
             let r = self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
             self.pop_temp_assigns(saved);
@@ -1244,7 +1437,8 @@ impl Shell {
         let src = match std::fs::read(std::ffi::OsStr::from_bytes_compat(path)) {
             Ok(s) => s,
             Err(e) => {
-                self.error(format!("{}: {e}", lossy(path)));
+                let e = sys::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0));
+                self.error(format!("{}: {}", lossy(path), sys::strerror(e)));
                 return Ok(1);
             }
         };

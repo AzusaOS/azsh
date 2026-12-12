@@ -41,7 +41,17 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
         b"cd" => cd,
         b"pwd" => pwd,
         b"echo" => echo,
-        b"printf" => printf,
+        b"printf" => crate::printf::printf,
+        b"alias" => crate::builtins_misc::alias,
+        b"unalias" => crate::builtins_misc::unalias,
+        b"getopts" => crate::builtins_misc::getopts,
+        b"pushd" => crate::builtins_misc::pushd,
+        b"popd" => crate::builtins_misc::popd,
+        b"dirs" => crate::builtins_misc::dirs,
+        b"help" => crate::builtins_misc::help,
+        b"enable" => crate::builtins_misc::enable,
+        b"caller" => crate::builtins_misc::caller,
+        b"logout" => crate::builtins_misc::logout,
         b"test" => |sh, a| Ok(crate::test::test(sh, &a[1..])),
         b"[" => bracket,
         b"type" => type_,
@@ -76,59 +86,82 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
 
 /// Names of every builtin, for `type` and completion.
 pub const NAMES: &[&str] = &[
-    ":",
     ".",
+    ":",
     "[",
+    "alias",
+    "bg",
     "break",
     "builtin",
+    "caller",
     "cd",
     "command",
+    "compgen",
+    "complete",
+    "compopt",
     "continue",
+    "declare",
+    "dirs",
+    "disown",
     "echo",
+    "enable",
     "eval",
     "exec",
     "exit",
     "export",
     "false",
+    "fc",
+    "fg",
+    "getopts",
     "hash",
+    "help",
+    "history",
+    "jobs",
+    "kill",
+    "let",
     "local",
+    "logout",
+    "mapfile",
+    "popd",
     "printf",
+    "pushd",
     "pwd",
     "read",
+    "readarray",
     "readonly",
     "return",
     "set",
     "shift",
     "shopt",
     "source",
+    "suspend",
     "test",
+    "times",
     "trap",
     "true",
     "type",
+    "typeset",
+    "ulimit",
     "umask",
+    "unalias",
     "unset",
     "wait",
-    "jobs",
-    "fg",
-    "bg",
-    "disown",
-    "suspend",
-    "kill",
-    "ulimit",
-    "times",
-    // Interactive use (builtins_interactive.rs).
-    "compgen",
-    "complete",
-    "compopt",
-    "fc",
-    "history",
-    // Variables (builtins_vars.rs).
-    "declare",
-    "let",
-    "mapfile",
-    "readarray",
-    "typeset",
 ];
+
+/// The special builtin `name`, unless `enable -n` turned it off.
+pub fn special_enabled(sh: &Shell, name: &[u8]) -> Option<Builtin> {
+    special(name).filter(|_| !sh.misc.disabled.contains(name))
+}
+
+/// The regular builtin `name`, unless `enable -n` turned it off.
+pub fn regular_enabled(sh: &Shell, name: &[u8]) -> Option<Builtin> {
+    regular(name).filter(|_| !sh.misc.disabled.contains(name))
+}
+
+/// Writes a usage line to standard error, as bash does (no prefix).
+pub fn usage(s: &str) {
+    let _ = sys::write_all(2, format!("{s}\n").as_bytes());
+}
 
 fn out(s: &[u8]) -> i32 {
     match sys::write_all(1, s) {
@@ -158,9 +191,19 @@ fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         return Ok(1);
     }
     let status = sh.status;
+    let a = if a.get(1).is_some_and(|x| x == b"--") {
+        &a[1..]
+    } else {
+        a
+    };
+    if a.len() > 2 {
+        sh.error("exit: too many arguments");
+        return Err(Flow::Exit(1));
+    }
     let n = match num_arg(sh, "exit", a.get(1), status as i64) {
         Ok(n) => n,
-        Err(_) => return Err(Flow::Exit(2)),
+        // As bash 5.3: the error does not exit.
+        Err(_) => return Ok(2),
     };
     Err(Flow::Exit((n & 0xff) as i32))
 }
@@ -204,11 +247,16 @@ fn eval(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 }
 
 fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let a = if a.get(1).is_some_and(|x| x == b"--") {
+        &a[1..]
+    } else {
+        a
+    };
     let Some(file) = a.get(1) else {
         sh.error(".: filename argument required");
         return Ok(2);
     };
-    let path = if file.contains(&b'/') {
+    let path = if file.contains(&b'/') || !sh.shopt.sourcepath {
         file.clone()
     } else {
         let p = sh.vars.get(b"PATH").unwrap_or_default().to_vec();
@@ -229,6 +277,7 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             });
         found.unwrap_or_else(|| file.clone())
     };
+
     let args = (a.len() > 2).then(|| a[2..].to_vec());
     sh.source_file(&path, args)
 }
@@ -242,43 +291,239 @@ fn shift(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     Ok(0)
 }
 
-fn set_option(sh: &mut Shell, c: u8, on: bool) -> bool {
-    let o = &mut sh.opts;
-    match c {
-        b'e' => o.errexit = on,
-        b'u' => o.nounset = on,
-        b'x' => o.xtrace = on,
-        b'f' => o.noglob = on,
-        b'C' => o.noclobber = on,
-        b'n' => o.noexec = on,
-        b'E' => o.errtrace = on,
-        b'T' => o.functrace = on,
-        b'm' => {
-            sh.set_monitor(on);
+/// A `set -o` option: name, flag letter (or 0), how to read and set it.
+type ShellOption = (&'static str, u8, fn(&Shell) -> bool, fn(&mut Shell, bool));
+
+const LONG_OPTIONS: &[ShellOption] = &[
+    (
+        "allexport",
+        b'a',
+        |s| s.opts.allexport,
+        |s, on| s.opts.allexport = on,
+    ),
+    (
+        "braceexpand",
+        b'B',
+        |s| s.opts.braceexpand,
+        |s, on| s.opts.braceexpand = on,
+    ),
+    (
+        "emacs",
+        0,
+        |s| s.edit.editing && !s.opts.vi,
+        |s, on| {
+            s.edit.editing = on;
+            if on {
+                s.opts.vi = false;
+            }
+        },
+    ),
+    (
+        "errexit",
+        b'e',
+        |s| s.opts.errexit,
+        |s, on| s.opts.errexit = on,
+    ),
+    (
+        "errtrace",
+        b'E',
+        |s| s.opts.errtrace,
+        |s, on| s.opts.errtrace = on,
+    ),
+    (
+        "functrace",
+        b'T',
+        |s| s.opts.functrace,
+        |s, on| s.opts.functrace = on,
+    ),
+    (
+        "hashall",
+        b'h',
+        |s| s.opts.hashall,
+        |s, on| s.opts.hashall = on,
+    ),
+    (
+        "histexpand",
+        b'H',
+        |s| s.edit.hist_expand,
+        |s, on| s.edit.hist_expand = on,
+    ),
+    (
+        "history",
+        0,
+        |s| s.edit.history_on,
+        |s, on| s.edit.history_on = on,
+    ),
+    (
+        "ignoreeof",
+        0,
+        |s| s.opts.ignoreeof,
+        |s, on| s.opts.ignoreeof = on,
+    ),
+    (
+        "interactive-comments",
+        0,
+        |s| s.opts.interactive_comments,
+        |s, on| s.opts.interactive_comments = on,
+    ),
+    (
+        "keyword",
+        b'k',
+        |s| s.opts.keyword,
+        |s, on| s.opts.keyword = on,
+    ),
+    (
+        "monitor",
+        b'm',
+        |s| s.opts.monitor,
+        |s, on| {
+            s.set_monitor(on);
+        },
+    ),
+    (
+        "noclobber",
+        b'C',
+        |s| s.opts.noclobber,
+        |s, on| s.opts.noclobber = on,
+    ),
+    (
+        "noexec",
+        b'n',
+        |s| s.opts.noexec,
+        |s, on| s.opts.noexec = on,
+    ),
+    (
+        "noglob",
+        b'f',
+        |s| s.opts.noglob,
+        |s, on| s.opts.noglob = on,
+    ),
+    ("nolog", 0, |s| s.opts.nolog, |s, on| s.opts.nolog = on),
+    (
+        "notify",
+        b'b',
+        |s| s.opts.notify,
+        |s, on| s.opts.notify = on,
+    ),
+    (
+        "nounset",
+        b'u',
+        |s| s.opts.nounset,
+        |s, on| s.opts.nounset = on,
+    ),
+    (
+        "onecmd",
+        b't',
+        |s| s.opts.onecmd,
+        |s, on| s.opts.onecmd = on,
+    ),
+    (
+        "physical",
+        b'P',
+        |s| s.opts.physical,
+        |s, on| s.opts.physical = on,
+    ),
+    (
+        "pipefail",
+        0,
+        |s| s.opts.pipefail,
+        |s, on| s.opts.pipefail = on,
+    ),
+    ("posix", 0, |s| s.opts.posix, |s, on| s.opts.posix = on),
+    (
+        "privileged",
+        b'p',
+        |s| s.opts.privileged,
+        |s, on| s.opts.privileged = on,
+    ),
+    (
+        "verbose",
+        b'v',
+        |s| s.opts.verbose,
+        |s, on| s.opts.verbose = on,
+    ),
+    (
+        "vi",
+        0,
+        |s| s.edit.editing && s.opts.vi,
+        |s, on| {
+            s.opts.vi = on;
+            s.edit.editing = on;
+        },
+    ),
+    (
+        "xtrace",
+        b'x',
+        |s| s.opts.xtrace,
+        |s, on| s.opts.xtrace = on,
+    ),
+];
+
+/// The value of `$-`.
+pub fn dash_flags(sh: &Shell) -> Vec<u8> {
+    let mut s = Vec::new();
+    for c in b"abefhikmnptuvxBCEHPT" {
+        let on = if *c == b'i' {
+            sh.opts.interactive
+        } else {
+            LONG_OPTIONS
+                .iter()
+                .find(|(_, f, _, _)| f == c)
+                .is_some_and(|(_, _, get, _)| get(sh))
+        };
+        if on {
+            s.push(*c);
         }
-        _ => return false,
     }
-    true
+    if sh.misc.command_string {
+        s.push(b'c');
+    }
+    s
+}
+
+fn set_option(sh: &mut Shell, c: u8, on: bool) -> bool {
+    match LONG_OPTIONS.iter().find(|(_, f, _, _)| *f == c) {
+        Some((_, _, _, set)) => {
+            set(sh, on);
+            true
+        }
+        None => false,
+    }
 }
 
 fn set_long_option(sh: &mut Shell, name: &[u8], on: bool) -> bool {
-    let c = match name {
-        b"errexit" => b'e',
-        b"nounset" => b'u',
-        b"xtrace" => b'x',
-        b"noglob" => b'f',
-        b"noclobber" => b'C',
-        b"noexec" => b'n',
-        b"monitor" => b'm',
-        b"errtrace" => b'E',
-        b"functrace" => b'T',
-        b"pipefail" => {
-            sh.opts.pipefail = on;
-            return true;
+    match LONG_OPTIONS
+        .iter()
+        .find(|(n, _, _, _)| n.as_bytes() == name)
+    {
+        Some((_, _, _, set)) => {
+            set(sh, on);
+            true
         }
-        _ => return false,
-    };
-    set_option(sh, c, on)
+        None => false,
+    }
+}
+
+/// Whether the `set -o` option `name` is on (for `test -o`).
+pub fn option_is_set(sh: &Shell, name: &[u8]) -> bool {
+    LONG_OPTIONS
+        .iter()
+        .find(|(n, _, _, _)| n.as_bytes() == name)
+        .is_some_and(|(_, _, get, _)| get(sh))
+}
+
+/// `set -o` (`plus`: `set +o`) output.
+fn list_options(sh: &Shell, plus: bool) -> Vec<u8> {
+    let mut buf = String::new();
+    for (n, _, get, _) in LONG_OPTIONS {
+        let v = get(sh);
+        if plus {
+            buf.push_str(&format!("set {}o {n}\n", if v { '-' } else { '+' }));
+        } else {
+            buf.push_str(&format!("{n:<15}\t{}\n", if v { "on" } else { "off" }));
+        }
+    }
+    buf.into_bytes()
 }
 
 fn set(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
@@ -298,44 +543,42 @@ fn set(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             _ => break,
         };
         if arg.len() == 1 {
+            // `set -`: turn off -x and -v, and end the options.
+            if on {
+                sh.opts.xtrace = false;
+                sh.opts.verbose = false;
+            }
             i += 1;
             break;
         }
-        if &arg[1..] == b"o" {
-            i += 1;
-            match a.get(i) {
-                Some(name) => {
-                    if !set_long_option(sh, name, on) {
-                        sh.error(format!("set: {}: invalid option name", lossy(name)));
-                        return Ok(2);
+        for (k, &c) in arg[1..].iter().enumerate() {
+            if c == b'o' {
+                // `-o name` (the name is the next argument), or a listing.
+                if k + 2 != arg.len() {
+                    sh.error(format!(
+                        "set: -o: option name must come last in {}",
+                        lossy(arg)
+                    ));
+                }
+                match a.get(i + 1) {
+                    Some(name) => {
+                        i += 1;
+                        if !set_long_option(sh, name, on) {
+                            sh.error(format!("set: {}: invalid option name", lossy(name)));
+                            return Ok(2);
+                        }
                     }
+                    None => return Ok(out(&list_options(sh, !on))),
                 }
-                None => {
-                    let o = sh.opts;
-                    let mut buf = String::new();
-                    for (n, v) in [
-                        ("errexit", o.errexit),
-                        ("errtrace", o.errtrace),
-                        ("functrace", o.functrace),
-                        ("monitor", o.monitor),
-                        ("noclobber", o.noclobber),
-                        ("noexec", o.noexec),
-                        ("noglob", o.noglob),
-                        ("nounset", o.nounset),
-                        ("pipefail", o.pipefail),
-                        ("xtrace", o.xtrace),
-                    ] {
-                        buf.push_str(&format!("{n:<15} {}\n", if v { "on" } else { "off" }));
-                    }
-                    return Ok(out(buf.as_bytes()));
-                }
-            }
-        } else {
-            for &c in &arg[1..] {
-                if !set_option(sh, c, on) {
-                    sh.error(format!("set: -{}: invalid option", c as char));
-                    return Ok(2);
-                }
+            } else if !set_option(sh, c, on) {
+                sh.error(format!(
+                    "set: {}{}: invalid option",
+                    arg[0] as char, c as char
+                ));
+                crate::builtins::usage(
+                    "set: usage: set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]",
+                );
+                return Ok(2);
             }
         }
         i += 1;
@@ -346,11 +589,120 @@ fn set(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     Ok(0)
 }
 
+/// Makes `dir` absolute (against `$PWD`) and removes `.`, `..` and
+/// repeated slashes from it, without looking at the file system.
+fn logical_path(sh: &Shell, dir: &[u8]) -> Vec<u8> {
+    let mut full = if dir.starts_with(b"/") {
+        Vec::new()
+    } else {
+        let mut p = match sh.vars.get(b"PWD") {
+            Some(p) if p.starts_with(b"/") => p.to_vec(),
+            _ => sys::getcwd().unwrap_or_else(|_| b"/".to_vec()),
+        };
+        p.push(b'/');
+        p
+    };
+    full.extend_from_slice(dir);
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for c in full.split(|&b| b == b'/') {
+        match c {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    let mut out = Vec::new();
+    for p in &parts {
+        out.push(b'/');
+        out.extend_from_slice(p);
+    }
+    if out.is_empty() {
+        out.push(b'/');
+    }
+    // POSIX keeps a leading `//`.
+    if full.starts_with(b"//") && !full.starts_with(b"///") {
+        out.insert(0, b'/');
+    }
+    out
+}
+
+/// Changes the working directory to `dir` and updates `PWD` and
+/// `OLDPWD`; `physical` resolves symbolic links (`cd -P`). Prints the new
+/// directory when `print`.
+pub(crate) fn change_dir(sh: &mut Shell, dir: &[u8], physical: bool, print: bool) -> Exec {
+    change_dir_as(sh, "cd", dir, physical, print)
+}
+
+/// [`change_dir`], with errors reported as from the builtin `who`.
+pub(crate) fn change_dir_as(
+    sh: &mut Shell,
+    who: &str,
+    dir: &[u8],
+    physical: bool,
+    print: bool,
+) -> Exec {
+    let new_pwd = if physical {
+        if let Err(e) = sys::chdir(dir) {
+            sh.error(format!("{who}: {}: {}", lossy(dir), sys::strerror(e)));
+            return Ok(1);
+        }
+        sys::getcwd().unwrap_or_else(|_| dir.to_vec())
+    } else {
+        let canon = logical_path(sh, dir);
+        if sys::chdir(&canon).is_ok() {
+            canon
+        } else {
+            // As bash: try the name as given, and then take the real path.
+            if let Err(e) = sys::chdir(dir) {
+                sh.error(format!("{who}: {}: {}", lossy(dir), sys::strerror(e)));
+                return Ok(1);
+            }
+            sys::getcwd().unwrap_or_else(|_| dir.to_vec())
+        }
+    };
+    let old = sh.vars.get(b"PWD").map(<[u8]>::to_vec);
+    let _ = sh.set_var(b"OLDPWD", old.unwrap_or_default());
+    let _ = sh.set_var(b"PWD", new_pwd.clone());
+    if print {
+        let mut l = new_pwd;
+        l.push(b'\n');
+        out(&l);
+    }
+    Ok(0)
+}
+
 fn cd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let args: Vec<_> = a[1..]
-        .iter()
-        .filter(|x| !matches!(x.as_slice(), b"-L" | b"-P"))
-        .collect();
+    let mut physical = sh.opts.physical;
+    let mut i = 1;
+    while let Some(arg) = a.get(i) {
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        for &c in &arg[1..] {
+            match c {
+                b'L' => physical = false,
+                b'P' => physical = true,
+                b'e' | b'@' => {}
+                _ => {
+                    sh.error(format!("cd: -{}: invalid option", c as char));
+                    crate::builtins::usage("cd: usage: cd [-L|[-P [-e]]] [-@] [dir]");
+                    return Ok(2);
+                }
+            }
+        }
+        i += 1;
+    }
+    let args = &a[i..];
+    if args.len() > 1 {
+        sh.error("cd: too many arguments");
+        return Ok(2);
+    }
     let mut print = false;
     let target = match args.first() {
         None => match sh.vars.get(b"HOME") {
@@ -370,100 +722,94 @@ fn cd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 return Ok(1);
             }
         },
-        Some(d) => (*d).clone(),
+        Some(d) => d.clone(),
     };
-    if let Err(e) = sys::chdir(&target) {
-        sh.error(format!("cd: {}: {}", lossy(&target), sys::strerror(e)));
-        return Ok(1);
-    }
-    let old = sh.vars.get(b"PWD").map(<[u8]>::to_vec);
-    if let Some(o) = old {
-        let _ = sh.set_var(b"OLDPWD", o);
-    }
-    if let Ok(cwd) = sys::getcwd() {
-        let _ = sh.set_var(b"PWD", cwd.clone());
+    if target.is_empty() {
         if print {
-            let mut l = cwd;
-            l.push(b'\n');
-            out(&l);
+            out(b"\n");
+        }
+        return Ok(0);
+    }
+    let relative = !target.starts_with(b"/")
+        && !matches!(target.as_slice(), b"." | b"..")
+        && !target.starts_with(b"./")
+        && !target.starts_with(b"../");
+    if relative && let Some(cdpath) = sh.vars.get(b"CDPATH").map(<[u8]>::to_vec) {
+        for entry in cdpath.split(|&b| b == b':') {
+            let mut cand = if entry.is_empty() {
+                b".".to_vec()
+            } else {
+                entry.to_vec()
+            };
+            if !cand.ends_with(b"/") {
+                cand.push(b'/');
+            }
+            cand.extend_from_slice(&target);
+            if oscall::fs::metadata(&cand[..]).is_ok_and(|m| m.is_dir()) {
+                return change_dir(sh, &cand, physical, print || !entry.is_empty());
+            }
         }
     }
-    Ok(0)
+    change_dir(sh, &target, physical, print)
 }
 
-fn pwd(sh: &mut Shell, _: &[Vec<u8>]) -> Exec {
+fn pwd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let mut physical = sh.opts.physical;
+    for arg in &a[1..] {
+        match arg.as_slice() {
+            b"-L" => physical = false,
+            b"-P" => physical = true,
+            b"-LP" | b"-PL" => physical = arg.ends_with(b"P"),
+            b"--" => break,
+            o if o.starts_with(b"-") && o.len() > 1 => {
+                sh.error(format!("pwd: {}: invalid option", lossy(&o[..2])));
+                crate::builtins::usage("pwd: usage: pwd [-LP]");
+                return Ok(2);
+            }
+            _ => {}
+        }
+    }
+    if !physical
+        && let Some(p) = sh.vars.get(b"PWD")
+        && p.starts_with(b"/")
+        && same_file(p, b".")
+    {
+        let mut l = p.to_vec();
+        l.push(b'\n');
+        return Ok(out(&l));
+    }
     match sys::getcwd() {
         Ok(mut cwd) => {
             cwd.push(b'\n');
             Ok(out(&cwd))
         }
         Err(e) => {
-            sh.error(format!("pwd: {}", sys::strerror(e)));
+            sh.error(format!(
+                "pwd: error retrieving current directory: getcwd: cannot access parent directories: {}",
+                sys::strerror(e)
+            ));
             Ok(1)
         }
     }
 }
 
-/// Interprets the backslash escapes of `echo -e` and `printf %b`.
-/// Returns `false` when `\c` asked to stop all output.
-pub fn escapes(s: &[u8], out: &mut Vec<u8>) -> bool {
-    let mut i = 0;
-    while i < s.len() {
-        let c = s[i];
-        i += 1;
-        if c != b'\\' || i >= s.len() {
-            out.push(c);
-            continue;
-        }
-        let e = s[i];
-        i += 1;
-        match e {
-            b'n' => out.push(b'\n'),
-            b't' => out.push(b'\t'),
-            b'r' => out.push(b'\r'),
-            b'a' => out.push(7),
-            b'b' => out.push(8),
-            b'e' | b'E' => out.push(27),
-            b'f' => out.push(12),
-            b'v' => out.push(11),
-            b'\\' => out.push(b'\\'),
-            b'c' => return false,
-            b'0' => {
-                let mut v = 0u32;
-                let mut n = 0;
-                while n < 3 && i < s.len() && (b'0'..=b'7').contains(&s[i]) {
-                    v = v * 8 + u32::from(s[i] - b'0');
-                    i += 1;
-                    n += 1;
-                }
-                out.push(v as u8);
-            }
-            b'x' => {
-                let mut v = 0u32;
-                let mut n = 0;
-                while n < 2 && i < s.len() && s[i].is_ascii_hexdigit() {
-                    v = v * 16 + (s[i] as char).to_digit(16).unwrap_or(0);
-                    i += 1;
-                    n += 1;
-                }
-                if n == 0 {
-                    out.extend_from_slice(b"\\x");
-                } else {
-                    out.push(v as u8);
-                }
-            }
-            _ => {
-                out.push(b'\\');
-                out.push(e);
-            }
-        }
+/// Whether two paths name the same file.
+fn same_file(a: &[u8], b: &[u8]) -> bool {
+    match (oscall::fs::metadata(a), oscall::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.device() == y.device() && x.inode() == y.inode(),
+        _ => false,
     }
-    true
 }
 
-fn echo(_: &mut Shell, a: &[Vec<u8>]) -> Exec {
+/// Interprets the backslash escapes of `echo -e`.
+/// Returns `false` when `\c` asked to stop all output.
+pub fn escapes(s: &[u8], out: &mut Vec<u8>) -> bool {
+    crate::printf::expand_escapes(s, crate::printf::EscapeMode::Echo, out)
+}
+
+fn echo(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut newline = true;
-    let mut interpret = false;
+    let mut interpret = sh.shopt.xpg_echo;
     let mut i = 1;
     while let Some(arg) = a.get(i) {
         if arg.len() < 2
@@ -500,321 +846,556 @@ fn echo(_: &mut Shell, a: &[Vec<u8>]) -> Exec {
     Ok(out(&buf))
 }
 
-fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let Some(fmt) = a.get(1) else {
-        sh.error("printf: usage: printf format [arguments]");
-        return Ok(2);
-    };
-    let args = &a[2..];
-    let mut buf = Vec::new();
-    let mut ai = 0;
-    let mut status = 0;
-    loop {
-        let start_ai = ai;
-        let mut i = 0;
-        while i < fmt.len() {
-            let c = fmt[i];
-            if c == b'\\' {
-                let end = (i + 2).min(fmt.len());
-                let mut j = end;
-                // Octal and hex escapes take more bytes.
-                if fmt.get(i + 1) == Some(&b'0') || fmt.get(i + 1) == Some(&b'x') {
-                    while j < fmt.len() && j < i + 5 && fmt[j].is_ascii_hexdigit() {
-                        j += 1;
-                    }
-                }
-                if !escapes(&fmt[i..j], &mut buf) {
-                    return Ok(out(&buf));
-                }
-                i = j;
-                continue;
-            }
-            if c != b'%' {
-                buf.push(c);
-                i += 1;
-                continue;
-            }
-            i += 1;
-            if fmt.get(i) == Some(&b'%') {
-                buf.push(b'%');
-                i += 1;
-                continue;
-            }
-            let spec_start = i;
-            while i < fmt.len() && b"-+ #0".contains(&fmt[i]) {
-                i += 1;
-            }
-            while i < fmt.len() && (fmt[i].is_ascii_digit() || fmt[i] == b'.') {
-                i += 1;
-            }
-            let Some(&conv) = fmt.get(i) else {
-                buf.push(b'%');
-                buf.extend_from_slice(&fmt[spec_start..]);
-                break;
-            };
-            i += 1;
-            let flags_width = &fmt[spec_start..i - 1];
-            let arg = args.get(ai).map_or(&[][..], Vec::as_slice);
-            ai += 1;
-            let formatted = match conv {
-                b's' => arg.to_vec(),
-                b'b' => {
-                    let mut o = Vec::new();
-                    escapes(arg, &mut o);
-                    o
-                }
-                b'c' => arg.first().map(|c| vec![*c]).unwrap_or_default(),
-                b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
-                    let n = if arg.is_empty() {
-                        0
-                    } else if let Some(ch) =
-                        arg.strip_prefix(b"'").or_else(|| arg.strip_prefix(b"\""))
-                    {
-                        ch.first().copied().unwrap_or(0) as i64
-                    } else {
-                        match crate::arith::parse_number(arg.trim_ascii()) {
-                            Some(n) => n,
-                            None => {
-                                sh.error(format!("printf: {}: invalid number", lossy(arg)));
-                                status = 1;
-                                0
-                            }
-                        }
-                    };
-                    match conv {
-                        b'x' => format!("{n:x}"),
-                        b'X' => format!("{n:X}"),
-                        b'o' => format!("{n:o}"),
-                        _ => n.to_string(),
-                    }
-                    .into_bytes()
-                }
-                _ => {
-                    sh.error(format!(
-                        "printf: %{}: invalid format character",
-                        conv as char
-                    ));
-                    return Ok(1);
-                }
-            };
-            pad(&mut buf, &formatted, flags_width, conv);
-        }
-        if ai == start_ai || ai >= args.len() {
-            break;
-        }
-    }
-    let r = out(&buf);
-    Ok(if status != 0 { status } else { r })
-}
-
-/// Applies `-`, `0`, width and precision to a formatted value.
-fn pad(buf: &mut Vec<u8>, val: &[u8], spec: &[u8], conv: u8) {
-    let left = spec.contains(&b'-');
-    let zero = spec.first() == Some(&b'0')
-        || spec
-            .iter()
-            .take_while(|c| !c.is_ascii_digit() || **c == b'0')
-            .any(|c| *c == b'0');
-    let digits: Vec<u8> = spec
-        .iter()
-        .copied()
-        .filter(|c| c.is_ascii_digit() || *c == b'.')
-        .collect();
-    let (w, p) = match digits.iter().position(|&c| c == b'.') {
-        Some(d) => (&digits[..d], Some(&digits[d + 1..])),
-        None => (&digits[..], None),
-    };
-    let parse = |s: &[u8]| {
-        std::str::from_utf8(s)
-            .ok()
-            .and_then(|x| x.parse::<usize>().ok())
-    };
-    let width = parse(w.strip_prefix(b"0").unwrap_or(w)).unwrap_or(0);
-    let mut v = val.to_vec();
-    if let Some(p) = p
-        && matches!(conv, b's' | b'b')
-    {
-        v.truncate(parse(p).unwrap_or(0));
-    }
-    if v.len() >= width {
-        buf.extend_from_slice(&v);
-    } else if left {
-        buf.extend_from_slice(&v);
-        buf.resize(buf.len() + width - v.len(), b' ');
-    } else if zero && !matches!(conv, b's' | b'b' | b'c') {
-        let (sign, digits) = if v.first() == Some(&b'-') {
-            (&v[..1], &v[1..])
-        } else {
-            (&v[..0], &v[..])
-        };
-        buf.extend_from_slice(sign);
-        buf.resize(buf.len() + width - v.len(), b'0');
-        buf.extend_from_slice(digits);
-    } else {
-        buf.resize(buf.len() + width - v.len(), b' ');
-        buf.extend_from_slice(&v);
-    }
-}
-
 fn bracket(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if a.last().map(Vec::as_slice) != Some(b"]") {
         sh.error("[: missing `]'");
         return Ok(2);
     }
-    Ok(crate::test::test(sh, &a[1..a.len() - 1]))
+    Ok(crate::test::test_named(sh, "[", &a[1..a.len() - 1]))
 }
 
 /// What a command name is, for `type` and `command -v`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
+    Alias(Vec<u8>),
+    Keyword,
     Function,
     Special,
     Builtin,
     File(Vec<u8>),
     Applet,
-    Keyword,
 }
 
-fn classify(sh: &mut Shell, name: &[u8]) -> Option<Kind> {
-    const KEYWORDS: &[&[u8]] = &[
-        b"if",
-        b"then",
-        b"else",
-        b"elif",
-        b"fi",
-        b"case",
-        b"esac",
-        b"for",
-        b"while",
-        b"until",
-        b"do",
-        b"done",
-        b"function",
-        b"{",
-        b"}",
-        b"!",
-        b"[[",
-        b"]]",
-        b"in",
-    ];
-    if KEYWORDS.contains(&name) {
-        return Some(Kind::Keyword);
-    }
-    if special(name).is_some() || name == b"exec" {
-        return Some(Kind::Special);
-    }
-    if sh.funcs.contains_key(name) {
-        return Some(Kind::Function);
-    }
-    if regular(name).is_some() {
-        return Some(Kind::Builtin);
+const KEYWORDS: &[&[u8]] = &[
+    b"if",
+    b"then",
+    b"else",
+    b"elif",
+    b"fi",
+    b"case",
+    b"esac",
+    b"for",
+    b"select",
+    b"while",
+    b"until",
+    b"do",
+    b"done",
+    b"function",
+    b"time",
+    b"coproc",
+    b"{",
+    b"}",
+    b"!",
+    b"[[",
+    b"]]",
+    b"in",
+];
+
+/// Every meaning of `name`, in the order they are looked up. `all`: go
+/// on past the first, and list every file in `PATH`.
+fn classify_all(
+    sh: &mut Shell,
+    name: &[u8],
+    all: bool,
+    funcs: bool,
+    files_only: bool,
+) -> Vec<Kind> {
+    let mut found = Vec::new();
+    if !files_only {
+        if let Some(v) = sh.misc.aliases.get(name) {
+            found.push(Kind::Alias(v.clone()));
+        }
+        if KEYWORDS.contains(&name) {
+            found.push(Kind::Keyword);
+        }
+        if funcs && sh.funcs.contains_key(name) {
+            found.push(Kind::Function);
+        }
+        if special_enabled(sh, name).is_some() || name == b"exec" {
+            found.push(Kind::Special);
+        } else if regular_enabled(sh, name).is_some() {
+            found.push(Kind::Builtin);
+        }
+        if !all && !found.is_empty() {
+            found.truncate(1);
+            return found;
+        }
     }
     if name.contains(&b'/') {
-        return sys::is_executable(name).then(|| Kind::File(name.to_vec()));
+        if sys::is_executable(name) {
+            found.push(Kind::File(name.to_vec()));
+        }
+        return found;
     }
     let p = sh
         .vars
         .get(b"PATH")
         .unwrap_or(crate::path::DEFAULT_PATH)
         .to_vec();
-    if let Some(f) = sh.resolver.find(name, &p) {
-        return Some(Kind::File(f));
+    if all {
+        // Every match in PATH, not only the first.
+        for dir in p.split(|&b| b == b':') {
+            let one = if dir.is_empty() {
+                b".".to_vec()
+            } else {
+                dir.to_vec()
+            };
+            if let Some(f) = sh.resolver.search(name, &one)
+                && !found.contains(&Kind::File(f.clone()))
+            {
+                found.push(Kind::File(f));
+            }
+        }
+    } else if let Some(f) = sh
+        .resolver
+        .get(name)
+        .filter(|f| sys::is_executable(f))
+        .or_else(|| sh.resolver.search(name, &p))
+    {
+        found.push(Kind::File(f));
     }
-    applets::find(name).map(|_| Kind::Applet)
+    if found.is_empty() && applets::find(name).is_some() {
+        found.push(Kind::Applet);
+    }
+    if !all {
+        found.truncate(1);
+    }
+    found
+}
+
+fn classify(sh: &mut Shell, name: &[u8]) -> Option<Kind> {
+    classify_all(sh, name, false, true, false).pop()
 }
 
 fn type_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let (mut all, mut terse, mut path_only, mut force_path, mut no_funcs) =
+        (false, false, false, false, false);
+    let mut i = 1;
+    while let Some(arg) = a.get(i) {
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        for &c in &arg[1..] {
+            match c {
+                b'a' => all = true,
+                b't' => terse = true,
+                b'p' => path_only = true,
+                b'P' => force_path = true,
+                b'f' => no_funcs = true,
+                _ => {
+                    sh.error(format!("type: -{}: invalid option", c as char));
+                    crate::builtins::usage("type: usage: type [-afptP] name [name ...]");
+                    return Ok(2);
+                }
+            }
+        }
+        i += 1;
+    }
     let mut status = 0;
     let mut buf = Vec::new();
-    for name in a[1..].iter().filter(|x| !x.starts_with(b"-")) {
-        let n = lossy(name);
-        let line = match classify(sh, name) {
-            Some(Kind::Keyword) => format!("{n} is a shell keyword\n"),
-            Some(Kind::Special) => format!("{n} is a special shell builtin\n"),
-            Some(Kind::Function) => {
-                let body = sh.funcs.get(name.as_slice()).cloned();
-                let mut t = format!("{n} is a function\n");
-                if let Some(b) = body {
-                    t.push_str(&crate::print::function(name, &b));
-                }
-                t
-            }
-            Some(Kind::Builtin) => format!("{n} is a shell builtin\n"),
-            Some(Kind::File(f)) => format!("{n} is {}\n", lossy(&f)),
-            Some(Kind::Applet) => format!("{n} is an azsh applet\n"),
-            None => {
+    for name in &a[i..] {
+        let n = lossy(name).into_owned();
+        let kinds = classify_all(sh, name, all, !no_funcs, force_path);
+        if kinds.is_empty() {
+            if !terse && !path_only && !force_path {
                 sh.error(format!("type: {n}: not found"));
-                status = 1;
-                continue;
             }
-        };
-        buf.extend_from_slice(line.as_bytes());
+            status = 1;
+            continue;
+        }
+        let mut printed = false;
+        for k in kinds {
+            let line = if terse {
+                match k {
+                    Kind::Alias(_) => "alias\n".to_string(),
+                    Kind::Keyword => "keyword\n".into(),
+                    Kind::Function => "function\n".into(),
+                    Kind::Special | Kind::Builtin => "builtin\n".into(),
+                    Kind::File(_) | Kind::Applet => "file\n".into(),
+                }
+            } else if path_only || force_path {
+                match k {
+                    Kind::File(f) => format!("{}\n", lossy(&f)),
+                    // `type -p` of a builtin prints nothing.
+                    _ if path_only && !all => break,
+                    _ => continue,
+                }
+            } else {
+                match k {
+                    Kind::Alias(v) => format!("{n} is aliased to `{}'\n", lossy(&v)),
+                    Kind::Keyword => format!("{n} is a shell keyword\n"),
+                    Kind::Special => format!("{n} is a special shell builtin\n"),
+                    Kind::Function => {
+                        let mut t = format!("{n} is a function\n");
+                        if let Some(b) = sh.funcs.get(name.as_slice()).cloned() {
+                            t.push_str(&crate::print::function(name, &b));
+                        }
+                        t
+                    }
+                    Kind::Builtin => format!("{n} is a shell builtin\n"),
+                    Kind::File(f) => {
+                        if !all && sh.resolver.entries().any(|(k, v)| k == name && *v == f) {
+                            format!("{n} is hashed ({})\n", lossy(&f))
+                        } else {
+                            format!("{n} is {}\n", lossy(&f))
+                        }
+                    }
+                    Kind::Applet => format!("{n} is an azsh applet\n"),
+                }
+            };
+            printed = true;
+            buf.extend_from_slice(line.as_bytes());
+        }
+        if !printed && force_path {
+            status = 1;
+        }
+        out(&std::mem::take(&mut buf));
     }
-    out(&buf);
     Ok(status)
 }
 
 fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    if a.get(1).map(Vec::as_slice) == Some(b"-r") {
-        sh.resolver.clear();
-        return Ok(0);
+    let (mut forget, mut delete, mut terse, mut list) = (false, false, false, false);
+    let mut path: Option<Vec<u8>> = None;
+    let mut i = 1;
+    while let Some(arg) = a.get(i) {
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        let mut k = 1;
+        while k < arg.len() {
+            match arg[k] {
+                b'r' => forget = true,
+                b'd' => delete = true,
+                b't' => terse = true,
+                b'l' => list = true,
+                b'p' => {
+                    if k + 1 < arg.len() {
+                        path = Some(arg[k + 1..].to_vec());
+                    } else {
+                        i += 1;
+                        match a.get(i) {
+                            Some(p) => path = Some(p.clone()),
+                            None => {
+                                sh.error("hash: -p: option requires an argument");
+                                return Ok(2);
+                            }
+                        }
+                    }
+                    k = arg.len();
+                    continue;
+                }
+                c => {
+                    sh.error(format!("hash: -{}: invalid option", c as char));
+                    crate::builtins::usage(
+                        "hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]",
+                    );
+                    return Ok(2);
+                }
+            }
+            k += 1;
+        }
+        i += 1;
     }
-    if a.len() == 1 {
-        let mut list: Vec<_> = sh
+    let names = &a[i..];
+    if forget {
+        sh.resolver.clear();
+    }
+    if names.is_empty() {
+        if forget {
+            return Ok(0);
+        }
+        let mut list_v: Vec<_> = sh
             .resolver
             .entries()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        list.sort();
+        if list_v.is_empty() {
+            out(b"hash: hash table empty\n");
+            return Ok(0);
+        }
+        list_v.sort();
         let mut buf = Vec::new();
-        for (k, v) in list {
-            buf.extend_from_slice(&k);
-            buf.push(b'\t');
-            buf.extend_from_slice(&v);
+        if !list {
+            buf.extend_from_slice(b"hits\tcommand\n");
+        }
+        for (k, v) in list_v {
+            if list {
+                buf.extend_from_slice(b"builtin hash -p ");
+                buf.extend_from_slice(&v);
+                buf.push(b' ');
+                buf.extend_from_slice(&k);
+            } else {
+                // Hits are not counted.
+                buf.extend_from_slice(b"   1\t");
+                buf.extend_from_slice(&v);
+            }
             buf.push(b'\n');
         }
         return Ok(out(&buf));
     }
-    let p = sh
-        .vars
-        .get(b"PATH")
-        .unwrap_or(crate::path::DEFAULT_PATH)
-        .to_vec();
     let mut status = 0;
-    for name in &a[1..] {
+    let mut buf = Vec::new();
+    for name in names {
+        if let Some(p) = &path {
+            sh.resolver.insert(name, p);
+            continue;
+        }
+        if delete {
+            if !sh.resolver.remove(name) {
+                sh.error(format!("hash: {}: not found", lossy(name)));
+                status = 1;
+            }
+            continue;
+        }
+        if terse || list {
+            match sh.resolver.get(name) {
+                Some(p) => {
+                    if list {
+                        buf.extend_from_slice(b"builtin hash -p ");
+                        buf.extend_from_slice(&p);
+                        buf.push(b' ');
+                        buf.extend_from_slice(name);
+                    } else {
+                        if names.len() > 1 {
+                            buf.extend_from_slice(name);
+                            buf.push(b'\t');
+                        }
+                        buf.extend_from_slice(&p);
+                    }
+                    buf.push(b'\n');
+                }
+                None => {
+                    sh.error(format!("hash: {}: not found", lossy(name)));
+                    status = 1;
+                }
+            }
+            continue;
+        }
+        if name.contains(&b'/') || special(name).is_some() || regular(name).is_some() {
+            continue;
+        }
+        let p = sh
+            .vars
+            .get(b"PATH")
+            .unwrap_or(crate::path::DEFAULT_PATH)
+            .to_vec();
         if sh.resolver.find(name, &p).is_none() {
             sh.error(format!("hash: {}: not found", lossy(name)));
             status = 1;
         }
     }
+    out(&buf);
     Ok(status)
 }
 
-fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+/// Terminal settings changed by `read -s`/`-n`, restored on drop.
+struct TermGuard {
+    fd: i32,
+    saved: Option<[u8; 64]>,
+}
+
+impl TermGuard {
+    const TCGETS: usize = 0x5401;
+    const TCSETS: usize = 0x5402;
+
+    /// Turns off echo (`silent`) and line mode (`raw`) on `fd` when it is
+    /// a terminal.
+    fn new(fd: i32, silent: bool, raw: bool) -> TermGuard {
+        let mut g = TermGuard { fd, saved: None };
+        if !(silent || raw) || !sys::isatty(fd) {
+            return g;
+        }
+        let mut t = [0u8; 64];
+        // SAFETY: TCGETS writes a kernel `struct termios` (under 64 bytes).
+        if unsafe { oscall::raw::linux::syscall!(IOCTL, fd, Self::TCGETS, t.as_mut_ptr()) }.is_err()
+        {
+            return g;
+        }
+        g.saved = Some(t);
+        let mut lflag = u32::from_ne_bytes([t[12], t[13], t[14], t[15]]);
+        if silent {
+            lflag &= !0o10; // ECHO
+        }
+        if raw {
+            lflag &= !0o2; // ICANON
+            t[17 + 6] = 1; // VMIN
+            t[17 + 5] = 0; // VTIME
+        }
+        t[12..16].copy_from_slice(&lflag.to_ne_bytes());
+        // SAFETY: TCSETS reads the `struct termios` we filled.
+        let _ = unsafe { oscall::raw::linux::syscall!(IOCTL, fd, Self::TCSETS, t.as_ptr()) };
+        g
+    }
+}
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.saved {
+            // SAFETY: restores the settings read in `new`.
+            let _ =
+                unsafe { oscall::raw::linux::syscall!(IOCTL, self.fd, Self::TCSETS, t.as_ptr()) };
+        }
+    }
+}
+
+/// Waits until `fd` is readable or `timeout` passes. `false` on timeout.
+fn wait_readable(fd: i32, timeout: std::time::Duration) -> bool {
+    let mut pfd = [0u8; 8];
+    pfd[..4].copy_from_slice(&fd.to_ne_bytes());
+    pfd[4..6].copy_from_slice(&1i16.to_ne_bytes()); // POLLIN
+    let ts = [timeout.as_secs() as isize, timeout.subsec_nanos() as isize];
+    loop {
+        // SAFETY: ppoll reads one pollfd and a timespec, writes revents.
+        match unsafe {
+            oscall::raw::linux::syscall!(
+                PPOLL,
+                pfd.as_mut_ptr(),
+                1usize,
+                ts.as_ptr(),
+                0usize,
+                0usize
+            )
+        } {
+            Ok(n) => return n > 0,
+            Err(e) if e.raw_os_error() == oscall::raw::linux::errno::EINTR => {}
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Parses a `read -t` timeout: seconds, maybe with a fraction.
+fn parse_timeout(s: &[u8]) -> Option<std::time::Duration> {
+    let t = std::str::from_utf8(s).ok()?;
+    if t.is_empty() || t.starts_with('-') || t.starts_with('+') {
+        return None;
+    }
+    let (int, frac) = t.split_once('.').unwrap_or((t, ""));
+    if !int.bytes().all(|c| c.is_ascii_digit()) || !frac.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = if int.is_empty() { 0 } else { int.parse().ok()? };
+    let mut nanos = 0u32;
+    for (k, d) in frac.bytes().take(9).enumerate() {
+        nanos += u32::from(d - b'0') * 10u32.pow(8 - k as u32);
+    }
+    Some(std::time::Duration::new(secs, nanos))
+}
+
+/// `read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]`
+pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut raw = false;
+    let mut silent = false;
+    let mut delim = b'\n';
+    let mut nchars: Option<usize> = None;
+    let mut exact = false;
+    let mut prompt: Option<Vec<u8>> = None;
+    let mut timeout: Option<std::time::Duration> = None;
+    let mut fd = 0i32;
     let mut array: Option<Vec<u8>> = None;
     let mut i = 1;
+    let usage = |_: &Shell| {
+        crate::builtins::usage(
+            "read: usage: read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
+        );
+        Ok(2)
+    };
     while let Some(arg) = a.get(i) {
-        match arg.as_slice() {
-            b"-r" => raw = true,
-            b"-a" => {
-                i += 1;
-                array = a.get(i).cloned();
-            }
-            b"-p" => {
-                i += 1;
-                if let Some(p) = a.get(i) {
-                    let _ = sys::write_all(2, p);
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        let mut k = 1;
+        while k < arg.len() {
+            let c = arg[k];
+            k += 1;
+            match c {
+                b'r' => raw = true,
+                b's' => silent = true,
+                b'e' => {}
+                b'd' | b'n' | b'N' | b'p' | b't' | b'u' | b'i' | b'a' => {
+                    let val = if k < arg.len() {
+                        let v = arg[k..].to_vec();
+                        k = arg.len();
+                        v
+                    } else {
+                        i += 1;
+                        match a.get(i) {
+                            Some(v) => v.clone(),
+                            None => {
+                                sh.error(format!(
+                                    "read: -{}: option requires an argument",
+                                    c as char
+                                ));
+                                return usage(sh);
+                            }
+                        }
+                    };
+                    match c {
+                        b'd' => delim = val.first().copied().unwrap_or(0),
+                        b'n' | b'N' => {
+                            match std::str::from_utf8(&val)
+                                .ok()
+                                .and_then(|v| v.parse::<usize>().ok())
+                            {
+                                Some(n) => nchars = Some(n),
+                                None => {
+                                    sh.error(format!("read: {}: invalid number", lossy(&val)));
+                                    return Ok(1);
+                                }
+                            }
+                            exact = c == b'N';
+                        }
+                        b'p' => prompt = Some(val),
+                        b't' => match parse_timeout(&val) {
+                            Some(t) => timeout = Some(t),
+                            None => {
+                                sh.error(format!(
+                                    "read: {}: invalid timeout specification",
+                                    lossy(&val)
+                                ));
+                                return Ok(1);
+                            }
+                        },
+                        b'u' => match std::str::from_utf8(&val)
+                            .ok()
+                            .and_then(|v| v.parse::<i32>().ok())
+                        {
+                            Some(n) if n >= 0 && sys::is_open(n) => fd = n,
+                            Some(n) if n >= 0 => {
+                                sh.error(format!(
+                                    "read: {n}: invalid file descriptor: Bad file descriptor"
+                                ));
+                                return Ok(1);
+                            }
+                            _ => {
+                                sh.error(format!(
+                                    "read: {}: invalid file descriptor specification",
+                                    lossy(&val)
+                                ));
+                                return Ok(1);
+                            }
+                        },
+                        b'a' => array = Some(val),
+                        _ => {} // -i: only with readline
+                    }
+                }
+                _ => {
+                    sh.error(format!("read: -{}: invalid option", c as char));
+                    return usage(sh);
                 }
             }
-            b"--" => {
-                i += 1;
-                break;
-            }
-            o if o.starts_with(b"-") => {
-                sh.error(format!("read: {}: option not supported yet", lossy(o)));
-                return Ok(2);
-            }
-            _ => break,
         }
         i += 1;
     }
@@ -823,25 +1404,103 @@ fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     } else {
         vec![b"REPLY".to_vec()]
     };
+    for name in names.iter().chain(array.as_ref()) {
+        if !is_name(name) {
+            sh.error(format!("read: `{}': not a valid identifier", lossy(name)));
+            return Ok(1);
+        }
+    }
+    if let Some(p) = &prompt
+        && sys::isatty(fd)
+    {
+        let _ = sys::write_all(2, p);
+    }
+    if timeout == Some(std::time::Duration::ZERO) {
+        // Only tells whether input is waiting.
+        return Ok(if wait_readable(fd, std::time::Duration::ZERO) {
+            0
+        } else {
+            1
+        });
+    }
+    if nchars == Some(0) {
+        for name in &names {
+            sh.set_var(name, Vec::new())?;
+        }
+        return Ok(0);
+    }
+    let guard = TermGuard::new(fd, silent, nchars.is_some());
+    let deadline = timeout.map(|t| crate::builtins_misc::monotonic_now() + t);
     let mut line = Vec::new();
     let mut got_eof = true;
+    let mut timed_out = false;
+    let mut count = 0usize;
     let mut b = [0u8; 1];
-    while let Ok(1) = sys::read(0, &mut b) {
-        if b[0] == b'\\' && !raw {
-            if let Ok(1) = sys::read(0, &mut b) {
-                if b[0] != b'\n' {
-                    line.push(0xff);
-                    line.push(b[0]);
-                }
-                continue;
+    let next = |b: &mut [u8; 1]| -> Option<bool> {
+        if let Some(d) = deadline {
+            let left = d.saturating_sub(crate::builtins_misc::monotonic_now());
+            if left.is_zero() || !wait_readable(fd, left) {
+                return None;
             }
-            break;
         }
-        if b[0] == b'\n' {
+        Some(matches!(sys::read(fd, b), Ok(1)))
+    };
+    loop {
+        if let Some(n) = nchars
+            && count >= n
+        {
             got_eof = false;
             break;
         }
-        line.push(b[0]);
+        match next(&mut b) {
+            None => {
+                timed_out = true;
+                break;
+            }
+            Some(false) => break,
+            Some(true) => {}
+        }
+        let c = b[0];
+        if c & 0xc0 != 0x80 {
+            count += 1;
+        }
+        if c == b'\\' && !raw && !exact {
+            match next(&mut b) {
+                None => {
+                    timed_out = true;
+                    break;
+                }
+                Some(false) => break,
+                Some(true) => {}
+            }
+            if b[0] != b'\n' {
+                line.push(0xff);
+                line.push(b[0]);
+            } else {
+                count -= 1;
+            }
+            continue;
+        }
+        if c == delim && !exact {
+            got_eof = false;
+            break;
+        }
+        line.push(c);
+    }
+    drop(guard);
+    if exact {
+        let v = line.clone();
+        sh.set_var(&names[0], v)?;
+        for name in &names[1..] {
+            sh.set_var(name, Vec::new())?;
+        }
+        return Ok(if timed_out {
+            142
+        } else if got_eof {
+            1
+        } else {
+            0
+        });
     }
     // 0xff marks an escaped byte (not a separator); drop the markers when
     // storing. Bytes 0xff in the input are kept only with -r.
@@ -864,6 +1523,13 @@ fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     };
     let mut pos = 0;
     let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\n') && ifs.contains(&c);
+    let status = if timed_out {
+        142
+    } else if got_eof {
+        1
+    } else {
+        0
+    };
     if let Some(name) = array {
         // `read -a`: every field is an element.
         let mut fields = Vec::new();
@@ -883,12 +1549,8 @@ fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 pos += 1;
             }
         }
-        if !is_name(&name) {
-            sh.error(format!("read: `{}': not a valid identifier", lossy(&name)));
-            return Ok(2);
-        }
         sh.set_array_var(&name, fields)?;
-        return Ok(if got_eof { 1 } else { 0 });
+        return Ok(status);
     }
     for (n, name) in names.iter().enumerate() {
         while pos < line.len() && ws(line[pos]) {
@@ -919,21 +1581,37 @@ fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         sh.set_var(name, value)?;
     }
-    Ok(if got_eof { 1 } else { 0 })
+    Ok(if timed_out {
+        142
+    } else if got_eof {
+        1
+    } else {
+        0
+    })
 }
 
 fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut i = 1;
-    let mut describe = false;
+    let (mut short, mut verbose, mut default_path) = (false, false, false);
     while let Some(arg) = a.get(i) {
-        match arg.as_slice() {
-            b"-v" | b"-V" => describe = true,
-            b"-p" => {}
-            b"--" => {
-                i += 1;
-                break;
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        for &c in &arg[1..] {
+            match c {
+                b'v' => short = true,
+                b'V' => verbose = true,
+                b'p' => default_path = true,
+                _ => {
+                    sh.error(format!("command: -{}: invalid option", c as char));
+                    crate::builtins::usage("command: usage: command [-pVv] command [arg ...]");
+                    return Ok(2);
+                }
             }
-            _ => break,
         }
         i += 1;
     }
@@ -941,26 +1619,74 @@ fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if args.is_empty() {
         return Ok(0);
     }
-    if describe {
-        let mut status = 0;
+    const STD_PATH: &[u8] = b"/bin:/usr/bin:/sbin:/usr/sbin";
+    let saved_path = if default_path {
+        let old = sh.vars.get(b"PATH").map(<[u8]>::to_vec);
+        if sh.vars.set(b"PATH", STD_PATH).is_ok() {
+            sh.resolver.clear();
+            Some(old)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let r = command_inner(sh, args, short, verbose);
+    if let Some(old) = saved_path {
+        match old {
+            Some(p) => {
+                let _ = sh.vars.set(b"PATH", p);
+            }
+            None => {
+                let _ = sh.vars.unset(b"PATH");
+            }
+        }
+        sh.resolver.clear();
+    }
+    r
+}
+
+fn command_inner(sh: &mut Shell, args: &[Vec<u8>], short: bool, verbose: bool) -> Exec {
+    if short || verbose {
+        let mut any = false;
         let mut buf = Vec::new();
         for name in args {
-            match classify(sh, name) {
-                Some(Kind::File(f)) => buf.extend_from_slice(&f),
-                Some(_) => buf.extend_from_slice(name),
+            let n = lossy(name).into_owned();
+            let line = match classify(sh, name) {
                 None => {
-                    status = 1;
+                    if verbose {
+                        sh.error(format!("command: {n}: not found"));
+                    }
                     continue;
                 }
-            }
-            buf.push(b'\n');
+                Some(k) if verbose => match k {
+                    Kind::Alias(v) => format!("{n} is aliased to `{}'\n", lossy(&v)),
+                    Kind::Keyword => format!("{n} is a shell keyword\n"),
+                    Kind::Special => format!("{n} is a special shell builtin\n"),
+                    Kind::Function => format!("{n} is a function\n"),
+                    Kind::Builtin => format!("{n} is a shell builtin\n"),
+                    Kind::File(f) => format!("{n} is {}\n", lossy(&f)),
+                    Kind::Applet => format!("{n} is an azsh applet\n"),
+                },
+                Some(Kind::Alias(v)) => {
+                    let mut l = b"alias ".to_vec();
+                    l.extend_from_slice(name);
+                    l.push(b'=');
+                    l.extend_from_slice(&crate::builtins_misc::single_quote(&v));
+                    String::from_utf8_lossy(&l).into_owned() + "\n"
+                }
+                Some(Kind::File(f)) => format!("{}\n", lossy(&f)),
+                Some(_) => format!("{n}\n"),
+            };
+            any = true;
+            buf.extend_from_slice(line.as_bytes());
+            out(&std::mem::take(&mut buf));
         }
-        out(&buf);
-        return Ok(status);
+        return Ok(if any { 0 } else { 1 });
     }
     // Run without looking at functions.
     let name = args[0].as_slice();
-    if let Some(b) = special(name).or_else(|| regular(name)) {
+    if let Some(b) = special_enabled(sh, name).or_else(|| regular_enabled(sh, name)) {
         return b(sh, args);
     }
     run_external(sh, args)
@@ -968,7 +1694,7 @@ fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 fn builtin(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let Some(name) = a.get(1) else { return Ok(0) };
-    match special(name).or_else(|| regular(name)) {
+    match special_enabled(sh, name).or_else(|| regular_enabled(sh, name)) {
         Some(b) => b(sh, &a[1..]),
         None => {
             sh.error(format!("builtin: {}: not a shell builtin", lossy(name)));

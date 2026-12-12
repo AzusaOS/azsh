@@ -33,6 +33,7 @@ mod brace;
 pub mod builtins;
 mod builtins_interactive;
 pub mod builtins_jobs;
+pub mod builtins_misc;
 mod builtins_vars;
 pub mod edit;
 mod expand;
@@ -42,6 +43,7 @@ pub mod params;
 pub mod parser;
 pub mod path;
 pub mod print;
+pub mod printf;
 mod procsub;
 mod redir;
 pub mod regex;
@@ -50,6 +52,7 @@ pub mod shopt;
 pub mod sys;
 pub mod test;
 pub mod trap;
+pub mod tz;
 pub mod vars;
 
 pub use shell::{Flow, Shell};
@@ -185,7 +188,8 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                         b'i' if on => force_interactive = true,
                         b'l' if on => startup.login = true,
                         b'l' => {}
-                        b'e' | b'u' | b'x' | b'f' | b'C' | b'n' | b'm' | b'E' | b'T' => {
+                        b'e' | b'u' | b'x' | b'f' | b'C' | b'n' | b'v' | b'a' | b'b' | b'h'
+                        | b'k' | b'm' | b'p' | b't' | b'B' | b'E' | b'H' | b'P' | b'T' => {
                             set_opts.push((vec![c], on))
                         }
                         _ => {
@@ -236,6 +240,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     startup.interactive = force_interactive || (reads_stdin && sys::isatty(0) && sys::isatty(2));
     sh.opts.interactive = startup.interactive;
     sh.shopt.expand_aliases = sh.opts.interactive;
+    sh.shopt.login_shell = startup.login;
     if sh.opts.interactive {
         // Job control is on by default in an interactive shell (`+m` on
         // the command line turns it off). Set up before the startup files,
@@ -261,6 +266,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             return 2;
         }
         command = Some(rest.remove(0));
+        sh.misc.command_string = true;
         if !rest.is_empty() {
             sh.arg0 = rest.remove(0);
         }

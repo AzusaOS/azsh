@@ -379,6 +379,63 @@ impl Printer {
                 self.word_parts(w, true);
                 self.raw("))");
             }
+            Compound::ArithFor {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                self.raw("for ((");
+                for (i, w) in [init, cond, step].into_iter().enumerate() {
+                    if i > 0 {
+                        self.raw("; ");
+                    }
+                    if w.is_empty() {
+                        // As bash shows an empty part.
+                        self.raw("1");
+                    } else {
+                        self.word_parts(w, true);
+                    }
+                }
+                self.raw(")); do");
+                self.body(body);
+                self.raw("done");
+            }
+            Compound::Select { var, words, body } => {
+                self.raw("select ");
+                self.raw(&String::from_utf8_lossy(var));
+                match words {
+                    Some(ws) => {
+                        self.raw(" in");
+                        for w in ws {
+                            self.raw(" ");
+                            self.word(w);
+                        }
+                    }
+                    None => self.raw(" in \"$@\""),
+                }
+                self.raw("; do");
+                self.body(body);
+                self.raw("done");
+            }
+            Compound::Time { posix, pipeline } => {
+                self.raw(if *posix { "time -p" } else { "time" });
+                match pipeline {
+                    Some(pl) => {
+                        self.raw(" ");
+                        self.pipeline(pl);
+                    }
+                    None => self.raw(" "),
+                }
+            }
+            Compound::Coproc { name, body } => {
+                self.raw("coproc ");
+                if name != b"COPROC" {
+                    self.raw(&String::from_utf8_lossy(name));
+                    self.raw(" ");
+                }
+                self.command(body);
+            }
         }
     }
 

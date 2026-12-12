@@ -87,6 +87,21 @@ impl Resolver {
         self.hash.clear();
     }
 
+    /// Remembers `path` for `name` (`hash -p`).
+    pub fn insert(&mut self, name: &[u8], path: &[u8]) {
+        self.hash.insert(name.to_vec(), path.to_vec());
+    }
+
+    /// Forgets `name` (`hash -d`). Returns whether it was remembered.
+    pub fn remove(&mut self, name: &[u8]) -> bool {
+        self.hash.remove(name).is_some()
+    }
+
+    /// The remembered location of `name`.
+    pub fn get(&self, name: &[u8]) -> Option<Vec<u8>> {
+        self.hash.get(name).cloned()
+    }
+
     /// The remembered locations.
     pub fn entries(&self) -> impl Iterator<Item = (&Vec<u8>, &Vec<u8>)> {
         self.hash.iter()

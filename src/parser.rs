@@ -10,6 +10,7 @@
 //! then reads another line (with `PS2`) and tries again.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
@@ -54,7 +55,37 @@ const RESERVED: &[&[u8]] = &[
     b"function",
     b"[[",
     b"]]",
+    b"time",
+    b"select",
+    b"coproc",
 ];
+
+/// The alias table: name to replacement text.
+pub type Aliases = HashMap<Vec<u8>, Vec<u8>>;
+
+/// Text an alias expansion put in the input: no alias in `names` is
+/// expanded again inside it (no self-recursion), and when the
+/// replacement ended with a blank the word after it is checked too.
+#[derive(Clone, Debug)]
+struct AliasSpan {
+    start: usize,
+    end: usize,
+    names: Vec<Vec<u8>>,
+    blank: bool,
+}
+
+/// An alias the parser found: the reader replaces `start..end` with
+/// `value` and parses the command again.
+#[derive(Clone, Debug)]
+struct Splice {
+    start: usize,
+    end: usize,
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
+/// The `msg` of the error that asks the [`Reader`] to splice an alias in.
+const SPLICE_MSG: &str = "alias expansion";
 
 /// Where a word ends, and how quotes and backslashes are read in it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +128,12 @@ pub struct Parser<'a> {
     /// The last line number computed, and where: lines are counted from
     /// there.
     line_cache: Cell<(usize, usize)>,
+    aliases: Option<&'a Aliases>,
+    spans: Vec<AliasSpan>,
+    splice: Option<Splice>,
+    /// Compound commands being parsed, with the line each started on, for
+    /// "unexpected end of file from `if' command on line 1".
+    open: Vec<(&'static str, usize)>,
 }
 
 fn is_meta(b: u8) -> bool {
@@ -125,6 +162,10 @@ impl<'a> Parser<'a> {
             pending: Vec::new(),
             regex: false,
             line_cache: Cell::new((0, 1)),
+            aliases: None,
+            spans: Vec::new(),
+            splice: None,
+            open: Vec::new(),
         }
     }
 
@@ -134,6 +175,16 @@ impl<'a> Parser<'a> {
     pub fn starting_at_line(self, line: usize) -> Self {
         self.line_cache.set((0, line.max(1)));
         self
+    }
+
+    /// A parser for `src` that expands the aliases of `aliases`. An alias
+    /// found makes [`next_command`](Parser::next_command) fail with an
+    /// error that only a [`Reader`] handles: use a [`Reader`] to parse
+    /// with aliases.
+    pub fn with_aliases(src: &'a [u8], aliases: &'a Aliases) -> Self {
+        let mut p = Parser::new(src);
+        p.aliases = Some(aliases);
+        p
     }
 
     /// How far the parser has read.
@@ -173,10 +224,26 @@ impl<'a> Parser<'a> {
     }
 
     fn eof_err<T>(&self, what: &str) -> R<T> {
+        // As bash words it: the end of a `-c` string or file counts as one
+        // more line.
+        let mut line = self.line();
+        let msg = if what.starts_with("matching") {
+            format!("unexpected EOF while looking for {what}")
+        } else {
+            if !self.src.ends_with(b"\n") {
+                line += 1;
+            }
+            match self.open.last() {
+                Some((kw, l)) => {
+                    format!("syntax error: unexpected end of file from `{kw}' command on line {l}")
+                }
+                None => "syntax error: unexpected end of file".to_string(),
+            }
+        };
         Err(ParseError {
-            msg: format!("unexpected end of file (expecting {what})"),
+            msg,
             incomplete: true,
-            line: self.line(),
+            line,
         })
     }
 
@@ -481,9 +548,36 @@ impl<'a> Parser<'a> {
     fn parse_pipeline(&mut self) -> R<Pipeline> {
         self.skip_blanks();
         let mut negate = false;
-        while self.eat_reserved(b"!") {
+        loop {
+            self.check_alias()?;
+            if !self.eat_reserved(b"!") {
+                break;
+            }
             negate = !negate;
             self.skip_blanks();
+        }
+        if self.eat_reserved(b"time") {
+            let mut posix = false;
+            loop {
+                self.skip_blanks();
+                let w = self.peek_bare();
+                if w == b"-p" {
+                    posix = true;
+                } else if w != b"--" {
+                    break;
+                }
+                self.pos += w.len();
+            }
+            let pipeline = if self.at_command_end() {
+                None
+            } else {
+                Some(Box::new(self.parse_pipeline()?))
+            };
+            let time = Command::Compound(Box::new(Compound::Time { posix, pipeline }), Vec::new());
+            return Ok(Pipeline {
+                negate,
+                commands: vec![time],
+            });
         }
         let mut commands = vec![self.parse_command()?];
         loop {
@@ -516,11 +610,92 @@ impl<'a> Parser<'a> {
         Ok(Pipeline { negate, commands })
     }
 
+    /// Whether nothing of a command follows: the end of the input, a
+    /// newline, or an operator that ends a pipeline.
+    fn at_command_end(&self) -> bool {
+        match self.peek() {
+            None | Some(b'\n' | b';' | b')') => true,
+            Some(b'&') => !self.starts_with(b"&>"),
+            Some(b'|') => true,
+            _ => false,
+        }
+    }
+
+    /// At a word in command position: when it is an alias to expand here,
+    /// asks the reader for the splice (with an error only it handles).
+    fn check_alias(&mut self) -> R<()> {
+        let Some(map) = self.aliases else {
+            return Ok(());
+        };
+        let rest = &self.src[self.pos..];
+        let end = rest
+            .iter()
+            .position(|&b| is_meta(b) || matches!(b, b'"' | b'\'' | b'\\' | b'`'))
+            .unwrap_or(rest.len());
+        if end == 0 || matches!(rest.get(end), Some(b'"' | b'\'' | b'\\' | b'`')) {
+            return Ok(());
+        }
+        let word = &rest[..end];
+        let Some(value) = map.get(word) else {
+            return Ok(());
+        };
+        let p = self.pos;
+        if self
+            .spans
+            .iter()
+            .any(|s| s.start <= p && p < s.end && s.names.iter().any(|n| n == word))
+        {
+            return Ok(());
+        }
+        self.splice = Some(Splice {
+            start: p,
+            end: p + end,
+            name: word.to_vec(),
+            value: value.clone(),
+        });
+        self.err(SPLICE_MSG)
+    }
+
+    /// After a word: whether the next one follows an alias whose text
+    /// ended with a blank, and is to be checked for an alias too.
+    fn after_blank_alias(&self) -> bool {
+        let p = self.pos;
+        self.spans.iter().any(|s| {
+            s.blank && s.end <= p && self.src[s.end..p].iter().all(|b| matches!(b, b' ' | b'\t'))
+        })
+    }
+
     fn parse_command(&mut self) -> R<Command> {
         self.skip_blanks();
         if self.at_eof() {
             return self.eof_err("a command");
         }
+        self.check_alias()?;
+        let line = self.line();
+        let kw = match self.peek_reserved() {
+            Some(b"if") => "if",
+            Some(b"while") => "while",
+            Some(b"until") => "until",
+            Some(b"for") => "for",
+            Some(b"select") => "select",
+            Some(b"case") => "case",
+            Some(b"{") => "{",
+            Some(b"[[") => "[[",
+            _ if self.peek() == Some(b'(') && !self.starts_with(b"((") => "(",
+            _ => "",
+        };
+        if kw.is_empty() {
+            return self.parse_command_inner();
+        }
+        self.open.push((kw, line));
+        let r = self.parse_command_inner();
+        if r.is_ok() {
+            self.open.pop();
+        }
+        r
+    }
+
+    fn parse_command_inner(&mut self) -> R<Command> {
         if self.starts_with(b"((") {
             self.pos += 2;
             let expr = self.parse_word(Mode::Arith)?;
@@ -563,6 +738,19 @@ impl<'a> Parser<'a> {
                 let c = self.parse_for()?;
                 self.finish_compound(c)
             }
+            Some(b"select") => {
+                self.pos += 6;
+                let c = self.parse_select()?;
+                self.finish_compound(c)
+            }
+            Some(b"coproc") => {
+                self.pos += 6;
+                self.parse_coproc()
+            }
+            Some(b"time") => {
+                // `time` after `|`: a command of that name.
+                self.parse_simple()
+            }
             Some(b"case") => {
                 self.pos += 4;
                 let c = self.parse_case()?;
@@ -576,12 +764,16 @@ impl<'a> Parser<'a> {
             Some(b"function") => {
                 self.pos += 8;
                 self.skip_blanks();
-                let name = self.peek_bare();
-                if name.is_empty() {
+                let rest = &self.src[self.pos..];
+                let len = rest
+                    .iter()
+                    .position(|&b| is_meta(b) || matches!(b, b'"' | b'\'' | b'`'))
+                    .unwrap_or(rest.len());
+                if len == 0 || matches!(rest.get(len), Some(b'"' | b'\'' | b'`')) {
                     return self.unexpected();
                 }
-                let name = name.to_vec();
-                self.pos += name.len();
+                let name = rest[..len].to_vec();
+                self.pos += len;
                 self.skip_blanks();
                 if self.eat(b"(") {
                     self.skip_blanks();
@@ -640,13 +832,51 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_for(&mut self) -> R<Compound> {
-        self.skip_blanks();
-        if self.starts_with(b"((") {
-            return self.err("for ((...)) is not supported yet");
+    /// The body of `for` and `select`: `do list; done`, or `{ list; }`.
+    fn parse_do_body(&mut self) -> R<Program> {
+        self.skip_linebreaks()?;
+        if self.eat_reserved(b"{") {
+            let body = self.parse_compound_list(&[b"}"])?;
+            self.expect_reserved("}")?;
+            return Ok(body);
         }
+        self.expect_reserved("do")?;
+        let body = self.parse_compound_list(&[b"done"])?;
+        self.expect_reserved("done")?;
+        Ok(body)
+    }
+
+    /// `for (( init; cond; step ))`, after the `((`.
+    fn parse_arith_for(&mut self) -> R<Compound> {
+        let expr = self.parse_word(Mode::Arith)?;
+        let mut parts = split_word(expr, b';');
+        if parts.len() != 3 {
+            return self.err("syntax error: arithmetic expression required");
+        }
+        let step = parts.pop().unwrap_or_default();
+        let cond = parts.pop().unwrap_or_default();
+        let init = parts.pop().unwrap_or_default();
+        self.skip_blanks();
+        if self.peek() == Some(b';') {
+            self.pos += 1;
+        }
+        let body = self.parse_do_body()?;
+        Ok(Compound::ArithFor {
+            init,
+            cond,
+            step,
+            body,
+        })
+    }
+
+    /// The `name [in words];` of `for` and `select`.
+    fn parse_for_head(&mut self) -> R<(Vec<u8>, Option<Vec<Word>>)> {
+        self.skip_blanks();
         let var = self.peek_bare().to_vec();
         if !is_name(&var) {
+            if var.is_empty() {
+                return self.unexpected();
+            }
             return self.err(format!(
                 "`{}': not a valid identifier",
                 String::from_utf8_lossy(&var)
@@ -684,9 +914,53 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        self.expect_reserved("do")?;
-        let body = self.parse_compound_list(&[b"done"])?;
-        self.expect_reserved("done")?;
+        Ok((var, words))
+    }
+
+    fn parse_select(&mut self) -> R<Compound> {
+        let (var, words) = self.parse_for_head()?;
+        let body = self.parse_do_body()?;
+        Ok(Compound::Select { var, words, body })
+    }
+
+    /// `coproc [NAME] command`, after `coproc`.
+    fn parse_coproc(&mut self) -> R<Command> {
+        self.skip_blanks();
+        let mut name = b"COPROC".to_vec();
+        let w = self.peek_bare();
+        if !w.is_empty() && !RESERVED.contains(&w) && is_name(w) {
+            let save = self.pos;
+            self.pos += w.len();
+            self.skip_blanks();
+            let compound = self.starts_with(b"(")
+                || matches!(
+                    self.peek_reserved(),
+                    Some(b"{" | b"if" | b"while" | b"until" | b"for" | b"select" | b"case" | b"[[")
+                );
+            if compound {
+                name = w.to_vec();
+            } else {
+                self.pos = save;
+            }
+        }
+        let body = self.parse_command()?;
+        Ok(Command::Compound(
+            Box::new(Compound::Coproc {
+                name,
+                body: Box::new(body),
+            }),
+            Vec::new(),
+        ))
+    }
+
+    fn parse_for(&mut self) -> R<Compound> {
+        self.skip_blanks();
+        if self.starts_with(b"((") {
+            self.pos += 2;
+            return self.parse_arith_for();
+        }
+        let (var, words) = self.parse_for_head()?;
+        let body = self.parse_do_body()?;
         Ok(Compound::For { var, words, body })
     }
 
@@ -849,6 +1123,9 @@ impl<'a> Parser<'a> {
             {
                 cmd.words.push(vec![WordPart::Assign(Box::new(a))]);
                 continue;
+            }
+            if cmd.words.is_empty() || self.after_blank_alias() {
+                self.check_alias()?;
             }
             let w = self.parse_word(Mode::Normal)?;
             if w.is_empty() {
@@ -1069,15 +1346,20 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let start_line = self.line();
         loop {
             let Some(b) = self.peek() else {
-                match mode {
-                    Mode::DQuote => return self.eof_err("matching `\"'"),
-                    Mode::Brace | Mode::BraceSlash => return self.eof_err("matching `}'"),
-                    Mode::Index => return self.eof_err("matching `]'"),
-                    Mode::Arith => return self.eof_err("matching `))'"),
+                let what = match mode {
+                    Mode::DQuote => "matching `\"'",
+                    Mode::Brace | Mode::BraceSlash => "matching `}'",
+                    Mode::Index => "matching `]'",
+                    Mode::Arith => "matching `)'",
                     _ => break,
-                }
+                };
+                return self.eof_err(what).map_err(|mut e: ParseError| {
+                    e.line = start_line;
+                    e
+                });
             };
             if matches!(mode, Mode::Normal | Mode::Cond) {
                 let opens = b == b'('
@@ -1172,7 +1454,11 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let rest = &self.src[self.pos..];
                     let Some(end) = rest.iter().position(|&c| c == b'\'') else {
-                        return self.eof_err("matching `''");
+                        let line = self.line();
+                        return self.eof_err("matching `''").map_err(|mut e: ParseError| {
+                            e.line = line;
+                            e
+                        });
                     };
                     parts.push(WordPart::Quoted(rest[..end].to_vec()));
                     self.pos += end + 1;
@@ -1189,7 +1475,13 @@ impl<'a> Parser<'a> {
                 {
                     flush(&mut parts, &mut lit, text_quoted);
                     self.pos += 1;
-                    let inner = self.parse_word(Mode::DQuote)?;
+                    let line = self.line();
+                    let inner = self.parse_word(Mode::DQuote).map_err(|mut e| {
+                        if e.incomplete && e.msg.ends_with("matching `\"'") {
+                            e.line = line;
+                        }
+                        e
+                    })?;
                     if !self.eat(b"\"") {
                         return self.eof_err("matching `\"'");
                     }
@@ -1271,6 +1563,33 @@ impl<'a> Parser<'a> {
             b'{' => {
                 self.pos += 1;
                 self.parse_braced_param().map(Some)
+            }
+            b'[' => {
+                // `$[expr]`: the old form of `$((expr))`.
+                self.pos += 1;
+                let rest = &self.src[self.pos..];
+                let mut depth = 0usize;
+                let mut end = None;
+                for (i, &c) in rest.iter().enumerate() {
+                    match c {
+                        b'[' => depth += 1,
+                        b']' if depth == 0 => {
+                            end = Some(i);
+                            break;
+                        }
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                let Some(end) = end else {
+                    return self.eof_err("matching `]'");
+                };
+                let mut inner = rest[..end].to_vec();
+                inner.extend_from_slice(b"))");
+                self.pos += end + 1;
+                let mut p = Parser::new(&inner);
+                let expr = p.parse_word(Mode::Arith)?;
+                Ok(Some(WordPart::Arith(expr)))
             }
             b'\'' if !matches!(mode, Mode::DQuote | Mode::HereDoc) => {
                 self.pos += 1;
@@ -1676,6 +1995,152 @@ fn colon_tildes(word: Word) -> Word {
     out
 }
 
+/// Reads complete commands from a buffer it owns, expanding aliases: an
+/// alias found in command position is replaced in the buffer by its text,
+/// and the command is parsed again.
+///
+/// The alias table is given to each [`next_command`](Reader::next_command)
+/// call, so that aliases defined by one command apply from the next one.
+pub struct Reader {
+    buf: Vec<u8>,
+    pos: usize,
+    /// How much longer the buffer is than the input before `pos`.
+    delta: isize,
+    spans: Vec<AliasSpan>,
+    last: usize,
+    splices: usize,
+    first_line: usize,
+    /// A position and its line number, so that lines are not counted
+    /// from the start for every command.
+    line_at: (usize, usize),
+}
+
+impl Reader {
+    /// A reader of `src`.
+    pub fn new(src: &[u8]) -> Self {
+        Reader {
+            buf: src.to_vec(),
+            pos: 0,
+            delta: 0,
+            spans: Vec::new(),
+            last: 0,
+            splices: 0,
+            first_line: 1,
+            line_at: (0, 1),
+        }
+    }
+
+    /// Counts lines from `line` instead of 1 (see
+    /// [`Parser::starting_at_line`]).
+    pub fn starting_at_line(mut self, line: usize) -> Self {
+        self.first_line = line.max(1);
+        self.line_at = (0, self.first_line);
+        self
+    }
+
+    /// How far the reader has read, in bytes of the input it was given.
+    pub fn offset(&self) -> usize {
+        (self.pos as isize - self.delta).max(0) as usize
+    }
+
+    /// The text of the last command read (aliases expanded).
+    pub fn last_text(&self) -> &[u8] {
+        &self.buf[self.last.min(self.pos)..self.pos]
+    }
+
+    /// The line `n` (1-based) of the input, for error messages.
+    pub fn line_text(&self, n: usize) -> &[u8] {
+        self.buf
+            .split(|&b| b == b'\n')
+            .nth(n.saturating_sub(self.first_line))
+            .unwrap_or_default()
+    }
+
+    /// Parses the next complete command. `None` at the end of the input.
+    pub fn next_command(&mut self, aliases: Option<&Aliases>) -> R<Option<Program>> {
+        loop {
+            let mut p = Parser::new(&self.buf);
+            p.line_cache.set(self.line_at);
+            p.pos = self.pos;
+            if let Some(map) = aliases.filter(|m| !m.is_empty()) {
+                p.aliases = Some(map);
+                p.spans = self.spans.clone();
+            }
+            let r = p.next_command();
+            let Some(sp) = p.splice.take() else {
+                self.splices = 0;
+                if r.is_ok() {
+                    self.last = self.pos;
+                    self.pos = p.pos;
+                    self.line_at = (p.pos, p.line());
+                    self.spans.retain(|s| s.end > self.pos);
+                }
+                return r;
+            };
+            drop(p);
+            self.splices += 1;
+            if self.splices > 10_000 {
+                return Err(ParseError {
+                    msg: "alias expansion loops".into(),
+                    incomplete: false,
+                    line: 1,
+                });
+            }
+            let grow = sp.value.len() as isize - (sp.end - sp.start) as isize;
+            let mut names: Vec<Vec<u8>> = self
+                .spans
+                .iter()
+                .filter(|s| s.start <= sp.start && sp.start < s.end)
+                .flat_map(|s| s.names.iter().cloned())
+                .collect();
+            names.push(sp.name.clone());
+            for s in &mut self.spans {
+                if s.start > sp.start {
+                    s.start = (s.start as isize + grow) as usize;
+                }
+                if s.end > sp.start {
+                    s.end = (s.end as isize + grow) as usize;
+                }
+            }
+            let blank = sp.value.last().is_some_and(|b| matches!(b, b' ' | b'\t'));
+            self.buf.splice(sp.start..sp.end, sp.value.iter().copied());
+            self.spans.push(AliasSpan {
+                start: sp.start,
+                end: sp.start + sp.value.len(),
+                names,
+                blank,
+            });
+            self.delta += grow;
+        }
+    }
+}
+
+/// Splits a word at each unquoted `sep` byte of its literal parts.
+fn split_word(word: Word, sep: u8) -> Vec<Word> {
+    let mut out = vec![Vec::new()];
+    for part in word {
+        match part {
+            WordPart::Lit(text) if text.contains(&sep) => {
+                let mut pieces = text.split(|&b| b == sep);
+                if let Some(first) = pieces.next()
+                    && !first.is_empty()
+                {
+                    out.last_mut().unwrap().push(WordPart::Lit(first.to_vec()));
+                }
+                for piece in pieces {
+                    let mut w = Vec::new();
+                    if !piece.is_empty() {
+                        w.push(WordPart::Lit(piece.to_vec()));
+                    }
+                    out.push(w);
+                }
+            }
+            other => out.last_mut().unwrap().push(other),
+        }
+    }
+    out
+}
+
 /// The text of a word with quotes removed and no expansion: for
 /// here-document delimiters.
 fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
@@ -1781,6 +2246,66 @@ mod tests {
         }
         let e = Parser::parse_all(b"fi").unwrap_err();
         assert!(!e.incomplete);
+    }
+
+    #[test]
+    fn new_compounds() {
+        let p = Parser::parse_all(
+            b"for ((i=0; i<3; i++)); do :; done\nselect x in a b; do :; done\ntime -p a | b\ncoproc N { :; }\necho $[1+2]\n",
+        )
+        .unwrap();
+        assert_eq!(p.len(), 5);
+        let compound = |i: usize| match &p[i].and_or.first.commands[0] {
+            Command::Compound(c, _) => (**c).clone(),
+            c => panic!("not compound: {c:?}"),
+        };
+        assert!(matches!(compound(0), Compound::ArithFor { .. }));
+        assert!(matches!(compound(1), Compound::Select { .. }));
+        match compound(2) {
+            Compound::Time { posix, pipeline } => {
+                assert!(posix);
+                assert_eq!(pipeline.unwrap().commands.len(), 2);
+            }
+            c => panic!("{c:?}"),
+        }
+        match compound(3) {
+            Compound::Coproc { name, .. } => assert_eq!(name, b"N"),
+            c => panic!("{c:?}"),
+        }
+        assert!(matches!(
+            simple(&p[4..].to_vec()).words[1][0],
+            WordPart::Arith(_)
+        ));
+    }
+
+    #[test]
+    fn aliases_expand_in_command_position() {
+        let mut map = Aliases::new();
+        map.insert(b"ll".to_vec(), b"ls -l ".to_vec());
+        map.insert(b"ls".to_vec(), b"ls --color".to_vec());
+        map.insert(b"x".to_vec(), b"y".to_vec());
+        map.insert(b"y".to_vec(), b"x".to_vec());
+        let mut r = Reader::new(b"ll x\necho ll\nx\n");
+        let words = |p: Program| -> Vec<Vec<u8>> {
+            simple(&p)
+                .words
+                .iter()
+                .map(|w| {
+                    let mut o = Vec::new();
+                    flatten_literal(w, &mut o);
+                    o
+                })
+                .collect()
+        };
+        let p = r.next_command(Some(&map)).unwrap().unwrap();
+        // `ls` is expanded once inside `ll`; the blank expands `x` too.
+        assert_eq!(words(p), [&b"ls"[..], b"--color", b"-l", b"x"]);
+        let p = r.next_command(Some(&map)).unwrap().unwrap();
+        assert_eq!(words(p), [&b"echo"[..], b"ll"]);
+        let p = r.next_command(Some(&map)).unwrap().unwrap();
+        assert_eq!(words(p), [&b"x"[..]]);
+        assert_eq!(r.offset(), 15);
+        assert!(r.next_command(Some(&map)).unwrap().is_none());
     }
 
     #[test]

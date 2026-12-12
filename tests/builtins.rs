@@ -1,0 +1,803 @@
+//! Runs the azsh binary and compares with what bash prints (the expected
+//! outputs were taken from bash 5.3 and are written here as literals).
+
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static DIR: AtomicUsize = AtomicUsize::new(0);
+
+/// A fresh empty directory to run in.
+fn scratch() -> std::path::PathBuf {
+    let n = DIR.fetch_add(1, Ordering::SeqCst);
+    let d = std::env::temp_dir().join(format!(
+        "azsh-{}-{}-{n}",
+        env!("CARGO_CRATE_NAME"),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(args: &[&str], stdin: &str) -> (String, i32) {
+    let (o, _, s) = run_full(args, stdin);
+    (o, s)
+}
+
+/// Runs azsh; returns (stdout, stderr, status).
+fn run_full(args: &[&str], stdin: &str) -> (String, String, i32) {
+    use std::io::Write;
+    let dir = scratch();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .arg("--system-path")
+        .args(args)
+        .current_dir(&dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/home/test")
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C.UTF-8")
+        .env("PS1", "")
+        .env("PS2", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start azsh");
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+/// `azsh -c script` prints `stdout` and exits with `status`.
+fn check(script: &str, stdout: &str, status: i32) {
+    let (o, s) = run(&["-c", script], "");
+    assert_eq!(o, stdout, "script: {script}");
+    assert_eq!(s, status, "status of: {script}");
+}
+
+/// As [`check`], with `stdin` as input.
+#[allow(dead_code)]
+fn check_stdin(script: &str, stdin: &str, stdout: &str, status: i32) {
+    let (o, s) = run(&["-c", script], stdin);
+    assert_eq!(o, stdout, "script: {script}");
+    assert_eq!(s, status, "status of: {script}");
+}
+
+/// `script` fed to an interactive shell (where aliases are expanded)
+/// prints `stdout`.
+#[allow(dead_code)]
+fn check_interactive(script: &str, stdout: &str) {
+    let (o, _) = run(&["-i"], script);
+    assert_eq!(o, stdout, "script: {script}");
+}
+
+#[test]
+fn printf_hex_float() {
+    check(
+        r#"printf "%a|%A|%.2a|%a\n" 1 255.5 1 0; printf "%c|%c|\n" x abc"#,
+        r#"0x8p-3|0XF.F8P+4|0x8.00p-3|0x0p+0
+x|a|
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_invalid_number() {
+    check(
+        r#"printf "%d|\n" 12abc 2>/dev/null; echo rc=$?; printf "%d|\n" 99999999999999999999 2>/dev/null; echo rc=$?; printf "%d|%f|\n" abc "" 2>/dev/null; echo rc=$?"#,
+        r#"12|
+rc=1
+9223372036854775807|
+rc=1
+0|0.000000|
+rc=1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_unsigned_and_floats() {
+    check(
+        r#"printf "%u %x %o\n" -1 -1 -1; printf "%5.2f|%-8.3e|%+g|%g|%g|%#g|%G\n" 3.14159 1234.5 0.0001 1e-5 123456789 1 1e20"#,
+        r#"18446744073709551615 ffffffffffffffff 1777777777777777777777
+ 3.14|1.234e+03|+0.0001|1e-05|1.23457e+08|1.00000|1E+20
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_number_forms() {
+    check(
+        r#"printf "%i %d %d %d\n" 0x1f 010 "'A" " 12"; printf "a%zb\n"; echo rc=$?"#,
+        r#"31 8 65 12
+a
+rc=0
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_missing_conversion() {
+    check(
+        r#"printf "abc%" 2>/dev/null; echo " rc=$?"; printf "%5%|\n" 2>/dev/null; echo " rc=$?"; printf "x%y\n" 2>/dev/null; echo " rc=$?""#,
+        r#"abc rc=1
+ rc=1
+x rc=1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_reuse_and_missing_args() {
+    check(
+        r#"printf "%s-%s\n" a b c; printf "%d %s|\n"; printf "%s\n""#,
+        r#"a-b
+c-
+0 |
+
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_int_flags() {
+    check(
+        r#"printf "%05d|%-5d|%+d|% d|%.3d|%#o|%#x|%#X|%x|%.0d|\n" 42 42 42 42 7 8 255 255 0 0"#,
+        r#"00042|42   |+42| 42|007|010|0xff|0XFF|0||
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_width_precision() {
+    check(
+        r#"printf "%10.4s|%-6s|\n" abcdefg ab; printf "%*d|%-*d|%.*f|%*s|\n" 5 1 4 2 2 3.14159 -4 x"#,
+        r#"      abcd|ab    |
+    1|2   |3.14|x   |
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_time() {
+    check(
+        r#"printf "%(%Y-%m-%d %H:%M:%S %a %b %j)T|%(%s)T\n" 0 86400; TZ=Asia/Tokyo; printf "%(%F %T %Z %z)T\n" 0; TZ=EST5EDT,M3.2.0,M11.1.0; printf "%(%F %T %Z)T\n" 1719835200 1704067200; TZ=UTC0; printf "%(%c)T|%(%D %r)T\n" 1000000000 1000000000"#,
+        r#"1970-01-01 00:00:00 Thu Jan 001|86400
+1970-01-01 09:00:00 JST +0900
+2024-07-01 08:00:00 EDT
+2023-12-31 19:00:00 EST
+Sun Sep  9 01:46:40 2001|09/09/01 01:46:40 AM
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_v() {
+    check(
+        r#"printf -v v "%s=%d" x 5; echo "$v"; printf -v w "%b" "a\tb"; echo "$w""#,
+        r#"x=5
+a	b
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_special_floats() {
+    check(
+        r#"printf "%f %f %e %F\n" inf nan -0 inf; printf "%.0f %.0f %.0f %.1f\n" 0.5 1.5 2.5 0.25"#,
+        r#"inf nan -0.000000e+00 INF
+0 2 2 0.2
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_escapes_in_format() {
+    check(
+        r#"printf "%s\n" "\n"; printf "\x41\u263a\101\0101\n" | od -An -c; printf -- "-%s\n" x; printf "\q|\"|\'|\?|\c|x\n""#,
+        r#"\n
+   A 342 230 272   A  \b   1  \n
+-x
+\q|"|'|?|\c|x
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_q() {
+    check(
+        r##"printf "%q|%q\n" "a
+b" "it's"; printf "%q\n" "a b" "" "~x" "x~" "#a" "a#" "a=b" '!"$%&()*+,-./:;<=>?@[\]^_`{|}~' $'\t\x01'"##,
+        r#"$'a\nb'|it\'s
+a\ b
+''
+\~x
+x~
+\#a
+a#
+a=b
+\!\"\$%\&\(\)\*+\,-./:\;\<=\>\?@\[\\\]\^_\`\{\|\}~
+$'\t\001'
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_upper_q() {
+    check(
+        r#"printf "%Q|\n" "a b"; printf "%.3Q|%.3q|\n" "a b c" "a b c""#,
+        r#"a\ b|
+a\ b|a\ |
+"#,
+        0,
+    );
+}
+
+#[test]
+fn printf_b() {
+    check(
+        r#"printf "%b|\n" "a\0101b" "\101" "\q" "\x41\u00e9"; printf "%b|\n" "a\cb" "x"; echo; printf "%s|%b|\n"; printf "%3c|%-3c|\n" a b"#,
+        r#"aAb|
+A|
+\q|
+Aé|
+a
+||
+  a|b  |
+"#,
+        0,
+    );
+}
+
+#[test]
+fn echo_options() {
+    check(
+        r#"echo -n a; echo -e 'b\tc'; echo -E 'd\te'; echo -ne 'x\n'; echo -en 'y\n'; echo -e '\0101\101\c'; echo z; echo -- -n; echo -nx; echo - ; echo -e '\u00e9\x41'; echo -e 'a\cb'; echo -eE 'n\tm'; echo -Ee 'n\tm'"#,
+        r#"ab	c
+d\te
+x
+y
+A\101z
+-- -n
+-nx
+-
+éA
+an\tm
+n	m
+"#,
+        0,
+    );
+}
+
+#[test]
+fn getopts_basic() {
+    check(
+        r#"set -- -a -xb val -cb; while getopts ab:c o 2>/dev/null; do echo "$o [$OPTARG] $OPTIND"; done; echo "end $o [$OPTARG] $OPTIND""#,
+        r#"a [] 2
+? [] 2
+b [val] 4
+c [] 4
+? [] 5
+end ? [] 5
+"#,
+        0,
+    );
+}
+
+#[test]
+fn getopts_silent() {
+    check(
+        r#"set -- -ab1 -x -b; while getopts :ab: o; do echo "$o [$OPTARG] $OPTIND"; done; echo "end $o [${OPTARG-unset}] $OPTIND""#,
+        r#"a [] 1
+b [1] 2
+? [x] 3
+: [b] 4
+end ? [unset] 4
+"#,
+        0,
+    );
+}
+
+#[test]
+fn getopts_double_dash_and_reset() {
+    check(
+        r#"getopts a o -- -a; echo "$? $o $OPTIND"; OPTIND=1; getopts a o -a -- x; echo "$? $o $OPTIND"; getopts a o -a -- x; echo "$? $o $OPTIND""#,
+        r#"1 ? 2
+0 a 2
+1 ? 3
+"#,
+        0,
+    );
+}
+
+#[test]
+fn getopts_opterr_and_usage() {
+    check(
+        r#"OPTERR=0; getopts a o -z; echo "$o ${OPTARG-u}"; getopts 2>/dev/null; echo $?"#,
+        r#"? u
+2
+"#,
+        0,
+    );
+}
+
+#[test]
+fn getopts_in_function() {
+    check(
+        r#"f() { local OPTIND; while getopts "n:v" opt; do echo "$opt=$OPTARG"; done; shift $((OPTIND-1)); echo "rest: $*"; }; f -v -n 3 a b; f -n4 c"#,
+        r#"v=
+n=3
+rest: a b
+n=4
+rest: c
+"#,
+        0,
+    );
+}
+
+#[test]
+fn cd_logical_physical() {
+    check(
+        r#"mkdir -p d1/d2 d3; ln -s d1/d2 lnk; b=$PWD; cd lnk; basename "$(pwd)"; basename "$(pwd -P)"; cd ..; echo "${PWD#$b}"; cd - >/dev/null; basename "$PWD"; cd -P lnk; basename "$PWD"; echo "${OLDPWD#$b}""#,
+        r#"lnk
+d2
+
+lnk
+lnk
+
+"#,
+        0,
+    );
+}
+
+#[test]
+fn cd_cdpath() {
+    check(
+        r#"mkdir -p d1/d2; base=$PWD; CDPATH=$base/d1 cd d2 | sed "s|$base|B|"; CDPATH=$base/d1 cd d2 >/dev/null; echo $?; CDPATH=:/tmp cd /; cd "$base"; CDPATH=:/x cd d1; echo $PWD | sed "s|$base|B|""#,
+        r#"B/d1/d2
+0
+B/d1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn cd_errors() {
+    check(
+        r#"HOME=$PWD; cd; OLDPWD= ; cd -; echo $?; cd /nonexist 2>/dev/null; echo $?; unset OLDPWD; cd - 2>/dev/null; echo $?; cd a b 2>/dev/null; echo $?; unset HOME; cd 2>/dev/null; echo $?"#,
+        r#"
+0
+1
+1
+2
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn cd_dotdot() {
+    check(
+        r#"mkdir -p d1/d2 d3; base=$PWD; cd d1/../d3; echo ${PWD#$base}; cd ./../d1/./d2//..; echo ${PWD#$base}; cd /; pwd; cd //; pwd; cd ///tmp; pwd"#,
+        r#"/d3
+/d1
+/
+//
+/tmp
+"#,
+        0,
+    );
+}
+
+#[test]
+fn pushd_popd_dirs() {
+    check(
+        r#"mkdir -p d1 d3; HOME=$PWD; pushd d1; pushd ../d3; dirs; dirs -v; dirs -p; dirs +1; pushd; popd; popd; popd 2>/dev/null; echo $?"#,
+        r#"~/d1 ~
+~/d3 ~/d1 ~
+~/d3 ~/d1 ~
+ 0  ~/d3
+ 1  ~/d1
+ 2  ~
+~/d3
+~/d1
+~
+~/d1
+~/d1 ~/d3 ~
+~/d3 ~
+~
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn pushd_errors() {
+    check(
+        r#"popd 2>/dev/null; echo $?; pushd 2>/dev/null; echo $?; pushd nonexist 2>/dev/null; echo $?; dirs -c; dirs | sed "s|$PWD|X|""#,
+        r#"1
+1
+1
+X
+"#,
+        0,
+    );
+}
+
+#[test]
+fn type_forms() {
+    check(
+        r#"f(){ :; }; type -t f if echo cat nosuch; echo "rc=$?"; type -p cat echo f; echo "rc=$?"; type -P echo; type if echo; type -a echo | head -2; type -f f 2>/dev/null; echo $?; type nosuch 2>/dev/null; echo $?"#,
+        r#"function
+keyword
+builtin
+file
+rc=1
+/usr/bin/cat
+rc=0
+/usr/bin/echo
+if is a shell keyword
+echo is a shell builtin
+echo is a shell builtin
+echo is /usr/bin/echo
+1
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn command_forms() {
+    check(
+        r#"f(){ echo func; }; command -v f if echo cat nosuch; echo "rc=$?"; command -V if echo cat; echo "rc=$?"; command -v nosuch; echo $?; command -p printf "%s\n" hi; command f 2>/dev/null; echo $?; command echo builtin"#,
+        r#"f
+if
+echo
+/usr/bin/cat
+rc=0
+if is a shell keyword
+echo is a shell builtin
+cat is /usr/bin/cat
+rc=0
+1
+hi
+127
+builtin
+"#,
+        0,
+    );
+}
+
+#[test]
+fn hash_forms() {
+    check(
+        r#"hash -t cat 2>/dev/null; echo $?; hash cat; hash -t cat; hash -l; hash -p /bin/foo bar; hash -t bar; hash -d bar; hash -t bar 2>/dev/null; echo $?; hash; hash -r; hash"#,
+        r#"1
+/usr/bin/cat
+builtin hash -p /usr/bin/cat cat
+/bin/foo
+1
+hits	command
+   1	/usr/bin/cat
+hash: hash table empty
+"#,
+        0,
+    );
+}
+
+#[test]
+fn set_o_listing() {
+    check(
+        r#"set -o; set +o"#,
+        r#"allexport      	off
+braceexpand    	on
+emacs          	off
+errexit        	off
+errtrace       	off
+functrace      	off
+hashall        	on
+histexpand     	off
+history        	off
+ignoreeof      	off
+interactive-comments	on
+keyword        	off
+monitor        	off
+noclobber      	off
+noexec         	off
+noglob         	off
+nolog          	off
+notify         	off
+nounset        	off
+onecmd         	off
+physical       	off
+pipefail       	off
+posix          	off
+privileged     	off
+verbose        	off
+vi             	off
+xtrace         	off
+set +o allexport
+set -o braceexpand
+set +o emacs
+set +o errexit
+set +o errtrace
+set +o functrace
+set -o hashall
+set +o histexpand
+set +o history
+set +o ignoreeof
+set -o interactive-comments
+set +o keyword
+set +o monitor
+set +o noclobber
+set +o noexec
+set +o noglob
+set +o nolog
+set +o notify
+set +o nounset
+set +o onecmd
+set +o physical
+set +o pipefail
+set +o posix
+set +o privileged
+set +o verbose
+set +o vi
+set +o xtrace
+"#,
+        0,
+    );
+}
+
+#[test]
+fn set_options() {
+    check(
+        r#"set -o pipefail -o noglob; set +o | grep -E "pipefail|noglob"; echo $-; set -eu; echo $-; set +eu; set -vx -; echo $-; set -o nosuch 2>/dev/null; echo $?; set -Q 2>/dev/null; echo $?; set -o emacs; set -o vi; set -o | grep -E "^(emacs|vi) ""#,
+        r#"set -o noglob
+set -o pipefail
+fhBc
+efhuBc
+fhBc
+2
+2
+emacs          	off
+vi             	on
+"#,
+        0,
+    );
+}
+
+#[test]
+fn set_allexport() {
+    check(
+        r#"set -a; X=1; env | grep "^X="; set +a; Y=2; env | grep "^Y="; echo done"#,
+        r#"X=1
+done
+"#,
+        0,
+    );
+}
+
+#[test]
+fn set_positional() {
+    check(
+        r#"set -- a b c; set -- ; echo $#; set x y; echo $1$2; set - z; echo $1"#,
+        r#"0
+xy
+z
+"#,
+        0,
+    );
+}
+
+#[test]
+fn test_v_o() {
+    check(
+        r#"test -v HOME; echo $?; test -v NOPE; echo $?; X=; [ -v X ]; echo $?; set -- a; [ -v 1 ]; echo $?; [ -v 2 ]; echo $?; set -o pipefail; [ -o pipefail ]; echo $?; [ -o noglob ]; echo $?; [ -o nosuch ]; echo $?"#,
+        r#"0
+1
+0
+0
+1
+0
+1
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn test_files() {
+    check(
+        r#"touch f1; [ f1 -ef f1 ]; echo $?; [ f1 -ef . ]; echo $?; [ -O f1 ]; echo $?; [ -G f1 ]; echo $?; [ -R HOME ]; echo $?"#,
+        r#"0
+1
+0
+0
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn test_argument_counts() {
+    check(
+        r#"[ a \< b ]; echo $?; [ 1 -eq 1 -a 2 -gt 1 ]; echo $?; [ ! -z a ]; echo $?; [ \( a = a \) -o b ]; echo $?; [ -e ]; echo $?; [ = ]; echo $?; [ -z ]; echo $?; [ ! ]; echo $?; [ \( a \) ]; echo $?; [ ! a = b ]; echo $?; [ a -a b ]; echo $?; [ "" -o "" ]; echo $?; [ \( ]; echo $?"#,
+        r#"0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+1
+0
+"#,
+        0,
+    );
+}
+
+#[test]
+fn test_errors() {
+    check(
+        r#"[ a b ] 2>/dev/null; echo $?; [ a b c ] 2>/dev/null; echo $?; [ 1 -eq x ] 2>/dev/null; echo $?; [ a b c d e ] 2>/dev/null; echo $?; [ a 2>/dev/null; echo $?"#,
+        r#"2
+2
+2
+2
+2
+"#,
+        0,
+    );
+}
+
+#[test]
+fn enable_disable() {
+    check(
+        r#"enable -n echo; echo hi 2>/dev/null; type -t echo; enable echo; echo back; enable -n test; enable -n; enable -a | head -3; enable nosuch 2>/dev/null; echo $?"#,
+        r#"hi
+file
+back
+enable -n test
+enable .
+enable :
+enable [
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn help_lines() {
+    check(
+        r#"help -s cd pwd; help nosuchxyz >/dev/null 2>&1; echo $?"#,
+        r#"cd: cd [-L|[-P [-e]]] [-@] [dir]
+pwd: pwd [-LP]
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn caller_logout() {
+    check(
+        r#"caller; echo $?; logout 2>/dev/null; echo $?"#,
+        r#"1
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn source_forms() {
+    check(
+        r#"source nosuchfile 2>/dev/null; echo $?; echo 'echo sourced $# $1' > sf; . ./sf arg; source sf; PATH=.:$PATH source sf; source -- sf x"#,
+        r#"1
+sourced 1 arg
+sourced 0
+sourced 0
+sourced 1 x
+"#,
+        0,
+    );
+}
+
+#[test]
+fn read_options() {
+    check(
+        r#"read -N 5 a b <<< "ab cd ef"; echo "[$a][$b]"; read -n 4 a b <<< "a b c d"; echo "[$a][$b]"; read -d : a b <<< "x y:z"; echo "[$a][$b] $?""#,
+        r#"[ab cd][]
+[a][b]
+[x][y] 0
+"#,
+        0,
+    );
+}
+
+#[test]
+fn read_eof_timeout() {
+    check(
+        r#"printf "abc" | { read x; echo "$? [$x]"; }; read -t 0 x < /dev/null; echo "t0 $?"; sleep 1 | { read -t 0.2 x; echo "to $? [$x]"; }"#,
+        r#"1 [abc]
+t0 0
+to 142 []
+"#,
+        0,
+    );
+}
+
+#[test]
+fn read_n_and_backslash() {
+    check(
+        r#"printf "ab" | { read -N 5 x; echo "$? [$x]"; }; read -n 0 x <<< "abc"; echo "n0 $? [$x]"; read -r x <<< "a\\b"; echo "[$x]"; read x <<< "a\\b"; echo "[$x]""#,
+        r#"1 [ab]
+n0 0 []
+[a\b]
+[ab]
+"#,
+        0,
+    );
+}
+
+#[test]
+fn read_fd_prompt_delim() {
+    check(
+        r#"read -u 3 x 3<<< "fd3"; echo "[$x]"; read -p "prompt> " x <<< "y"; echo "[$x]"; IFS=: read -N 5 a b <<< "a:b:cd"; echo "[$a][$b]"; read -n 2 -d b x <<< abc; echo "[$x]"; read -t -1 x <<< a 2>/dev/null; echo $?; read -rn1 c <<< "xyz"; echo $c; read -u 9 x 2>/dev/null; echo $?"#,
+        r#"[fd3]
+[y]
+[a:b:c][]
+[a]
+1
+x
+1
+"#,
+        0,
+    );
+}
+
+#[test]
+fn alias_builtin() {
+    check(
+        r#"alias ls='ls -d' x="it's"; alias; alias ls x; unalias ls; alias ls 2>/dev/null; echo $?; unalias nosuch 2>/dev/null; echo $?; unalias -a; alias; echo end"#,
+        r#"alias ls='ls -d'
+alias x='it'\''s'
+alias ls='ls -d'
+alias x='it'\''s'
+1
+1
+end
+"#,
+        0,
+    );
+}

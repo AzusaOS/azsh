@@ -33,18 +33,11 @@ fn unary(op: &[u8], arg: &[u8]) -> Option<bool> {
             let fd = std::str::from_utf8(arg).ok()?.parse().ok()?;
             crate::sys::isatty(fd)
         }
+        b"-O" => meta().is_some_and(|m| m.uid() == oscall::process::linux::effective_user_id()),
+        b"-G" => meta().is_some_and(|m| m.gid() == oscall::process::linux::effective_group_id()),
+        b"-N" => meta().is_some_and(|m| m.modified() > m.accessed()),
         _ => return None,
     })
-}
-
-/// A unary test, with the variable tests (`-v`, `-R`) that need the
-/// shell.
-fn unary_sh(sh: &Shell, op: &[u8], arg: &[u8]) -> Option<bool> {
-    match op {
-        b"-v" => Some(sh.var_is_set(arg)),
-        b"-R" => Some(sh.vars.var(arg).is_some_and(|v| v.nameref)),
-        _ => unary(op, arg),
-    }
 }
 
 fn is_unary(op: &[u8]) -> bool {
@@ -72,7 +65,22 @@ fn is_unary(op: &[u8]) -> bool {
             | b"-g"
             | b"-k"
             | b"-t"
+            | b"-O"
+            | b"-G"
+            | b"-N"
+            | b"-o"
     )
+}
+
+/// A unary test that may look at the shell: `-v name`, `-o option`,
+/// `-R name`, and the file and string tests.
+pub fn unary_shell(sh: &Shell, op: &[u8], arg: &[u8]) -> Option<bool> {
+    match op {
+        b"-v" => Some(sh.var_is_set(arg)),
+        b"-R" => Some(sh.vars.var(arg).is_some_and(|v| v.nameref)),
+        b"-o" => Some(crate::builtins::option_is_set(sh, arg)),
+        _ => unary(op, arg),
+    }
 }
 
 fn is_binary(op: &[u8]) -> bool {
@@ -99,7 +107,7 @@ fn int(s: &[u8]) -> Result<i64, String> {
     std::str::from_utf8(t)
         .ok()
         .and_then(|x| x.parse().ok())
-        .ok_or_else(|| format!("{}: integer expression expected", lossy(s)))
+        .ok_or_else(|| format!("{}: integer expected", lossy(s)))
 }
 
 /// A binary test; `==`/`!=` compare strings exactly here.
@@ -143,6 +151,7 @@ fn binary(a: &[u8], op: &[u8], b: &[u8]) -> Result<bool, String> {
 struct T<'a> {
     args: &'a [Vec<u8>],
     i: usize,
+    sh: &'a Shell,
 }
 
 impl T<'_> {
@@ -204,7 +213,7 @@ impl T<'_> {
         }
         if is_unary(&a) && self.i < self.args.len() {
             let arg = self.next().unwrap_or_default().to_vec();
-            return Ok(unary(&a, &arg).unwrap_or(false));
+            return Ok(unary_shell(self.sh, &a, &arg).unwrap_or(false));
         }
         Ok(!a.is_empty())
     }
@@ -213,32 +222,75 @@ impl T<'_> {
 /// `test args...` (without the command name, nor `]`): 0, 1, or 2 on
 /// error.
 pub fn test(sh: &Shell, args: &[Vec<u8>]) -> i32 {
+    test_named(sh, "test", args)
+}
+
+/// [`test`], with errors reported as from `name` (`test` or `[`).
+pub fn test_named(sh: &Shell, name: &str, args: &[Vec<u8>]) -> i32 {
+    let three = |a: &Vec<u8>, op: &Vec<u8>, b: &Vec<u8>| -> Option<Result<bool, String>> {
+        if is_binary(op) {
+            return Some(binary(a, op, b));
+        }
+        match op.as_slice() {
+            b"-a" => return Some(Ok(!a.is_empty() && !b.is_empty())),
+            b"-o" => return Some(Ok(!a.is_empty() || !b.is_empty())),
+            _ => {}
+        }
+        if a == b"!" {
+            return Some(two(sh, op, b).map(|v| !v));
+        }
+        if a == b"(" && b == b")" {
+            return Some(Ok(!op.is_empty()));
+        }
+        None
+    };
     // POSIX: decided by the number of arguments first.
     let r = match args {
         [] => Ok(false),
         [a] => Ok(!a.is_empty()),
-        [n, a] if n == b"!" => Ok(a.is_empty()),
-        [op, a] if is_unary(op) => Ok(unary_sh(sh, op, a).unwrap_or(false)),
-        [n, op, b] if n == b"!" && is_unary(op) => Ok(!unary_sh(sh, op, b).unwrap_or(false)),
-        [a, op, b] if is_binary(op) => binary(a, op, b),
-        _ => {
-            let mut t = T { args, i: 0 };
-            t.or().and_then(|v| {
-                if t.i < args.len() {
-                    Err(format!("{}: unexpected argument", lossy(&args[t.i])))
-                } else {
-                    Ok(v)
-                }
-            })
-        }
+        [a, b] => two(sh, a, b),
+        [a, op, b] => match three(a, op, b) {
+            Some(r) => r,
+            None => Err(format!("{}: binary operator expected", lossy(op))),
+        },
+        [n, a, op, b] if n == b"!" => match three(a, op, b) {
+            Some(r) => r.map(|v| !v),
+            None => general(sh, args),
+        },
+        [o, a, b, c] if o == b"(" && c == b")" => two(sh, a, b),
+        _ => general(sh, args),
     };
     match r {
         Ok(v) => (!v) as i32,
         Err(e) => {
-            sh.error(format!("test: {e}"));
+            sh.error(format!("{name}: {e}"));
             2
         }
     }
+}
+
+/// The two-argument form of `test`.
+fn two(sh: &Shell, a: &[u8], b: &[u8]) -> Result<bool, String> {
+    if a == b"!" {
+        return Ok(b.is_empty());
+    }
+    if is_unary(a) {
+        return Ok(unary_shell(sh, a, b).unwrap_or(false));
+    }
+    Err(format!("{}: unary operator expected", lossy(a)))
+}
+
+/// `test` with more than four arguments, or a form the counts do not
+/// settle: the full grammar.
+fn general(sh: &Shell, args: &[Vec<u8>]) -> Result<bool, String> {
+    let mut t = T { args, i: 0, sh };
+    t.or().and_then(|v| {
+        if t.i < args.len() {
+            Err("too many arguments".to_string())
+        } else {
+            Ok(v)
+        }
+    })
 }
 
 // ---- [[ ]] -------------------------------------------------------------------
@@ -325,7 +377,7 @@ impl C<'_> {
                         return Ok(false);
                     }
                     let a = sh.expand_string(arg)?;
-                    return Ok(unary_sh(sh, &op, &a).unwrap_or(false));
+                    return Ok(unary_shell(sh, &op, &a).unwrap_or(false));
                 }
                 // Binary operator?
                 if let Some(opw) = self.toks.get(self.i).and_then(word_of)

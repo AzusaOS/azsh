@@ -346,24 +346,7 @@ impl Shell {
             b"#" => Some(self.positional.len().to_string().into_bytes()),
             b"!" => self.last_bg.map(|p| p.to_string().into_bytes()),
             b"0" => Some(self.arg0.clone()),
-            b"-" => {
-                let mut s = Vec::new();
-                for (on, c) in [
-                    (self.opts.errexit, b'e'),
-                    (self.opts.noglob, b'f'),
-                    (self.opts.interactive, b'i'),
-                    (self.opts.monitor, b'm'),
-                    (self.opts.noexec, b'n'),
-                    (self.opts.nounset, b'u'),
-                    (self.opts.xtrace, b'x'),
-                    (self.opts.noclobber, b'C'),
-                ] {
-                    if on {
-                        s.push(c);
-                    }
-                }
-                Some(s)
-            }
+            b"-" => Some(crate::builtins::dash_flags(self)),
             b"@" | b"*" => {
                 let sep = self.ifs().first().map_or(Vec::new(), |c| vec![*c]);
                 Some(self.positional.join(&sep[..]))
