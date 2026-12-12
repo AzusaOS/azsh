@@ -286,6 +286,15 @@ impl Shell {
                 let i: usize = std::str::from_utf8(n).ok()?.parse().ok()?;
                 self.positional.get(i.checked_sub(1)?).cloned()
             }
+            // An array in bash; its first element until arrays exist.
+            b"PIPESTATUS" => Some(
+                self.pipestatus
+                    .first()
+                    .copied()
+                    .unwrap_or(0)
+                    .to_string()
+                    .into_bytes(),
+            ),
             n => self.vars.get(n).map(<[u8]>::to_vec),
         }
     }

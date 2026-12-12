@@ -203,13 +203,19 @@ pub fn execve(path: &[u8], argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Error {
     }
 }
 
-/// How a waited-for child ended.
+/// How a waited-for child ended, or changed state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitStatus {
     /// Exited with this code.
     Exited(i32),
     /// Killed by this signal.
     Signaled(i32),
+    /// Killed by this signal, leaving a core dump.
+    Dumped(i32),
+    /// Stopped by this signal (only with [`WAIT_UNTRACED`]).
+    Stopped(i32),
+    /// Continued after a stop (only with [`WAIT_CONTINUED`]).
+    Continued,
 }
 
 impl WaitStatus {
@@ -217,31 +223,59 @@ impl WaitStatus {
     pub fn code(self) -> i32 {
         match self {
             WaitStatus::Exited(c) => c,
-            WaitStatus::Signaled(s) => 128 + s,
+            WaitStatus::Signaled(s) | WaitStatus::Dumped(s) | WaitStatus::Stopped(s) => 128 + s,
+            WaitStatus::Continued => 0,
+        }
+    }
+
+    /// Decodes a raw `wait4` status.
+    pub fn from_raw(status: i32) -> WaitStatus {
+        if status & 0x7f == 0 {
+            WaitStatus::Exited((status >> 8) & 0xff)
+        } else if status == 0xffff {
+            WaitStatus::Continued
+        } else if status & 0xff == 0x7f {
+            WaitStatus::Stopped((status >> 8) & 0xff)
+        } else if status & 0x80 != 0 {
+            WaitStatus::Dumped(status & 0x7f)
+        } else {
+            WaitStatus::Signaled(status & 0x7f)
+        }
+    }
+
+    /// The signal that killed the process, if one did.
+    pub fn signal(self) -> Option<i32> {
+        match self {
+            WaitStatus::Signaled(s) | WaitStatus::Dumped(s) => Some(s),
+            _ => None,
         }
     }
 }
 
+/// `WNOHANG`: [`wait_flags`] returns at once when nothing changed.
+pub const WAIT_NOHANG: i32 = 1;
+/// `WUNTRACED`: [`wait_flags`] also reports stopped children.
+pub const WAIT_UNTRACED: i32 = 2;
+/// `WCONTINUED`: [`wait_flags`] also reports continued children.
+pub const WAIT_CONTINUED: i32 = 8;
+
 /// Waits for `pid` (or any child with -1). With `nohang`, returns
 /// `Ok(None)` when no child has ended.
 pub fn wait(pid: i32, nohang: bool) -> Result<Option<(u32, WaitStatus)>> {
-    const WNOHANG: usize = 1;
+    wait_flags(pid, if nohang { WAIT_NOHANG } else { 0 }, false)
+}
+
+/// `wait4(pid, flags)`. With `interruptible`, a signal handler that runs
+/// during the wait makes it fail with `EINTR`; otherwise it is retried.
+pub fn wait_flags(pid: i32, flags: i32, interruptible: bool) -> Result<Option<(u32, WaitStatus)>> {
     let mut status: i32 = 0;
-    let flags = if nohang { WNOHANG } else { 0 };
     loop {
         // SAFETY: wait4 writes one int to `status`; no rusage.
         let r = unsafe { syscall!(WAIT4, pid, &raw mut status, flags, 0usize) };
         match r {
             Ok(0) => return Ok(None),
-            Ok(p) => {
-                let ws = if status & 0x7f == 0 {
-                    WaitStatus::Exited((status >> 8) & 0xff)
-                } else {
-                    WaitStatus::Signaled(status & 0x7f)
-                };
-                return Ok(Some((p as u32, ws)));
-            }
-            Err(e) if e.raw_os_error() == errno::EINTR => {}
+            Ok(p) => return Ok(Some((p as u32, WaitStatus::from_raw(status)))),
+            Err(e) if e.raw_os_error() == errno::EINTR && !interruptible => {}
             Err(e) => return Err(e),
         }
     }
@@ -252,9 +286,24 @@ pub fn exit(code: i32) -> ! {
     oscall::process::exit(code)
 }
 
-/// Signal numbers the shell handles.
+/// Signal numbers the shell handles. The same on every Linux
+/// architecture azsh supports (x86, arm, aarch64, riscv).
 pub mod sig {
-    pub use oscall::process::unix::{SIGINT, SIGPIPE, SIGQUIT};
+    pub use oscall::process::unix::{SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGTERM};
+    /// Child stopped or ended.
+    pub const SIGCHLD: i32 = 17;
+    /// Continue.
+    pub const SIGCONT: i32 = 18;
+    /// Stop (cannot be caught).
+    pub const SIGSTOP: i32 = 19;
+    /// Stop from the terminal (Ctrl-Z).
+    pub const SIGTSTP: i32 = 20;
+    /// Background read from the terminal.
+    pub const SIGTTIN: i32 = 21;
+    /// Background write to the terminal.
+    pub const SIGTTOU: i32 = 22;
+    /// The highest signal number.
+    pub const NSIG: i32 = 64;
 }
 
 /// Ignores `signal` (`SIG_IGN`).
@@ -265,6 +314,114 @@ pub fn ignore_signal(signal: i32) {
 /// Restores the default action of `signal` (`SIG_DFL`).
 pub fn default_signal(signal: i32) {
     let _ = oscall::process::unix::default_signal(signal);
+}
+
+/// Installs `handler` for `signal`, without `SA_RESTART`: a system call
+/// it interrupts fails with `EINTR`.
+pub fn catch_signal(signal: i32, handler: extern "C" fn(i32)) -> Result<()> {
+    use oscall::process::linux::{HandlerFlags, set_signal_handler};
+    // SAFETY: the handlers azsh installs only touch atomics.
+    unsafe { set_signal_handler(signal, handler, HandlerFlags::empty()) }
+}
+
+/// Whether `signal` is currently ignored (`SIG_IGN`).
+pub fn signal_ignored(signal: i32) -> bool {
+    // The kernel's `struct sigaction` starts with the handler on every
+    // architecture; the rest (flags, restorer, mask) fits in what is left.
+    let mut old = [0usize; 8];
+    // SAFETY: rt_sigaction with no new action writes the old one, at most
+    // 32 bytes, into `old`.
+    let r = unsafe { syscall!(RT_SIGACTION, signal, 0usize, old.as_mut_ptr(), 8usize) };
+    r.is_ok() && old[0] == 1
+}
+
+/// Sends `signal` to the process group `pgid`.
+pub fn kill_group(pgid: u32, signal: i32) -> Result<()> {
+    kill(-(pgid as i32), signal)
+}
+
+/// `setpgid(pid, pgid)`; 0 for either is the caller.
+pub fn setpgid(pid: u32, pgid: u32) -> Result<()> {
+    // SAFETY: setpgid only changes process groups.
+    unsafe { syscall!(SETPGID, pid, pgid) }.map(drop)
+}
+
+/// The process group of the caller.
+pub fn getpgrp() -> u32 {
+    // SAFETY: getpgid(0) reads the caller's group (getpgrp is not on
+    // every architecture).
+    unsafe { syscall!(GETPGID, 0usize) }.map_or(0, |r| r as u32)
+}
+
+// TIOCGPGRP and TIOCSPGRP: the same on x86, arm, aarch64 and riscv.
+const TIOCGPGRP: usize = 0x540f;
+const TIOCSPGRP: usize = 0x5410;
+const TCGETS: usize = 0x5401;
+const TCSETSW: usize = 0x5403;
+
+/// The foreground process group of the terminal `fd`.
+pub fn tcgetpgrp(fd: i32) -> Result<u32> {
+    let mut pgid: i32 = 0;
+    // SAFETY: TIOCGPGRP writes one int.
+    unsafe { syscall!(IOCTL, fd, TIOCGPGRP, &raw mut pgid) }?;
+    Ok(pgid as u32)
+}
+
+/// Makes `pgid` the foreground process group of the terminal `fd`.
+pub fn tcsetpgrp(fd: i32, pgid: u32) -> Result<()> {
+    let pgid = pgid as i32;
+    // SAFETY: TIOCSPGRP reads one int.
+    unsafe { syscall!(IOCTL, fd, TIOCSPGRP, &raw const pgid) }.map(drop)
+}
+
+/// The settings of a terminal, kept as the kernel gives them (`struct
+/// termios`, 36 bytes on every supported architecture).
+#[derive(Clone, Copy, Debug)]
+pub struct Termios([u32; 16]);
+
+/// The settings of the terminal `fd` (`TCGETS`).
+pub fn tcgetattr(fd: i32) -> Result<Termios> {
+    let mut t = Termios([0; 16]);
+    // SAFETY: TCGETS writes a kernel `struct termios`, smaller than 64
+    // bytes.
+    unsafe { syscall!(IOCTL, fd, TCGETS, t.0.as_mut_ptr()) }?;
+    Ok(t)
+}
+
+/// Sets the terminal `fd` to `t`, once its output is written (`TCSETSW`).
+pub fn tcsetattr(fd: i32, t: &Termios) -> Result<()> {
+    // SAFETY: TCSETSW reads a kernel `struct termios`.
+    unsafe { syscall!(IOCTL, fd, TCSETSW, t.0.as_ptr()) }.map(drop)
+}
+
+/// The two limits of a resource (`prlimit64`); `u64::MAX` is unlimited.
+pub fn get_rlimit(resource: u32) -> Result<(u64, u64)> {
+    let mut old = [0u64; 2];
+    // SAFETY: prlimit64 on this process, no new limits, writes two u64.
+    unsafe { syscall!(PRLIMIT64, 0usize, resource, 0usize, old.as_mut_ptr()) }?;
+    Ok((old[0], old[1]))
+}
+
+/// Sets the two limits of a resource; `u64::MAX` is unlimited.
+pub fn set_rlimit(resource: u32, soft: u64, hard: u64) -> Result<()> {
+    let new = [soft, hard];
+    // SAFETY: prlimit64 on this process reads two u64.
+    unsafe { syscall!(PRLIMIT64, 0usize, resource, new.as_ptr(), 0usize) }.map(drop)
+}
+
+/// User and system processor time, in microseconds, of the shell
+/// (`children` false) or of its waited-for children (`getrusage`).
+pub fn cpu_times(children: bool) -> (u64, u64) {
+    // struct rusage starts with two struct timeval of two longs each; 18
+    // longs in all.
+    let mut ru = [0isize; 18];
+    let who: isize = if children { -1 } else { 0 };
+    // SAFETY: getrusage writes one struct rusage.
+    if unsafe { syscall!(GETRUSAGE, who, ru.as_mut_ptr()) }.is_err() {
+        return (0, 0);
+    }
+    let us = |s: isize, u: isize| (s.max(0) as u64) * 1_000_000 + u.max(0) as u64;
+    (us(ru[0], ru[1]), us(ru[2], ru[3]))
 }
 
 /// The current working directory.

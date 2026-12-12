@@ -27,7 +27,7 @@ pub fn special(name: &[u8]) -> Option<Builtin> {
         b"return" => return_,
         b"set" => set,
         b"shift" => shift,
-        b"trap" => trap,
+        b"trap" => crate::trap::trap,
         b"unset" => unset,
         _ => return None,
     })
@@ -48,7 +48,15 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
         b"hash" => hash,
         b"read" => read,
         b"local" => local,
-        b"wait" => wait,
+        b"wait" => crate::builtins_jobs::wait,
+        b"jobs" => crate::builtins_jobs::jobs,
+        b"fg" => crate::builtins_jobs::fg,
+        b"bg" => crate::builtins_jobs::bg,
+        b"disown" => crate::builtins_jobs::disown,
+        b"suspend" => crate::builtins_jobs::suspend,
+        b"kill" => crate::builtins_jobs::kill,
+        b"ulimit" => crate::builtins_jobs::ulimit,
+        b"times" => crate::builtins_jobs::times,
         b"command" => command,
         b"builtin" => builtin,
         b"source" => dot,
@@ -61,7 +69,8 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
 pub const NAMES: &[&str] = &[
     ":", ".", "[", "break", "builtin", "cd", "command", "continue", "echo", "eval", "exec", "exit",
     "export", "false", "hash", "local", "printf", "pwd", "read", "readonly", "return", "set",
-    "shift", "source", "test", "trap", "true", "type", "umask", "unset", "wait",
+    "shift", "source", "test", "trap", "true", "type", "umask", "unset", "wait", "jobs", "fg",
+    "bg", "disown", "suspend", "kill", "ulimit", "times",
 ];
 
 fn out(s: &[u8]) -> i32 {
@@ -85,6 +94,12 @@ fn num_arg(sh: &Shell, name: &str, a: Option<&Vec<u8>>, default: i64) -> Result<
 }
 
 fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    if sh.opts.interactive && !sh.is_child {
+        let _ = sys::write_all(2, b"exit\n");
+    }
+    if sh.exit_blocked() {
+        return Ok(1);
+    }
     let status = sh.status;
     let n = match num_arg(sh, "exit", a.get(1), status as i64) {
         Ok(n) => n,
@@ -328,6 +343,11 @@ fn set_option(sh: &mut Shell, c: u8, on: bool) -> bool {
         b'f' => o.noglob = on,
         b'C' => o.noclobber = on,
         b'n' => o.noexec = on,
+        b'E' => o.errtrace = on,
+        b'T' => o.functrace = on,
+        b'm' => {
+            sh.set_monitor(on);
+        }
         _ => return false,
     }
     true
@@ -341,6 +361,9 @@ fn set_long_option(sh: &mut Shell, name: &[u8], on: bool) -> bool {
         b"noglob" => b'f',
         b"noclobber" => b'C',
         b"noexec" => b'n',
+        b"monitor" => b'm',
+        b"errtrace" => b'E',
+        b"functrace" => b'T',
         b"pipefail" => {
             sh.opts.pipefail = on;
             return true;
@@ -393,6 +416,9 @@ fn set(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     let mut buf = String::new();
                     for (n, v) in [
                         ("errexit", o.errexit),
+                        ("errtrace", o.errtrace),
+                        ("functrace", o.functrace),
+                        ("monitor", o.monitor),
                         ("noclobber", o.noclobber),
                         ("noexec", o.noexec),
                         ("noglob", o.noglob),
@@ -419,43 +445,6 @@ fn set(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.positional = a[i..].to_vec();
     }
     Ok(0)
-}
-
-fn trap(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    if a.len() == 1 {
-        if let Some(t) = &sh.exit_trap {
-            let mut line = b"trap -- ".to_vec();
-            line.extend_from_slice(&shell_quote(t));
-            line.extend_from_slice(b" EXIT\n");
-            return Ok(out(&line));
-        }
-        return Ok(0);
-    }
-    let (action, sigs) = if a.len() == 2 {
-        (None, &a[1..])
-    } else {
-        (Some(&a[1]), &a[2..])
-    };
-    let mut status = 0;
-    for s in sigs {
-        match s.as_slice() {
-            b"EXIT" | b"0" => {
-                sh.exit_trap = match action {
-                    None => None,
-                    Some(act) if act == b"-" => None,
-                    Some(act) => Some(act.clone()),
-                };
-            }
-            other => {
-                sh.error(format!(
-                    "trap: {}: signal traps are not supported yet",
-                    lossy(other)
-                ));
-                status = 1;
-            }
-        }
-    }
-    Ok(status)
 }
 
 fn cd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
@@ -994,33 +983,6 @@ fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.set_var(name, value)?;
     }
     Ok(if got_eof { 1 } else { 0 })
-}
-
-fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    if a.len() == 1 {
-        while let Ok(Some((pid, _))) = sys::wait(-1, false) {
-            sh.jobs.retain(|&p| p != pid);
-        }
-        sh.jobs.clear();
-        return Ok(0);
-    }
-    let mut status = 0;
-    for arg in &a[1..] {
-        let Some(pid) = std::str::from_utf8(arg)
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            sh.error(format!("wait: `{}': not a pid", lossy(arg)));
-            status = 2;
-            continue;
-        };
-        status = match sys::wait(pid as i32, false) {
-            Ok(Some((_, st))) => st.code(),
-            _ => 127,
-        };
-        sh.jobs.retain(|&p| p != pid);
-    }
-    Ok(status)
 }
 
 fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {

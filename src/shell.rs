@@ -49,6 +49,15 @@ pub struct Options {
     pub pipefail: bool,
     /// `-i`
     pub interactive: bool,
+    /// `-m`: job control.
+    pub monitor: bool,
+    /// `-E`: functions inherit the `ERR` trap.
+    pub errtrace: bool,
+    /// `-T`: functions inherit the `DEBUG` and `RETURN` traps.
+    pub functrace: bool,
+    /// `shopt huponexit`: an interactive shell sends `SIGHUP` to its jobs
+    /// when it exits.
+    pub huponexit: bool,
 }
 
 /// A running shell.
@@ -71,10 +80,26 @@ pub struct Shell {
     pub opts: Options,
     /// Command lookup.
     pub resolver: Resolver,
-    /// Background processes not waited for yet.
-    pub jobs: Vec<u32>,
-    /// The `EXIT` trap.
-    pub exit_trap: Option<Vec<u8>>,
+    /// Jobs: background commands, and stopped ones.
+    pub jobs: crate::jobs::JobTable,
+    /// Traps, `EXIT` included.
+    pub traps: crate::trap::Traps,
+    /// The statuses of the commands of the last pipeline (`$PIPESTATUS`).
+    pub pipestatus: Vec<i32>,
+    /// The terminal, with job control; -1 without.
+    pub tty_fd: i32,
+    /// The process group of the shell, with job control.
+    pub shell_pgid: u32,
+    /// The process group the shell started in, given the terminal back
+    /// on exit.
+    pub orig_pgid: u32,
+    /// The terminal settings of the shell, put back after a job stops.
+    pub shell_tmodes: Option<sys::Termios>,
+    /// Commands run so far, to tell two `exit` in a row.
+    pub command_count: u64,
+    /// When `exit` warned of stopped jobs: the command count at which a
+    /// second `exit` ends the shell all the same.
+    pub exit_warned: Option<u64>,
     /// In a forked subshell: `exit` ends this process.
     pub is_child: bool,
     /// Above 0 while running a condition (`if`, `while`, `&&`...), where
@@ -138,8 +163,15 @@ impl Shell {
             pid,
             opts: Options::default(),
             resolver,
-            jobs: Vec::new(),
-            exit_trap: None,
+            jobs: Default::default(),
+            traps: crate::trap::Traps::new(),
+            pipestatus: vec![0],
+            tty_fd: -1,
+            shell_pgid: pid,
+            orig_pgid: 0,
+            shell_tmodes: None,
+            command_count: 0,
+            exit_warned: None,
             is_child: false,
             no_errexit: 0,
             loop_depth: 0,
@@ -275,15 +307,15 @@ impl Shell {
         self.finish(status)
     }
 
-    /// Runs the `EXIT` trap and returns the final status.
+    /// Runs the `EXIT` trap and returns the final status. The main shell
+    /// also hangs up its stopped jobs and gives the terminal back.
     pub fn finish(&mut self, status: i32) -> i32 {
         self.status = status;
-        if let Some(trap) = self.exit_trap.take() {
-            match self.run_source(&trap) {
-                Err(Flow::Exit(n)) => return n,
-                _ => return status,
-            }
-        }
+        let status = match self.run_exit_trap() {
+            Err(Flow::Exit(n)) => n,
+            _ => status,
+        };
+        self.hangup_jobs();
         status
     }
 
@@ -345,21 +377,26 @@ impl Shell {
         out
     }
 
-    /// Collects background processes that ended.
-    pub fn reap_jobs(&mut self) {
-        while let Ok(Some((pid, st))) = sys::wait(-1, true) {
-            self.jobs.retain(|&p| p != pid);
-            if self.opts.interactive {
-                let _ = sys::write_all(2, format!("[{pid}] Done ({})\n", st.code()).as_bytes());
-            }
-        }
-    }
-
     // ---- lists ---------------------------------------------------------------
 
     /// Runs a list.
     pub fn run_program(&mut self, prog: &Program) -> Exec {
+        if self.traps.depth == 0 && self.opts.interactive && !self.is_child {
+            // A Ctrl-C typed at the prompt is not for this command.
+            if self.traps.sig[sys::sig::SIGINT as usize].is_none() {
+                crate::trap::take_pending(sys::sig::SIGINT);
+            }
+        }
+        self.traps.depth += 1;
+        let r = self.run_list(prog);
+        self.traps.depth -= 1;
+        r
+    }
+
+    fn run_list(&mut self, prog: &Program) -> Exec {
         for item in prog {
+            self.run_pending_traps()?;
+            self.command_count += 1;
             if item.background {
                 self.spawn_background(&item.and_or)?;
                 self.status = 0;
@@ -367,8 +404,13 @@ impl Shell {
             }
             let (status, errexit_applies) = self.run_and_or(&item.and_or)?;
             self.status = status;
-            if status != 0 && errexit_applies && self.opts.errexit && self.no_errexit == 0 {
-                return Err(Flow::Exit(status));
+            self.run_pending_traps()?;
+            if status != 0 && errexit_applies && self.no_errexit == 0 {
+                self.run_err_trap()?;
+                self.status = status;
+                if self.opts.errexit {
+                    return Err(Flow::Exit(status));
+                }
             }
         }
         Ok(self.status)
@@ -413,28 +455,48 @@ impl Shell {
     }
 
     fn spawn_background(&mut self, ao: &AndOr) -> Result<(), Flow> {
-        match sys::fork() {
+        self.update_jobs();
+        // A lone pipeline runs as a job of its own processes, as in bash;
+        // anything else in a subshell.
+        if ao.rest.is_empty() && ao.first.commands.len() > 1 && !ao.first.negate {
+            return match self.launch_pipeline(&ao.first.commands, false) {
+                Some(job) => {
+                    self.add_background(job);
+                    Ok(())
+                }
+                None => Err(Flow::Error(1)),
+            };
+        }
+        let mut pgid = 0;
+        match self.fork_job(&mut pgid, false) {
             Err(e) => {
                 self.error(format!("fork: {}", sys::strerror(e)));
                 Err(Flow::Error(1))
             }
             Ok(Some(pid)) => {
-                self.last_bg = Some(pid);
-                self.jobs.push(pid);
-                if self.opts.interactive {
-                    let _ = sys::write_all(2, format!("[{}] {pid}\n", self.jobs.len()).as_bytes());
-                }
+                let text = crate::print::and_or(ao);
+                let job = crate::jobs::Job::new(
+                    pgid,
+                    vec![crate::jobs::Proc {
+                        pid,
+                        state: crate::jobs::ProcState::Running,
+                        text,
+                    }],
+                    true,
+                    false,
+                );
+                self.add_background(job);
                 Ok(())
             }
             Ok(None) => {
-                self.enter_child();
-                // Without job control, a background command does not get
-                // the terminal's signals nor its input.
-                sys::ignore_signal(sys::sig::SIGINT);
-                sys::ignore_signal(sys::sig::SIGQUIT);
-                if let Ok(fd) = sys::open(b"/dev/null", sys::OpenMode::Read) {
-                    let _ = sys::dup2(fd, 0);
-                    sys::close(fd);
+                if pgid == 0 && !self.opts.monitor {
+                    // Without job control, a background command does not
+                    // get the terminal's signals nor its input.
+                    self.ignore_in_background();
+                    if let Ok(fd) = sys::open(b"/dev/null", sys::OpenMode::Read) {
+                        let _ = sys::dup2(fd, 0);
+                        sys::close(fd);
+                    }
                 }
                 let status = match self.run_and_or(ao) {
                     Ok((s, _)) => s,
@@ -446,16 +508,39 @@ impl Shell {
         }
     }
 
+    /// Registers a job started in the background: `$!`, and `[1] pid` in
+    /// an interactive shell.
+    fn add_background(&mut self, job: crate::jobs::Job) {
+        let last = job.procs.last().map_or(0, |p| p.pid);
+        self.last_bg = Some(last);
+        let id = self.jobs.add(job);
+        if self.opts.interactive && !self.is_child {
+            let _ = sys::write_all(2, format!("[{id}] {last}\n").as_bytes());
+        }
+    }
+
+    /// In a background subshell without job control: Ctrl-C and Ctrl-\
+    /// are not for it.
+    fn ignore_in_background(&mut self) {
+        self.traps.ignore_from_start(sys::sig::SIGINT);
+        self.traps.ignore_from_start(sys::sig::SIGQUIT);
+        self.sync_signal(sys::sig::SIGINT);
+        self.sync_signal(sys::sig::SIGQUIT);
+    }
+
     /// Sets up the state of a freshly forked subshell.
     pub fn enter_child(&mut self) {
+        let was_main = !self.is_child;
+        let was_jc = self.job_control();
         self.is_child = true;
-        self.jobs.clear();
-        self.exit_trap = None;
+        self.jobs = Default::default();
         if self.opts.interactive {
             self.opts.interactive = false;
-            sys::default_signal(sys::sig::SIGINT);
-            sys::default_signal(sys::sig::SIGQUIT);
         }
+        if was_main || was_jc {
+            self.opts.monitor = false;
+        }
+        self.reset_traps_in_child();
     }
 
     /// Ends a forked subshell.
@@ -479,6 +564,9 @@ impl Shell {
             self.no_errexit -= 1;
         }
         let status = r?;
+        if pl.commands.len() == 1 {
+            self.pipestatus = vec![status];
+        }
         Ok(if pl.negate {
             (status == 0) as i32
         } else {
@@ -487,7 +575,18 @@ impl Shell {
     }
 
     fn run_multi(&mut self, cmds: &[Command]) -> Exec {
-        let mut pids = Vec::with_capacity(cmds.len());
+        match self.launch_pipeline(cmds, true) {
+            Some(job) => Ok(self.wait_foreground(job)),
+            None => Ok(1),
+        }
+    }
+
+    /// Starts the processes of a pipeline, as one job. `fg`: it gets the
+    /// terminal. `None` when not even the first could start.
+    fn launch_pipeline(&mut self, cmds: &[Command], fg: bool) -> Option<crate::jobs::Job> {
+        use crate::jobs::{Job, Proc, ProcState};
+        let mut procs = Vec::with_capacity(cmds.len());
+        let mut pgid = 0;
         let mut prev_read: Option<i32> = None;
         for (i, cmd) in cmds.iter().enumerate() {
             let last = i + 1 == cmds.len();
@@ -505,17 +604,19 @@ impl Shell {
                     }
                 }
             };
-            match sys::fork() {
+            match self.fork_job(&mut pgid, fg) {
                 Err(e) => {
                     self.error(format!("fork: {}", sys::strerror(e)));
                     if let Some((r, w)) = pipe {
                         sys::close(r);
                         sys::close(w);
                     }
+                    if let Some(r) = prev_read.take() {
+                        sys::close(r);
+                    }
                     break;
                 }
                 Ok(None) => {
-                    self.enter_child();
                     if let Some(r) = prev_read {
                         let _ = sys::dup2(r, 0);
                         sys::close(r);
@@ -529,7 +630,11 @@ impl Shell {
                     self.exit_child(status)
                 }
                 Ok(Some(pid)) => {
-                    pids.push(pid);
+                    procs.push(Proc {
+                        pid,
+                        state: ProcState::Running,
+                        text: crate::print::command(cmd),
+                    });
                     if let Some(r) = prev_read.take() {
                         sys::close(r);
                     }
@@ -540,37 +645,32 @@ impl Shell {
                 }
             }
         }
-        let mut status = 0;
-        let mut fail = 0;
-        for pid in pids {
-            let st = self.wait_pid(pid);
-            if st != 0 {
-                fail = st;
-            }
-            status = st;
+        if procs.is_empty() {
+            return None;
         }
-        if self.opts.pipefail && fail != 0 {
-            status = fail;
-        }
-        Ok(status)
+        Some(Job::new(pgid, procs, !fg, self.opts.pipefail))
     }
 
-    /// Waits for a foreground child and returns its status.
-    pub fn wait_pid(&mut self, pid: u32) -> i32 {
-        match sys::wait(pid as i32, false) {
-            Ok(Some((_, st))) => {
-                if let sys::WaitStatus::Signaled(sig) = st
-                    && sig != sys::sig::SIGINT
-                    && sig != sys::sig::SIGPIPE
-                {
-                    let _ = sys::write_all(2, signal_message(sig).as_bytes());
-                }
-                if st == sys::WaitStatus::Signaled(sys::sig::SIGINT) && self.opts.interactive {
-                    let _ = sys::write_all(2, b"\n");
-                }
-                st.code()
+    /// Forks a foreground job of one process running `cmd`'s text; the
+    /// child gets `None`, the parent the job's status once it ends or
+    /// stops.
+    fn fork_foreground(&mut self, text: impl FnOnce() -> String) -> sys::Result<Option<i32>> {
+        let mut pgid = 0;
+        match self.fork_job(&mut pgid, true)? {
+            None => Ok(None),
+            Some(pid) => {
+                let job = crate::jobs::Job::new(
+                    pgid,
+                    vec![crate::jobs::Proc {
+                        pid,
+                        state: crate::jobs::ProcState::Running,
+                        text: text(),
+                    }],
+                    false,
+                    false,
+                );
+                Ok(Some(self.wait_foreground(job)))
             }
-            _ => 127,
         }
     }
 
@@ -613,14 +713,18 @@ impl Shell {
     fn run_compound(&mut self, c: &Compound) -> Exec {
         match c {
             Compound::Brace(p) => self.run_program(p),
-            Compound::Subshell(p) => match sys::fork() {
+            Compound::Subshell(p) => match self.fork_foreground(|| {
+                let mut t = String::from("( ");
+                t.push_str(&crate::print::program(p));
+                t.push_str(" )");
+                t
+            }) {
                 Err(e) => {
                     self.error(format!("fork: {}", sys::strerror(e)));
                     Ok(1)
                 }
-                Ok(Some(pid)) => Ok(self.wait_pid(pid)),
+                Ok(Some(status)) => Ok(status),
                 Ok(None) => {
-                    self.enter_child();
                     let status = match self.run_program(p) {
                         Ok(s) => s,
                         Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
@@ -765,6 +869,11 @@ impl Shell {
     /// Runs a simple command. `last`: in a subshell that ends after it,
     /// so an external command may replace the process.
     fn run_simple(&mut self, cmd: &SimpleCommand, last: bool) -> Exec {
+        if self.traps.debug.is_some() {
+            self.run_debug_trap(|| {
+                crate::print::command(&Command::Simple(cmd.clone())).into_bytes()
+            })?;
+        }
         let argv = match self.expand_words(&cmd.words) {
             Ok(a) => a,
             Err(f) => return flow_status(f),
@@ -834,19 +943,21 @@ impl Shell {
             if let Err(f) = self.apply_redirects(&cmd.redirects, false) {
                 return flow_status(f);
             }
+            self.reset_signals_for_exec();
             self.exec_external(&path, &argv, &env)
         } else {
-            match sys::fork() {
+            let text = || crate::print::command(&Command::Simple(cmd.clone()));
+            match self.fork_foreground(text) {
                 Err(e) => {
                     self.error(format!("fork: {}", sys::strerror(e)));
                     Ok(1)
                 }
-                Ok(Some(pid)) => Ok(self.wait_pid(pid)),
+                Ok(Some(status)) => Ok(status),
                 Ok(None) => {
-                    self.enter_child();
                     if self.apply_redirects(&cmd.redirects, false).is_err() {
                         sys::exit(1);
                     }
+                    self.reset_signals_for_exec();
                     let status = self.exec_external(&path, &argv, &env).unwrap_or(1);
                     sys::exit(status)
                 }
@@ -902,6 +1013,51 @@ impl Shell {
         assigns: &[(Vec<u8>, Vec<u8>)],
         args: &[Vec<u8>],
     ) -> Exec {
+        // exec [-cl] [-a name] [command [arguments]]
+        let mut clear_env = false;
+        let mut login = false;
+        let mut arg0: Option<Vec<u8>> = None;
+        let mut i = 0;
+        while let Some(a) = args.get(i) {
+            if a == b"--" {
+                i += 1;
+                break;
+            }
+            if a.len() < 2 || a[0] != b'-' {
+                break;
+            }
+            let mut k = 1;
+            while k < a.len() {
+                match a[k] {
+                    b'c' => clear_env = true,
+                    b'l' => login = true,
+                    b'a' => {
+                        if k + 1 < a.len() {
+                            arg0 = Some(a[k + 1..].to_vec());
+                        } else {
+                            i += 1;
+                            match args.get(i) {
+                                Some(n) => arg0 = Some(n.clone()),
+                                None => {
+                                    self.error("exec: -a: option requires an argument");
+                                    return Ok(2);
+                                }
+                            }
+                        }
+                        k = a.len();
+                        continue;
+                    }
+                    c => {
+                        self.error(format!("exec: -{}: invalid option", c as char));
+                        self.error("exec: usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]");
+                        return Ok(2);
+                    }
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        let args = &args[i..];
         if let Err(f) = self.apply_redirects(&cmd.redirects, false) {
             return flow_status(f);
         }
@@ -928,12 +1084,21 @@ impl Shell {
             self.error(format!("exec: {}: not found", lossy(name)));
             return Err(Flow::Exit(127));
         };
-        let env = self.environ_with(assigns);
-        if self.opts.interactive {
-            sys::default_signal(sys::sig::SIGINT);
-            sys::default_signal(sys::sig::SIGQUIT);
+        let env = if clear_env {
+            Vec::new()
+        } else {
+            self.environ_with(assigns)
+        };
+        let mut argv = args.to_vec();
+        if let Some(a0) = arg0 {
+            argv[0] = a0;
         }
-        let status = self.exec_external(&path, args, &env)?;
+        if login {
+            argv[0].insert(0, b'-');
+        }
+        self.reset_signals_for_exec();
+        let status = self.exec_external(&path, &argv, &env)?;
+        self.sync_signals();
         Err(Flow::Exit(status))
     }
 
@@ -1050,7 +1215,19 @@ impl Shell {
         let old_loop = std::mem::take(&mut self.loop_depth);
         self.vars.push_scope();
         self.func_depth += 1;
-        let r = self.run_command(body);
+        let saved_traps = self.enter_function_traps();
+        let r = match self.run_command(body) {
+            Err(Flow::Return(n)) => Ok(n),
+            other => other,
+        };
+        let r = match (r, self.traps.ret.is_some()) {
+            (Ok(st), true) => {
+                self.status = st;
+                self.run_return_trap().map(|()| st)
+            }
+            (r, _) => r,
+        };
+        self.restore_function_traps(saved_traps);
         self.func_depth -= 1;
         self.vars.pop_scope();
         self.loop_depth = old_loop;
@@ -1072,7 +1249,17 @@ impl Shell {
         };
         let old_pos = args.map(|a| std::mem::replace(&mut self.positional, a));
         self.source_depth += 1;
-        let r = self.run_source(&src);
+        let r = match self.run_source(&src) {
+            Err(Flow::Return(n)) => Ok(n),
+            other => other,
+        };
+        let r = match (r, self.traps.ret.is_some()) {
+            (Ok(st), true) => {
+                self.status = st;
+                self.run_return_trap().map(|()| st)
+            }
+            (r, _) => r,
+        };
         self.source_depth -= 1;
         if let Some(p) = old_pos {
             self.positional = p;
@@ -1131,23 +1318,6 @@ fn quote_for_trace(s: &[u8]) -> Vec<u8> {
     }
     out.push(b'\'');
     out
-}
-
-fn signal_message(sig: i32) -> String {
-    let name = match sig {
-        1 => "Hangup",
-        3 => "Quit",
-        4 => "Illegal instruction",
-        6 => "Aborted",
-        7 => "Bus error",
-        8 => "Floating point exception",
-        9 => "Killed",
-        11 => "Segmentation fault",
-        14 => "Alarm clock",
-        15 => "Terminated",
-        _ => return format!("Signal {sig}\n"),
-    };
-    format!("{name}\n")
 }
 
 /// `OsStr` from bytes, on Unix.

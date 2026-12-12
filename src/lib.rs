@@ -30,14 +30,18 @@ pub mod applets;
 pub mod arith;
 pub mod ast;
 pub mod builtins;
+pub mod builtins_jobs;
 mod expand;
 pub mod glob;
+pub mod jobs;
 pub mod parser;
 pub mod path;
+pub mod print;
 mod redir;
 pub mod shell;
 pub mod sys;
 pub mod test;
+pub mod trap;
 pub mod vars;
 
 pub use shell::{Flow, Shell};
@@ -148,7 +152,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                         b's' if on => stdin_mode = true,
                         b'i' if on => force_interactive = true,
                         b'l' => {}
-                        b'e' | b'u' | b'x' | b'f' | b'C' | b'n' => set_opts.push((vec![c], on)),
+                        b'e' | b'u' | b'x' | b'f' | b'C' | b'n' | b'm' | b'E' | b'T' => {
+                            set_opts.push((vec![c], on))
+                        }
                         _ => {
                             print(2, &format!("azsh: -{}: invalid option\n{USAGE}", c as char));
                             return 2;
@@ -173,6 +179,11 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     let mut rest: Vec<Vec<u8>> = args[i.min(args.len())..].to_vec();
 
     let mut sh = Shell::new(arg0, keep_path);
+    // Catch Ctrl-C: a script decides between two commands whether it ends.
+    sh.sync_signals();
+    let monitor_off = set_opts
+        .iter()
+        .any(|(n, on)| !on && (n == b"m" || n == b"monitor"));
     for (name, on) in set_opts {
         let flag = if on { b'-' } else { b'+' };
         let argv: Vec<Vec<u8>> = if name.len() == 1 {
@@ -238,8 +249,12 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
 
     sh.opts.interactive = force_interactive || (sys::isatty(0) && sys::isatty(2));
     if sh.opts.interactive {
-        sys::ignore_signal(sys::sig::SIGINT);
-        sys::ignore_signal(sys::sig::SIGQUIT);
+        // Job control is on by default in an interactive shell (`+m` on
+        // the command line turns it off).
+        if !monitor_off {
+            sh.set_monitor(true);
+        }
+        sh.sync_signals();
     }
     sh.run_interactive(0)
 }
