@@ -910,6 +910,9 @@ impl Shell {
         if !self.jobs.update(pid, st) {
             return false;
         }
+        if !matches!(st, WaitStatus::Stopped(_) | WaitStatus::Continued) {
+            self.coproc_ended(pid);
+        }
         if matches!(st, WaitStatus::Stopped(_))
             && let Some(id) = self.jobs.find_pid(pid)
             && self.jobs.is_stopped(id)
@@ -917,6 +920,22 @@ impl Shell {
             self.jobs.set_current(id);
         }
         true
+    }
+
+    /// A coprocess that ended: its descriptors are closed, `NAME` and
+    /// `NAME_PID` unset.
+    fn coproc_ended(&mut self, pid: u32) {
+        let Some(i) = self.coprocs.iter().position(|c| c.pid == pid) else {
+            return;
+        };
+        let c = self.coprocs.remove(i);
+        for fd in c.fds {
+            sys::close(fd);
+        }
+        let mut pid_var = c.name.clone();
+        pid_var.extend_from_slice(b"_PID");
+        let _ = self.vars.unset(&c.name);
+        let _ = self.vars.unset(&pid_var);
     }
 
     /// The logical current directory, as `cd` keeps it in `$PWD`.
@@ -1147,6 +1166,25 @@ impl Shell {
                 None
             }
         }
+    }
+
+    /// [`Shell::find_job`], as `jobs`, `disown` and `wait -n` look one
+    /// up: an ambiguous spec is then also not found (two messages).
+    pub fn find_job_strict(&mut self, who: &str, spec: &[u8]) -> Option<usize> {
+        let r = self.resolve_job(spec);
+        if let Err(msg) = &r {
+            self.error(format!("{who}: {msg}"));
+            if msg.ends_with("ambiguous job spec") {
+                self.error(format!("{who}: {}: no such job", lossy(spec)));
+            }
+        }
+        r.ok()
+    }
+
+    /// Whether `spec` names more than one job.
+    pub fn find_job_ambiguous(&self, spec: &[u8]) -> bool {
+        self.resolve_job(spec)
+            .is_err_and(|m| m.ends_with("ambiguous job spec"))
     }
 
     /// [`Shell::find_job`] without the message.

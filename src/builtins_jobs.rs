@@ -99,7 +99,7 @@ pub fn jobs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         for spec in &a[i..] {
             // bash takes `jobs 1` for `jobs %1`, with a warning.
             let found = if spec.first() == Some(&b'%') {
-                sh.find_job("jobs", spec)
+                sh.find_job_strict("jobs", spec)
             } else {
                 sh.error(format!(
                     "jobs: warning: {}: job specification requires leading `%'",
@@ -163,7 +163,12 @@ fn jobs_execute(sh: &mut Shell, words: &[Vec<u8>]) -> Exec {
     let mut argv = Vec::with_capacity(words.len());
     for w in words {
         let job = if w.first() == Some(&b'%') {
-            sh.find_job_quiet(w)
+            // Only an ambiguous spec is reported; others stay words.
+            let r = sh.find_job_quiet(w);
+            if r.is_none() && sh.find_job_ambiguous(w) {
+                sh.find_job("jobs", w);
+            }
+            r
         } else {
             None
         };
@@ -270,7 +275,7 @@ pub fn disown(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let ids: Vec<usize> = if i < a.len() {
         let mut v = Vec::new();
         for spec in &a[i..] {
-            match sh.find_job("disown", spec) {
+            match sh.find_job_strict("disown", spec) {
                 Some(id) => v.push(id),
                 None => status = 1,
             }
@@ -621,7 +626,7 @@ fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]
     let mut ids = Vec::new();
     for arg in args {
         if arg.first() == Some(&b'%') {
-            if let Some(id) = sh.find_job("wait", arg) {
+            if let Some(id) = sh.find_job_strict("wait", arg) {
                 ids.push(id);
             }
             continue;

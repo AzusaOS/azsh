@@ -1107,7 +1107,9 @@ pub fn time_pipeline(sh: &mut Shell, posix: bool, pl: Option<&Pipeline>) -> Exec
 /// `NAME` becomes an array of the shell's ends of the pipes (`[0]` to
 /// read from, `[1]` to write to), and `NAME_PID` the process id.
 pub fn coproc(sh: &mut Shell, name: &[u8], body: &Command) -> Exec {
-    let (to_child, from_child) = match (sys::pipe(), sys::pipe()) {
+    // As bash: each end moved to the highest free descriptor under 64.
+    let high = |(r, w): (i32, i32)| (below_64(r), below_64(w));
+    let (from_child, to_child) = match (sys::pipe().map(high), sys::pipe().map(high)) {
         (Ok(a), Ok(b)) => (a, b),
         (a, b) => {
             for (r, w) in [a, b].into_iter().flatten() {
@@ -1141,14 +1143,10 @@ pub fn coproc(sh: &mut Shell, name: &[u8], body: &Command) -> Exec {
         Ok(Some(pid)) => {
             sys::close(to_child.0);
             sys::close(from_child.1);
-            let rd = sys::dup_above(from_child.0, 60).unwrap_or(from_child.0);
-            if rd != from_child.0 {
-                sys::close(from_child.0);
-            }
-            let wr = sys::dup_above(to_child.1, 60).unwrap_or(to_child.1);
-            if wr != to_child.1 {
-                sys::close(to_child.1);
-            }
+            let (rd, wr) = (from_child.0, to_child.1);
+            // Not for the commands the shell runs.
+            let _ = sys::set_cloexec(rd, true);
+            let _ = sys::set_cloexec(wr, true);
             let mut text = b"coproc ".to_vec();
             text.extend_from_slice(name);
             text.push(b' ');
@@ -1171,9 +1169,29 @@ pub fn coproc(sh: &mut Shell, name: &[u8], body: &Command) -> Exec {
                 name,
                 vec![rd.to_string().into_bytes(), wr.to_string().into_bytes()],
             )?;
+            sh.coprocs.push(crate::shell::Coproc {
+                name: name.to_vec(),
+                pid,
+                fds: [rd, wr],
+            });
             Ok(0)
         }
     }
+}
+
+/// Moves `fd` to the highest free descriptor under 64 (bash's
+/// `move_to_high_fd`); `fd` itself when there is none.
+fn below_64(fd: i32) -> i32 {
+    for n in (4..64).rev() {
+        if n == fd {
+            return fd;
+        }
+        if !sys::is_open(n) && sys::dup2(fd, n).is_ok() {
+            sys::close(fd);
+            return n;
+        }
+    }
+    fd
 }
 
 #[cfg(test)]

@@ -1,0 +1,43 @@
+[1]   Running                    read -t 5 <> <(:) &
+[2]-  Running                    { read -t 5 <> <(:); } &
+[3]+  Running                    read -t 5 <> <(:) | read -t 5 <> <(:) &
+[1]   Running                    read -t 5 <> <(:) &
+[2]-  Running                    { read -t 5 <> <(:); } &
+[3]+  Running                    read -t 5 <> <(:) | read -t 5 <> <(:) &
+jobs -s: 0
+[3]+  Running                    read -t 5 <> <(:) | read -t 5 <> <(:) &
+[2]-  Running                    { read -t 5 <> <(:); } &
+[1]   Running                    read -t 5 <> <(:) &
+[2]-  Running                    { read -t 5 <> <(:); } &
+[3]+  Running                    read -t 5 <> <(:) | read -t 5 <> <(:) &
+jobspec.sh: line 8: jobs: read: ambiguous job spec
+jobspec.sh: line 8: jobs: %?read: no such job
+ambiguous: 1
+jobspec.sh: line 8: jobs: read: ambiguous job spec
+jobspec.sh: line 8: jobs: %read: no such job
+jobspec.sh: line 8: jobs: %4: no such job
+jobspec.sh: line 8: jobs: %?zz: no such job
+jobspec.sh: line 9: jobs: read: ambiguous job spec
+%read
+jobspec.sh: line 10: kill: read: ambiguous job spec
+kill: 1
+jobspec.sh: line 10: wait: read: ambiguous job spec
+wait: 127
+jobspec.sh: line 11: disown: read: ambiguous job spec
+jobspec.sh: line 11: disown: %read: no such job
+disown: 1
+jobspec.sh: line 11: wait: read: ambiguous job spec
+jobspec.sh: line 11: wait: %read: no such job
+wait -n: 127
+pids: 3
+[1]-  Running                    read -t 5 <> <(:) &
+[3]+  Running                    read -t 5 <> <(:) | read -t 5 <> <(:) &
+after disown -r: 0
+jobspec.sh: line 15: jobs: %1: no such job
+gone: 1
+fds: 63 60
+got hello
+st=0 after: unset unset
+A=63 60 B=62 58
+A=unset B=unset
+[exit 0]

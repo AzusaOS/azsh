@@ -108,6 +108,14 @@ pub struct Options {
     pub nolog: bool,
 }
 
+/// A coprocess (`coproc NAME`): its variables and the shell's ends of
+/// its pipes.
+pub(crate) struct Coproc {
+    pub name: Vec<u8>,
+    pub pid: u32,
+    pub fds: [i32; 2],
+}
+
 /// A running shell.
 pub struct Shell {
     /// Variables.
@@ -187,6 +195,9 @@ pub struct Shell {
     /// Stopped jobs `kill` signalled: shown again once the command is
     /// done (its redirections undone), as bash does.
     pub(crate) job_notes: Vec<usize>,
+    /// The coprocesses running: once one is reaped, its variables are
+    /// unset and its descriptors closed, as in bash.
+    pub(crate) coprocs: Vec<Coproc>,
     /// The line each function's definition starts on.
     pub(crate) func_lines: HashMap<Vec<u8>, usize>,
     /// `$BASH_SUBSHELL`: how many subshells deep this process is.
@@ -283,6 +294,7 @@ impl Shell {
             jobs_inherited: false,
             in_comsub: false,
             job_notes: Vec::new(),
+            coprocs: Vec::new(),
             func_lines: HashMap::new(),
             subshell_level: 0,
             subshell_pending: false,
