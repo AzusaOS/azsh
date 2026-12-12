@@ -686,6 +686,7 @@ impl<'a> Parser<'a> {
                     var: None,
                     op: RedirOp::DupOut,
                     target: RedirTarget::Word(vec![WordPart::Lit(b"1".to_vec())]),
+                    line: self.line(),
                 };
                 match commands.last_mut() {
                     Some(Command::Simple(s)) => s.redirects.push(redir),
@@ -895,9 +896,13 @@ impl<'a> Parser<'a> {
     fn parse_function_body(&mut self, name: Vec<u8>) -> R<Command> {
         let line = self.line();
         self.skip_linebreaks()?;
-        let body = self.parse_command()?;
-        if !matches!(body, Command::Compound(..)) {
+        let mut body = self.parse_command()?;
+        let Command::Compound(_, redirs) = &mut body else {
             return self.err("syntax error: function body must be a compound command");
+        };
+        // As bash, their errors are on the line the definition starts on.
+        for r in redirs {
+            r.line = line;
         }
         Ok(Command::FuncDef(name, Rc::new(body), line))
     }
@@ -1719,6 +1724,7 @@ impl<'a> Parser<'a> {
             var,
             op,
             target,
+            line: self.line(),
         }))
     }
 

@@ -975,6 +975,7 @@ fn only_input_redirect(prog: &Program) -> Option<&Word> {
                     var: None,
                     op: RedirOp::In,
                     target: RedirTarget::Word(w),
+                    ..
                 },
             ],
         ) => Some(w),

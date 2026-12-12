@@ -389,6 +389,9 @@ pub struct Redirect {
     pub op: RedirOp,
     /// The file, descriptor or here-document.
     pub target: RedirTarget,
+    /// The line it is on (0 when unknown), for the messages of a
+    /// compound command's redirections.
+    pub line: usize,
 }
 
 /// A redirection operator.

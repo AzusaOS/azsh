@@ -1,0 +1,14 @@
+start
+redir_lines.sh: line 6: /nonexistent/a: No such file or directory
+redir_lines.sh: line 10: /nonexistent/b: No such file or directory
+redir_lines.sh: line 13: /nonexistent/c: No such file or directory
+redir_lines.sh: line 15: /nonexistent/d: No such file or directory
+redir_lines.sh: line 18: /nonexistent/e: No such file or directory
+redir_lines.sh: line 21: /nonexistent/f: No such file or directory
+redir_lines.sh: line 22: /nonexistent/g: No such file or directory
+redir_lines.sh: line 26: /nonexistent/h: No such file or directory
+redir_lines.sh: line 27: /nonexistent/i: No such file or directory
+end
+redir_lines.sh: line 31: /nonexistent/j: No such file or directory
+33
+[exit 0]
