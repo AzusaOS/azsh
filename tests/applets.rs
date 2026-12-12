@@ -469,3 +469,36 @@ fn env_options_and_lookup() {
         "A=1\nB=2\nA=1\nenv: option requires an argument -- 'u'\nTry 'env --help' for more information.\nenv: '-u': No such file or directory\nA=1#\n/\nenv: 'nosuch': No such file or directory\n127\nenv: './ne': Permission denied\n126\nok 1\n",
     );
 }
+
+#[test]
+fn head_tail_cat_gnu() {
+    check(
+        "seq 1 20 > n.txt; printf \"x\\ny\\n\" > s.txt; mkdir d",
+        "(tail -n 2 n.txt s.txt; tail -n1 nonex s.txt; echo $?; tail -n x n.txt; tail -c 1k n.txt | wc -c; tail +19 n.txt; tail -c +48 n.txt; tail -2l n.txt; printf \"a\\0b\\0c\\0\" | tail -z -n 2 | tr \"\\0\" \"#\"; echo) 2>&1",
+        "==> n.txt <==\n19\n20\n\n==> s.txt <==\nx\ny\ntail: cannot open 'nonex' for reading: No such file or directory\n==> s.txt <==\ny\n1\ntail: invalid number of lines: 'x'\n51\n19\n20\n\n20\n19\n20\nb#c#\n",
+    );
+    check(
+        "seq 1 20 > n.txt; printf \"x\\ny\\n\" > s.txt; mkdir d",
+        "(head -n -17 n.txt; head -c -45 n.txt; head -q -n1 n.txt s.txt; head -n1 nonex s.txt; head -5c n.txt; echo; head -x; { head -n 2; cat; } < s.txt; head -n1 d; echo $?) 2>&1",
+        "1\n2\n3\n1\n2\n3\n1\nx\nhead: cannot open 'nonex' for reading: No such file or directory\n==> s.txt <==\nx\n1\n2\n3\nhead: invalid option -- 'x'\nTry 'head --help' for more information.\nx\ny\nhead: error reading 'd': Is a directory\n1\n",
+    );
+    check(
+        "printf \"a\\n\\n\\n\\tb\\x01\\x7f\\xc3\\xa9\\n\\nc\" > f; printf \"x\\ty\\n\" > g",
+        "(cat -n f; cat -b f; cat -s f; cat -A f; cat -e f g; cat -ns f g; cat -x) 2>&1",
+        "     1	a\n     2	\n     3	\n     4		bé\n     5	\n     6	c     1	a\n\n\n     2		bé\n\n     3	ca\n\n	bé\n\nca$\n$\n$\n^Ib^A^?M-CM-)$\n$\nca$\n$\n$\n	b^A^?M-CM-)$\n$\ncx	y$\n     1	a\n     2	\n     3		bé\n     4	\n     5	cx	y\ncat: invalid option -- 'x'\nTry 'cat --help' for more information.\n",
+    );
+    check(
+        "",
+        "(uname -s -o; uname -x; uname a; uname --sysn; echo $?) 2>&1",
+        "Linux GNU/Linux\nuname: invalid option -- 'x'\nTry 'uname --help' for more information.\nuname: extra operand 'a'\nTry 'uname --help' for more information.\nLinux\n0\n",
+    );
+}
+
+#[test]
+fn tail_follows() {
+    check(
+        "",
+        "echo a > f; echo x > g; tail -f f > out & sleep 0.5; echo b >> f; sleep 0.6; kill $!; tail -f g h 2>&1 > out2 & sleep 0.5; echo y >> g; sleep 0.6; kill $!; cat out out2",
+        "tail: cannot open 'h' for reading: No such file or directory\na\nb\n==> g <==\nx\n\n==> g <==\ny\n",
+    );
+}

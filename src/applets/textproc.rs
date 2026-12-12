@@ -1,7 +1,7 @@
 //! Applets that filter text: tail, tee, tr, cut, sort, uniq, seq, yes.
 //! Byte-oriented, as GNU coreutils in the C locale.
 
-use super::{err, fail, number, read_input, split_lines};
+use super::{err, fail, number, qf, quote, read_input, split_lines};
 use crate::sys;
 
 /// The operands, or `-` (standard input) when there are none.
@@ -75,112 +75,453 @@ fn getopts(name: &str, argv: &[Vec<u8>], flags: &[u8], with_value: &[u8]) -> Opt
 
 // ---- tail -------------------------------------------------------------------------
 
-/// `tail [-n [+]N | -c [+]N | -N] [-f] [-q|-v] [FILE]...`
+/// A `head`/`tail` count, `[+|-]N[SUFFIX]` (`b` 512, `kB` 1000, `K` 1024,
+/// `MB`, `M`...): (leading `+`, leading `-`, value). Too big a value is
+/// the largest one.
+pub(super) fn parse_count(v: &[u8]) -> Option<(bool, bool, u64)> {
+    let (plus, minus, rest) = match v.first() {
+        Some(b'+') => (true, false, &v[1..]),
+        Some(b'-') => (false, true, &v[1..]),
+        _ => (false, false, v),
+    };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &d in &rest[..digits] {
+        n = n.saturating_mul(10).saturating_add(u64::from(d - b'0'));
+    }
+    let suffix = &rest[digits..];
+    let mult: u64 = match suffix {
+        b"" => 1,
+        b"b" => 512,
+        b"c" | b"w" => {
+            if suffix == b"w" {
+                2
+            } else {
+                1
+            }
+        }
+        _ => {
+            let (letter, tail) = (suffix[0], &suffix[1..]);
+            let power = b"KMGTPEZYRQ"
+                .iter()
+                .position(|&c| c == letter.to_ascii_uppercase())?;
+            let base: u64 = match tail {
+                b"" | b"iB" => 1024,
+                b"B" => 1000,
+                _ => return None,
+            };
+            let mut m: u64 = 1;
+            for _ in 0..=power {
+                m = m.saturating_mul(base);
+            }
+            m
+        }
+    };
+    Some((plus, minus, n.saturating_mul(mult)))
+}
+
+/// Borrows descriptor `fd` (open for as long as the borrow is used).
+fn handle(fd: i32) -> oscall::BorrowedHandle<'static> {
+    // SAFETY: descriptors are process-global; a closed one only makes a
+    // call fail with EBADF.
+    unsafe { oscall::BorrowedHandle::borrow_raw(fd) }
+}
+
+/// A file `tail` reads.
+struct TailFile {
+    name: Vec<u8>,
+    fd: i32,
+    /// What was read up to.
+    pos: u64,
+    /// Device and inode, for `--follow=name`.
+    id: (u64, u64),
+    regular: bool,
+}
+
+/// The start of the last `n` lines of the `size` first bytes of `fd`,
+/// read backwards.
+fn last_lines_start(fd: i32, size: u64, n: u64, delim: u8) -> Result<u64, sys::Error> {
+    if n == 0 {
+        return Ok(size);
+    }
+    let mut seen = 0;
+    let mut end = size;
+    let mut buf = vec![0u8; 64 * 1024];
+    while end > 0 {
+        let len = buf.len().min(end as usize);
+        let start = end - len as u64;
+        let mut got = 0;
+        while got < len {
+            match oscall::io::read_at(handle(fd), &mut buf[got..len], start + got as u64) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(e) => return Err(e),
+            }
+        }
+        for i in (0..got).rev() {
+            let off = start + i as u64;
+            // A delimiter ending the file ends the last line, it does not
+            // start one.
+            if buf[i] == delim && off + 1 != size {
+                seen += 1;
+                if seen == n {
+                    return Ok(off + 1);
+                }
+            }
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+/// Writes `data`; false (after reporting it) when that failed.
+fn out(data: &[u8]) -> bool {
+    match sys::write_all(1, data) {
+        Ok(()) => true,
+        Err(e) => {
+            err(
+                "tail",
+                format!("error writing 'standard output': {}", sys::strerror(e)),
+            );
+            false
+        }
+    }
+}
+
+/// Copies `fd` from `from` (or its position, for a pipe) to the end,
+/// skipping the first `skip` delimited records (`delim`) or bytes
+/// (`None`). Returns where it ended, or `None` after an error.
+fn copy_rest(f: &TailFile, from: u64, skip: u64, delim: Option<u8>) -> Option<u64> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut pos = from;
+    let mut skip = skip;
+    loop {
+        let r = if f.regular {
+            oscall::io::read_at(handle(f.fd), &mut buf, pos)
+        } else {
+            sys::read(f.fd, &mut buf)
+        };
+        let n = match r {
+            Ok(0) => return Some(pos),
+            Ok(n) => n,
+            Err(e) => {
+                err(
+                    "tail",
+                    format!("error reading {}: {}", qf(&f.name), sys::strerror(e)),
+                );
+                return None;
+            }
+        };
+        pos += n as u64;
+        let mut chunk = &buf[..n];
+        while skip > 0 && !chunk.is_empty() {
+            match delim {
+                None => {
+                    let k = (skip as usize).min(chunk.len());
+                    chunk = &chunk[k..];
+                    skip -= k as u64;
+                }
+                Some(d) => match chunk.iter().position(|&b| b == d) {
+                    Some(i) => {
+                        chunk = &chunk[i + 1..];
+                        skip -= 1;
+                    }
+                    None => chunk = &[],
+                },
+            }
+        }
+        if !chunk.is_empty() && !out(chunk) {
+            return None;
+        }
+    }
+}
+
+/// `tail [-n [+]N | -c [+]N | -N] [-f|-F] [-q|-v] [-z] [-s SECS] [--pid=PID] [FILE]...`
 pub fn tail(argv: &[Vec<u8>]) -> i32 {
-    // `-N` and `+N` (obsolete forms) are `-n N`, `-n +N`.
+    use super::HasArg::{No, Optional, Yes};
+    const LONG: &[super::LongOpt] = &[
+        ("bytes", b'c', Yes),
+        ("follow", b'f', Optional),
+        ("lines", b'n', Yes),
+        ("max-unchanged-stats", b'M', Yes),
+        ("pid", b'p', Yes),
+        ("quiet", b'q', No),
+        ("silent", b'q', No),
+        ("retry", b'R', No),
+        ("sleep-interval", b's', Yes),
+        ("verbose", b'v', No),
+        ("zero-terminated", b'z', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    // The obsolete forms: `-N[bcl][f]`, `+N[bcl][f]` alone before at most
+    // one file.
     let mut args = argv.to_vec();
     if let Some(a) = args.get(1).cloned()
         && a.len() > 1
         && (a[0] == b'-' || a[0] == b'+')
-        && a[1..].iter().all(u8::is_ascii_digit)
+        && a[1].is_ascii_digit()
+        && (args.len() == 2 || (args.len() == 3 && !args[2].starts_with(b"-")))
     {
-        let mut n = if a[0] == b'+' {
-            b"+".to_vec()
-        } else {
-            Vec::new()
-        };
-        n.extend_from_slice(&a[1..]);
-        args.splice(1..2, [b"-n".to_vec(), n]);
+        let digits = a[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let mut rest = &a[1 + digits..];
+        let mut letter = b'n';
+        let mut n = a[1..1 + digits].to_vec();
+        if let Some(&l) = rest.first()
+            && b"bcl".contains(&l)
+        {
+            letter = if l == b'l' { b'n' } else { b'c' };
+            if l == b'b' {
+                n.push(b'b');
+            }
+            rest = &rest[1..];
+        }
+        if rest.is_empty() || rest == b"f" {
+            if a[0] == b'+' {
+                n.insert(0, b'+');
+            }
+            let mut new = vec![vec![b'-', letter], n];
+            if rest == b"f" {
+                new.push(b"-f".to_vec());
+            }
+            args.splice(1..2, new);
+        }
     }
-    let Some((opts, ops)) = getopts("tail", &args, b"fFqv", b"nc") else {
+    let Some((opts, ops)) = super::getopt("tail", &args, "c:n:fFqvs:z", LONG, false) else {
         return 1;
     };
     let mut bytes = false;
-    let mut count = (false, 10usize);
+    let mut count = (false, 10u64);
     let mut follow = false;
+    let mut by_name = false;
+    let mut retry = false;
     let mut headers: Option<bool> = None;
+    let mut delim = b'\n';
+    let mut interval = std::time::Duration::from_millis(200);
+    let mut pid: Option<i32> = None;
     for (c, v) in &opts {
+        let v = v.clone().unwrap_or_default();
         match c {
+            b'h' => return super::help("tail", "[OPTION]... [FILE]..."),
+            b'V' => return super::version("tail"),
             b'n' | b'c' => {
                 bytes = *c == b'c';
-                let (from, digits) = match v.strip_prefix(b"+") {
-                    Some(d) => (true, d),
-                    None => (false, v.strip_prefix(b"-").unwrap_or(v)),
-                };
-                let Some(n) = number::<usize>(digits) else {
+                let Some((plus, _, n)) = parse_count(&v) else {
                     let what = if bytes { "bytes" } else { "lines" };
-                    err(
-                        "tail",
-                        format!("invalid number of {what}: '{}'", String::from_utf8_lossy(v)),
-                    );
+                    err("tail", format!("invalid number of {what}: {}", quote(&v)));
                     return 1;
                 };
-                count = (from, n);
+                count = (plus, n);
             }
-            b'f' | b'F' => follow = true,
+            b'f' => {
+                follow = true;
+                match v.as_slice() {
+                    b"" | b"descriptor" => by_name = false,
+                    b"name" => by_name = true,
+                    _ => {
+                        err(
+                            "tail",
+                            format!("invalid argument {} for {}", quote(&v), quote(b"--follow")),
+                        );
+                        let valid = format!(
+                            "Valid arguments are:\n  - {}\n  - {}\n",
+                            quote(b"descriptor"),
+                            quote(b"name")
+                        );
+                        let _ = sys::write_all(2, valid.as_bytes());
+                        super::usage_hint("tail");
+                        return 1;
+                    }
+                }
+            }
+            b'F' => {
+                follow = true;
+                by_name = true;
+                retry = true;
+            }
+            b'R' => retry = true,
             b'q' => headers = Some(false),
             b'v' => headers = Some(true),
+            b'z' => delim = 0,
+            b's' => match std::str::from_utf8(&v)
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                Some(s) if s >= 0.0 && s.is_finite() => {
+                    interval = std::time::Duration::from_secs_f64(s);
+                }
+                _ => {
+                    err("tail", format!("invalid number of seconds: {}", quote(&v)));
+                    return 1;
+                }
+            },
+            b'p' => match number::<i32>(&v) {
+                Some(p) => pid = Some(p),
+                None => {
+                    err("tail", format!("invalid PID: {}", quote(&v)));
+                    return 1;
+                }
+            },
             _ => {}
         }
     }
-    let files = inputs(ops);
-    let headers = headers.unwrap_or(files.len() > 1);
+    let names = inputs(ops);
+    let headers = headers.unwrap_or(names.len() > 1);
     let mut status = 0;
-    for (k, p) in files.iter().enumerate() {
-        if headers {
-            let name = if p == b"-" {
-                "standard input".into()
-            } else {
-                String::from_utf8_lossy(p)
-            };
-            let h = format!("{}==> {name} <==\n", if k > 0 { "\n" } else { "" });
-            let _ = sys::write_all(1, h.as_bytes());
+    let mut first_header = true;
+    let mut files: Vec<Option<TailFile>> = Vec::new();
+    let show = |name: &[u8]| -> String {
+        if name == b"-" {
+            "standard input".into()
+        } else {
+            String::from_utf8_lossy(name).into_owned()
         }
-        let Some(data) = read_input("tail", p) else {
-            status = 1;
-            continue;
-        };
-        let start = match (bytes, count) {
-            (true, (true, n)) => n.saturating_sub(1).min(data.len()),
-            (true, (false, n)) => data.len().saturating_sub(n),
-            (false, (from, n)) => line_start(&data, from, n),
-        };
-        if emit(&data[start..]) != 0 {
-            return 1;
-        }
-        if follow && p != b"-" && files.len() == 1 {
-            return follow_file(p, data.len());
-        }
-    }
-    status
-}
-
-/// Where the lines to print begin: from line `n` (`from`), or the last
-/// `n` lines.
-fn line_start(data: &[u8], from: bool, n: usize) -> usize {
-    if from {
-        if n <= 1 {
-            return 0;
-        }
-        let mut seen = 0;
-        for (i, &b) in data.iter().enumerate() {
-            if b == b'\n' {
-                seen += 1;
-                if seen == n - 1 {
-                    return i + 1;
+    };
+    for name in &names {
+        let fd = if name == b"-" {
+            0
+        } else {
+            match sys::open(name, sys::OpenMode::Read) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    err(
+                        "tail",
+                        format!("cannot open {} for reading: {}", qf(name), sys::strerror(e)),
+                    );
+                    status = 1;
+                    files.push(None);
+                    continue;
                 }
             }
+        };
+        let meta = oscall::fs::handle_metadata(handle(fd)).ok();
+        let regular = meta.as_ref().is_some_and(oscall::fs::Metadata::is_file);
+        let id = meta.as_ref().map_or((0, 0), |m| (m.device(), m.inode()));
+        let size = meta.as_ref().map_or(0, oscall::fs::Metadata::len);
+        if headers {
+            let h = format!(
+                "{}==> {} <==\n",
+                if first_header { "" } else { "\n" },
+                show(name)
+            );
+            first_header = false;
+            if !out(h.as_bytes()) {
+                return 1;
+            }
         }
-        return data.len();
+        let mut f = TailFile {
+            name: name.clone(),
+            fd,
+            pos: 0,
+            id,
+            regular,
+        };
+        // Regular files are read from their current offset (`tail < f`).
+        let base = if regular {
+            oscall::io::seek(handle(fd), oscall::io::SeekFrom::Current(0)).unwrap_or(0)
+        } else {
+            0
+        };
+        let end = match (bytes, count, regular) {
+            (_, (true, n), _) => {
+                let skip = n.saturating_sub(1);
+                if bytes {
+                    copy_rest(&f, base, skip, None)
+                } else {
+                    copy_rest(&f, base, skip, Some(delim))
+                }
+            }
+            (true, (false, n), true) => {
+                let start = size.saturating_sub(n).max(base);
+                copy_rest(&f, start, 0, None)
+            }
+            (false, (false, n), true) => match last_lines_start(fd, size, n, delim) {
+                Ok(start) => copy_rest(&f, start.max(base), 0, None),
+                Err(e) => {
+                    err(
+                        "tail",
+                        format!("error reading {}: {}", qf(name), sys::strerror(e)),
+                    );
+                    None
+                }
+            },
+            (_, (false, n), false) => {
+                let mut data = Vec::new();
+                match sys::read_to_end(fd, &mut data) {
+                    Ok(()) => {
+                        let start = if bytes {
+                            data.len()
+                                .saturating_sub(usize::try_from(n).unwrap_or(usize::MAX))
+                        } else {
+                            last_start_in(&data, n, delim)
+                        };
+                        if out(&data[start..]) {
+                            Some(data.len() as u64)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        err(
+                            "tail",
+                            format!("error reading {}: {}", qf(name), sys::strerror(e)),
+                        );
+                        None
+                    }
+                }
+            }
+        };
+        match end {
+            Some(e) => f.pos = e,
+            None => {
+                status = 1;
+                if fd != 0 {
+                    sys::close(fd);
+                }
+                files.push(None);
+                continue;
+            }
+        }
+        // Pipes and terminals are not followed.
+        let followable = f.regular || (by_name && name != b"-");
+        if follow && followable {
+            files.push(Some(f));
+        } else {
+            if fd != 0 {
+                sys::close(fd);
+            }
+            files.push(None);
+        }
     }
+    if !follow {
+        return status;
+    }
+    if files.iter().all(Option::is_none) && !(by_name && retry) {
+        if names.iter().any(|n| n != b"-") {
+            err("tail", "no files remaining");
+            return 1;
+        }
+        return status;
+    }
+    // As GNU, the last file counts as the one shown last.
+    let last = Some(names.len() - 1);
+    follow_files(
+        &names, &mut files, by_name, retry, interval, pid, headers, last,
+    )
+}
+
+/// The start of the last `n` records of `data`.
+fn last_start_in(data: &[u8], n: u64, delim: u8) -> usize {
     if n == 0 {
         return data.len();
     }
-    // A last line without a newline counts.
-    let body = data.strip_suffix(b"\n").unwrap_or(data);
+    let body = data.strip_suffix(&[delim]).unwrap_or(data);
     let mut seen = 0;
     for i in (0..body.len()).rev() {
-        if body[i] == b'\n' {
+        if body[i] == delim {
             seen += 1;
             if seen == n {
                 return i + 1;
@@ -190,27 +531,133 @@ fn line_start(data: &[u8], from: bool, n: usize) -> usize {
     0
 }
 
-/// `tail -f`: prints what is appended to `path` until interrupted.
-fn follow_file(path: &[u8], mut pos: usize) -> i32 {
+/// Whether process `pid` runs: it exists (no ESRCH) and is not a zombie
+/// (a child of the shell running this applet, not reaped yet).
+fn process_alive(pid: i32) -> bool {
+    if let Err(e) = sys::kill(pid, 0) {
+        return e.raw_os_error() != 3;
+    }
+    let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    // `pid (comm) S ...`: the state follows the last `)`.
+    let state = stat
+        .iter()
+        .rposition(|&b| b == b')')
+        .and_then(|i| stat.get(i + 2));
+    state != Some(&b'Z')
+}
+
+/// `tail -f`: prints what is appended to the files until interrupted
+/// (or until process `pid` is gone).
+#[allow(clippy::too_many_arguments)]
+fn follow_files(
+    names: &[Vec<u8>],
+    files: &mut [Option<TailFile>],
+    by_name: bool,
+    retry: bool,
+    interval: std::time::Duration,
+    pid: Option<i32>,
+    headers: bool,
+    mut last_shown: Option<usize>,
+) -> i32 {
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
-        if crate::trap::is_pending(sys::sig::SIGINT) || crate::trap::is_pending(15) {
-            return 130;
-        }
-        let _ = oscall::time::sleep(std::time::Duration::from_millis(500));
-        let Ok(data) =
-            std::fs::read(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path))
-        else {
-            continue;
-        };
-        if data.len() < pos {
-            pos = 0;
-        }
-        if data.len() > pos {
-            if emit(&data[pos..]) != 0 {
-                return 1;
+        for s in [sys::sig::SIGINT, 15] {
+            if crate::trap::is_pending(s) {
+                return 128 + s;
             }
-            pos = data.len();
         }
+        let alive = pid.is_none_or(process_alive);
+        for (k, slot) in files.iter_mut().enumerate() {
+            if by_name {
+                let name = &names[k];
+                let now = oscall::fs::metadata(&name[..])
+                    .ok()
+                    .map(|m| (m.device(), m.inode()));
+                match (slot.as_ref().map(|f| f.id), now) {
+                    (Some(old), Some(new)) if old != new => {
+                        err(
+                            "tail",
+                            format!("{} has been replaced;  following new file", qf(name)),
+                        );
+                        if let Some(f) = slot.take() {
+                            sys::close(f.fd);
+                        }
+                    }
+                    (Some(_), None) => {
+                        err(
+                            "tail",
+                            format!(
+                                "{} has become inaccessible: No such file or directory",
+                                qf(name)
+                            ),
+                        );
+                        if let Some(f) = slot.take() {
+                            sys::close(f.fd);
+                        }
+                        continue;
+                    }
+                    (None, Some(_)) if retry => {
+                        err(
+                            "tail",
+                            format!("{} has appeared;  following new file", qf(name)),
+                        );
+                    }
+                    _ => {}
+                }
+                if slot.is_none()
+                    && now.is_some()
+                    && let Ok(fd) = sys::open(name, sys::OpenMode::Read)
+                {
+                    let m = oscall::fs::handle_metadata(handle(fd)).ok();
+                    *slot = Some(TailFile {
+                        name: name.clone(),
+                        fd,
+                        pos: 0,
+                        id: m.as_ref().map_or((0, 0), |m| (m.device(), m.inode())),
+                        regular: m.as_ref().is_some_and(oscall::fs::Metadata::is_file),
+                    });
+                }
+            }
+            let Some(f) = slot.as_mut() else {
+                continue;
+            };
+            let size = oscall::fs::handle_metadata(handle(f.fd)).map_or(f.pos, |m| m.len());
+            if f.regular && size < f.pos {
+                err(
+                    "tail",
+                    format!("{}: file truncated", String::from_utf8_lossy(&f.name)),
+                );
+                f.pos = 0;
+            }
+            loop {
+                let r = if f.regular {
+                    oscall::io::read_at(handle(f.fd), &mut buf, f.pos)
+                } else {
+                    sys::read(f.fd, &mut buf)
+                };
+                let n = match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                if headers && last_shown != Some(k) {
+                    let h = format!("\n==> {} <==\n", String::from_utf8_lossy(&f.name));
+                    if !out(h.as_bytes()) {
+                        return 1;
+                    }
+                    last_shown = Some(k);
+                }
+                if !out(&buf[..n]) {
+                    return 1;
+                }
+                f.pos += n as u64;
+            }
+        }
+        if !alive {
+            return 0;
+        }
+        let _ = oscall::time::sleep(interval);
     }
 }
 
@@ -1227,10 +1674,12 @@ mod tests {
 
     #[test]
     fn tail_offsets() {
-        assert_eq!(line_start(b"a\nb\nc\n", false, 2), 2);
-        assert_eq!(line_start(b"a\nb\nc", false, 1), 4);
-        assert_eq!(line_start(b"a\nb\nc\n", true, 2), 2);
-        assert_eq!(line_start(b"a\n", false, 5), 0);
+        assert_eq!(last_start_in(b"a\nb\nc\n", 2, b'\n'), 2);
+        assert_eq!(last_start_in(b"a\nb\nc", 1, b'\n'), 4);
+        assert_eq!(last_start_in(b"a\n", 5, b'\n'), 0);
+        assert_eq!(parse_count(b"+2K"), Some((true, false, 2048)));
+        assert_eq!(parse_count(b"1kB"), Some((false, false, 1000)));
+        assert_eq!(parse_count(b"x"), None);
     }
 
     #[test]
