@@ -87,8 +87,55 @@ impl Shell {
                 *fd = -1;
             }
         }
-        self.procsubs.retain(|&(fd, pid)| {
-            fd >= 0 || !matches!(sys::wait(pid as i32, true), Ok(Some(_)) | Err(_))
-        });
+        self.reap_procsubs();
+        self.procsubs.retain(|&(fd, pid)| fd >= 0 || pid != 0);
+    }
+
+    /// Reaps the process substitutions that ended, without blocking, and
+    /// keeps their statuses for `wait PID`.
+    pub fn reap_procsubs(&mut self) {
+        let pids: Vec<u32> = self
+            .procsubs
+            .iter()
+            .filter(|&&(_, pid)| pid != 0)
+            .map(|&(_, pid)| pid)
+            .collect();
+        for pid in pids {
+            match sys::wait(pid as i32, true) {
+                Ok(Some((_, st))) => {
+                    self.procsub_ended(pid, st);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.procsub_ended(pid, sys::WaitStatus::Exited(127));
+                }
+            }
+        }
+    }
+
+    /// Whether `pid` is a process substitution not yet reaped.
+    pub fn is_procsub(&self, pid: u32) -> bool {
+        pid != 0 && self.procsubs.iter().any(|&(_, p)| p == pid)
+    }
+
+    /// Whether a process substitution is still to be reaped.
+    pub fn procsubs_running(&self) -> bool {
+        self.procsubs.iter().any(|&(_, p)| p != 0)
+    }
+
+    /// Records that process substitution `pid` ended (reaped by any
+    /// `wait4`): its status is kept for `wait PID`. Returns whether `pid`
+    /// was one.
+    pub fn procsub_ended(&mut self, pid: u32, st: sys::WaitStatus) -> bool {
+        if !self.is_procsub(pid) {
+            return false;
+        }
+        for e in &mut self.procsubs {
+            if e.1 == pid {
+                e.1 = 0;
+            }
+        }
+        self.jobs.save_status(pid, st.code());
+        true
     }
 }

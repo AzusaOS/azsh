@@ -485,7 +485,7 @@ pub fn sigint_trap(sh: &mut Shell) -> Result<bool, Flow> {
     else {
         return Ok(false);
     };
-    sh.run_trap(&cmd, crate::trap::TrapKind::Signal)?;
+    sh.run_trap(&cmd, crate::trap::TrapKind::Signal(sys::sig::SIGINT))?;
     let _ = sys::write_all(2, b"\n");
     Ok(true)
 }

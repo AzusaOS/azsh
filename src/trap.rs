@@ -281,8 +281,8 @@ impl Traps {
 /// `return` without a number use in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrapKind {
-    /// A signal.
-    Signal,
+    /// A signal, by number.
+    Signal(i32),
     /// `EXIT`
     Exit,
     /// `ERR`
@@ -464,6 +464,19 @@ impl Shell {
         };
         let old_flag = flag.map(|f| std::mem::replace(f, true));
         self.traps.running += 1;
+        // `$BASH_TRAPSIG`: the trap's number while it runs (bash's
+        // `NSIG` and up for its own conditions, 0 for `EXIT`).
+        let trapsig = match kind {
+            TrapKind::Signal(s) => s,
+            TrapKind::Exit => 0,
+            TrapKind::Debug => sig::NSIG + 1,
+            TrapKind::Err => sig::NSIG + 2,
+            TrapKind::Return => sig::NSIG + 3,
+        };
+        let old_trapsig = self.var_scalar(b"BASH_TRAPSIG");
+        let _ = self
+            .vars
+            .set(b"BASH_TRAPSIG", trapsig.to_string().into_bytes());
         // `ERR`, `DEBUG` and `RETURN` traps see the line of the command;
         // the others start at line 1.
         let r = match kind {
@@ -473,6 +486,10 @@ impl Shell {
             _ => self.run_source(cmd),
         };
         self.traps.running -= 1;
+        let _ = match old_trapsig {
+            Some(v) => self.vars.set(b"BASH_TRAPSIG", v),
+            None => self.vars.unset(b"BASH_TRAPSIG"),
+        };
         if let Some(old) = old_flag {
             match kind {
                 TrapKind::Debug => self.traps.in_debug = old,
@@ -532,7 +549,7 @@ impl Shell {
                 }
                 let n = sys::CHILDREN_REAPED.swap(0, Ordering::Relaxed).max(1);
                 for _ in 0..n {
-                    if let Err(f) = self.run_trap(&cmd, TrapKind::Signal) {
+                    if let Err(f) = self.run_trap(&cmd, TrapKind::Signal(s)) {
                         let later = bits & !(bit(s) | (bit(s) - 1));
                         PENDING.fetch_or(later, Ordering::SeqCst);
                         return Err(f);
@@ -544,7 +561,7 @@ impl Shell {
             // changes the flow.
             let later = bits & !(bit(s) | (bit(s) - 1));
             if let Some(cmd) = self.traps.command(s).map(<[u8]>::to_vec) {
-                if let Err(f) = self.run_trap(&cmd, TrapKind::Signal) {
+                if let Err(f) = self.run_trap(&cmd, TrapKind::Signal(s)) {
                     PENDING.fetch_or(later, Ordering::SeqCst);
                     return Err(f);
                 }

@@ -1,0 +1,33 @@
+jobctl.sh: line 7: fg: job 1 started without job control
+fg no-jc: 1
+jobctl.sh: line 8: bg: job 1 started without job control
+bg no-jc: 1
+jobctl.sh: line 9: fg: -s: invalid option
+fg: usage: fg [job_spec]
+fg -s: 2
+jobctl.sh: line 10: bg: -x: invalid option
+bg: usage: bg [job_spec ...]
+bg -x: 2
+jobctl.sh: line 11: fg: warning: 1: job specification requires leading `%'
+jobctl.sh: line 11: fg: job 1 started without job control
+fg 1: 1
+jobctl.sh: line 12: disown: warning: @12: job specification requires leading `%'
+jobctl.sh: line 12: disown: @12: no such job
+disown @12: 1
+comsub: jobctl.sh: line 15: fg: no current jobs
+1
+nap 0.2
+%1: 142
+jobctl.sh: line 18: bg: job 1 already in background
+jobctl.sh: line 19: bg: job 1 already in background
+wait skips disowned: 1
+jobctl.sh: line 24: wait: WV: cannot unset: readonly variable
+readonly -p: 1
+procsub: 123
+procsubs: 0
+trapsig 10
+after: unset
+fds: -1 1
+got hi
+trapsig 0
+[exit 0]
