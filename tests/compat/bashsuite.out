@@ -83,4 +83,5 @@ xx is hashed (/nonexistent/x)
 file
 hits	command
    3	/nonexistent/x
-[exit 0]
+set +o posix
+[exit 1]

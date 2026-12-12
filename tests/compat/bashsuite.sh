@@ -188,3 +188,7 @@ type xx
 type -t xx
 hash
 hash -r
+# execscript: POSIXLY_CORRECT=1 before an external command does not turn on
+# posix mode in the shell.
+POSIXLY_CORRECT=1 /nonexistent/cmd 2>/dev/null
+shopt -po posix

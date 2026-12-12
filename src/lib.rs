@@ -340,6 +340,18 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                 return if missing { 127 } else { 126 };
             }
         };
+        // As bash: a script that looks binary is not run.
+        if shell::is_binary(&src[..src.len().min(80)]) {
+            print(
+                2,
+                &format!(
+                    "{}: {}: cannot execute binary file\n",
+                    lossy(&script),
+                    lossy(&script)
+                ),
+            );
+            return 126;
+        }
         sh.specials.source = script.clone();
         sh.arg0 = script;
         if bash_env && let Some(n) = edit::run_bash_env(&mut sh) {

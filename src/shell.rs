@@ -1832,8 +1832,15 @@ impl Shell {
                         let cur = self.var_scalar(&a.name).unwrap_or_default();
                         v = self.convert_value(&a.name, v, Some(cur))?;
                     }
-                    if !self.vars.var(&a.name).is_some_and(|v| v.readonly) {
-                        visible.extend(self.push_temp_assigns(&[(a.name.clone(), v.clone())]));
+                    // Set as a plain value: no side effects of special
+                    // variables (POSIXLY_CORRECT) for an external command.
+                    if !self
+                        .vars
+                        .var(&a.name)
+                        .is_some_and(|v| v.readonly || v.dynamic || v.nameref)
+                    {
+                        visible.push((a.name.clone(), self.vars.var(&a.name).cloned()));
+                        let _ = self.vars.set(&a.name, v.clone());
                     }
                     assigns.push((a.name.clone(), v));
                     Ok(())
@@ -2686,7 +2693,7 @@ impl Shell {
 
 /// The first bytes of a file (what bash looks at to tell a binary file,
 /// or a `#!` line).
-fn read_head(path: &[u8]) -> Vec<u8> {
+pub(crate) fn read_head(path: &[u8]) -> Vec<u8> {
     use std::io::Read;
     let mut buf = Vec::new();
     if let Ok(f) = std::fs::File::open(std::ffi::OsStr::from_bytes_compat(path)) {
@@ -2697,7 +2704,7 @@ fn read_head(path: &[u8]) -> Vec<u8> {
 
 /// Whether a file starting with `head` is binary, as bash tells: an ELF
 /// header, or a NUL byte in its first line (two lines after `#!`).
-fn is_binary(head: &[u8]) -> bool {
+pub(crate) fn is_binary(head: &[u8]) -> bool {
     if head.starts_with(b"\x7fELF") {
         return true;
     }

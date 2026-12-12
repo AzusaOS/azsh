@@ -324,3 +324,20 @@ fn system_path_from_the_environment() {
     let (o, _, _) = run_nested("echo $PATH", &[("AZSH_SYSTEM_PATH", "")]);
     assert_eq!(o, "@/bin:@/sbin\n");
 }
+
+#[test]
+fn binary_files_and_directories() {
+    // bash's execscript: a binary file is neither run as a script nor
+    // sourced; a directory is not sourced.
+    let (o, e, st) = run_nested(r#""$AZSH" "$AZSH"; echo $?"#, &[]);
+    assert_eq!(o, "126\n");
+    assert!(e.ends_with(": cannot execute binary file\n"), "{e}");
+    let (o, e, _) = run_nested(r#". "$AZSH"; echo $?; source /; echo $?"#, &[]);
+    assert_eq!(o, "126\n1\n");
+    assert!(
+        e.contains("line 1: .: /") && e.contains(": cannot execute binary file\n"),
+        "{e}"
+    );
+    assert!(e.ends_with("line 1: source: /: is a directory\n"), "{e}");
+    assert_eq!(st, 0);
+}
