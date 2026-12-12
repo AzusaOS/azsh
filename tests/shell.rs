@@ -341,3 +341,31 @@ fn binary_files_and_directories() {
     assert!(e.ends_with("line 1: source: /: is a directory\n"), "{e}");
     assert_eq!(st, 0);
 }
+
+#[test]
+fn options_and_argv0_from_the_environment() {
+    // bash's invocation tests: exported SHELLOPTS and BASHOPTS turn those
+    // options on in a shell started, before its own options.
+    let (o, _, _) = run_nested(
+        r#"set -f; shopt -s nullglob; export SHELLOPTS BASHOPTS
+"$AZSH" -c 'echo $-; shopt -p nullglob'
+"$AZSH" +f -c 'echo $-'"#,
+        &[],
+    );
+    assert_eq!(o, "fhBc\nshopt -s nullglob\nhBc\n");
+    let (o, _, _) = run_nested(
+        r#""$AZSH" -c 'echo $0 $BASH_ARGV0'"#,
+        &[("BASH_ARGV0", "this-azsh")],
+    );
+    assert_eq!(o, "this-azsh this-azsh\n");
+    // A script not in the current directory is looked for in PATH.
+    let dir = std::env::temp_dir().join(format!("azsh-script-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("myscript"), "echo from path $0\n").unwrap();
+    let (o, _, _) = run_nested(
+        &format!(r#"cd /; PATH={} "$AZSH" myscript"#, dir.display()),
+        &[("AZSH_SYSTEM_PATH", "1")],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(o, format!("from path {}/myscript\n", dir.display()));
+}

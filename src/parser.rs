@@ -2363,6 +2363,9 @@ impl<'a> Parser<'a> {
             (Some(b'#' | b'!'), Some(b'}')) => {}
             (Some(b'#'), Some(b':' | b'-' | b'=' | b'+' | b'?' | b'%' | b'/'))
                 if self.peek_at(2) != Some(b'}') => {}
+            // `${!-word}`: `$!` with a default (`${!-}` is `${!x}` of `$-`).
+            (Some(b'!'), Some(b':' | b'-' | b'=' | b'+' | b'?'))
+                if self.peek_at(2) != Some(b'}') => {}
             (Some(b'#'), _) => {
                 length = true;
                 self.pos += 1;

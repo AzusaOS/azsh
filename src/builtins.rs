@@ -518,7 +518,7 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         return Ok(1);
     }
     let args = (a.len() > 2).then(|| a[2..].to_vec());
-    sh.source_file(&path, args)
+    sh.source_file_as(&name, &path, args)
 }
 
 /// bash's `get_numeric_arg`: the count argument of `shift`, `break` and

@@ -84,4 +84,12 @@ file
 hits	command
    3	/nonexistent/x
 set +o posix
-[exit 1]
+braceexpand:hashall:interactive-comments
+checkwinsize:cmdhist:complete_fullquote:extquote:force_fignore:globasciiranges:globskipdots:hostcomplete:interactive_comments:patsub_replacement:progcomp:promptvars:sourcepath
+hashall:interactive-comments:noglob
+checkwinsize:cmdhist:complete_fullquote:extquote:force_fignore:globasciiranges:globskipdots:hostcomplete:interactive_comments:nullglob:patsub_replacement:progcomp:promptvars:sourcepath
+bashsuite.sh: line 200: SHELLOPTS: readonly variable
+bashsuite.sh: line 201: unset: BASHOPTS: cannot unset: readonly variable
+declare -r SHELLOPTS="braceexpand:hashall:interactive-comments"
+posparams pp ok 27
+[exit 0]

@@ -192,3 +192,13 @@ hash -r
 # posix mode in the shell.
 POSIXLY_CORRECT=1 /nonexistent/cmd 2>/dev/null
 shopt -po posix
+
+# invocation1.sub, invocation2.sub: SHELLOPTS and BASHOPTS.
+echo "$SHELLOPTS"
+echo "$BASHOPTS"
+(set -f +B; shopt -s nullglob; echo "$SHELLOPTS"; echo "$BASHOPTS")
+SHELLOPTS=x
+unset BASHOPTS
+declare -p SHELLOPTS
+# more-exp.tests, posixexp2.sub: `${!-word}` is `$!` with a default.
+echo ${!-posparams} ${!:-pp} "${!-ok 27}"

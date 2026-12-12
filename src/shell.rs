@@ -2640,6 +2640,12 @@ impl Shell {
 
     /// Runs a file with `.`/`source`.
     pub fn source_file(&mut self, path: &[u8], args: Option<Vec<Vec<u8>>>) -> Exec {
+        self.source_file_as(".", path, args)
+    }
+
+    /// [`Shell::source_file`] for the builtin called `name` (`.` or
+    /// `source`), which messages are about.
+    pub fn source_file_as(&mut self, name: &str, path: &[u8], args: Option<Vec<Vec<u8>>>) -> Exec {
         let src = match std::fs::read(std::ffi::OsStr::from_bytes_compat(path)) {
             Ok(s) => s,
             Err(e) => {
@@ -2651,6 +2657,14 @@ impl Shell {
                 return Ok(1);
             }
         };
+        // As bash: a file that looks binary is not run.
+        if is_binary(&src[..src.len().min(80)]) {
+            self.error(format!(
+                "{name}: {}: cannot execute binary file",
+                lossy(path)
+            ));
+            return Ok(126);
+        }
         // `extdebug`: the arguments, or the file's name without any.
         let pushed = self.shopt.extdebug
             && match &args {
@@ -2693,7 +2707,7 @@ impl Shell {
 
 /// The first bytes of a file (what bash looks at to tell a binary file,
 /// or a `#!` line).
-pub(crate) fn read_head(path: &[u8]) -> Vec<u8> {
+fn read_head(path: &[u8]) -> Vec<u8> {
     use std::io::Read;
     let mut buf = Vec::new();
     if let Ok(f) = std::fs::File::open(std::ffi::OsStr::from_bytes_compat(path)) {

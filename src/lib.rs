@@ -315,9 +315,17 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             sh.arg0 = rest.remove(0);
         }
         sh.positional = rest;
+        inherit_argv0(&mut sh);
     } else if !stdin_mode && !rest.is_empty() {
-        let script = rest.remove(0);
+        let mut script = rest.remove(0);
         sh.positional = rest;
+        // Not in the current directory: looked for in PATH, as bash does.
+        if !script.contains(&b'/')
+            && oscall::fs::metadata(&script[..]).is_err()
+            && let Some(found) = script_in_path(&mut sh, &script)
+        {
+            script = found;
+        }
         let src = match std::fs::read(
             <std::ffi::OsStr as shell::FromBytesCompat>::from_bytes_compat(&script),
         ) {
@@ -354,6 +362,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         }
         sh.specials.source = script.clone();
         sh.arg0 = script;
+        inherit_argv0(&mut sh);
         if bash_env && let Some(n) = edit::run_bash_env(&mut sh) {
             return sh.finish(n);
         }
@@ -389,6 +398,30 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
 
 /// An option of the command line that is applied as `set` or `shopt`
 /// would.
+/// `BASH_ARGV0` in the environment sets `$0` (bash).
+fn inherit_argv0(sh: &mut Shell) {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(v) = std::env::var_os("BASH_ARGV0") {
+        sh.arg0 = v.as_bytes().to_vec();
+    }
+}
+
+/// The first regular file called `name` in a `PATH` directory, else a
+/// command of that name from apkg's `@/` entries.
+fn script_in_path(sh: &mut Shell, name: &[u8]) -> Option<Vec<u8>> {
+    let path = sh.vars.get(b"PATH")?.to_vec();
+    path.split(|&b| b == b':')
+        .filter(|d| !d.is_empty() && !d.starts_with(b"@"))
+        .map(|d| {
+            let mut full = d.to_vec();
+            full.push(b'/');
+            full.extend_from_slice(name);
+            full
+        })
+        .find(|f| oscall::fs::metadata(&f[..]).is_ok_and(|m| m.is_file()))
+        .or_else(|| sh.resolver.search(name, &path))
+}
+
 enum StartOpt {
     /// `-x`, `-o name` (on), `+O name` (off, `shopt`)...
     Set(Vec<u8>, bool, bool),
