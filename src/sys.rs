@@ -134,6 +134,14 @@ pub fn is_open(fd: i32) -> bool {
     unsafe { syscall!(FCNTL, fd, F_GETFD) }.is_ok()
 }
 
+/// Whether `fd` is open for writing (`fdopen(fd, "w")` would work).
+pub fn is_writable(fd: i32) -> bool {
+    const F_GETFL: usize = 3;
+    const O_ACCMODE: usize = 3;
+    // SAFETY: F_GETFL reads the file status flags.
+    unsafe { syscall!(FCNTL, fd, F_GETFL) }.is_ok_and(|fl| fl & O_ACCMODE != 0)
+}
+
 /// Closes `fd`, ignoring errors (as a shell does for `N>&-`).
 pub fn close(fd: i32) {
     // SAFETY: closing a descriptor this shell manages by number.

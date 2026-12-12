@@ -1,0 +1,18 @@
+xtracefd.sh: line 2: BASH_XTRACEFD: 4: invalid value for trace file descriptor
+xtracefd.sh: line 3: BASH_XTRACEFD:  5x: invalid value for trace file descriptor
+xtracefd.sh: line 6: BASH_XTRACEFD: 5: cannot open as FILE
+1
++ echo 2
+xtracefd.sh: line 14: 4: Bad file descriptor
++ echo 3
+3
++ set +x
++ echo 1
++ [[ a == b ]]
++ for i in 1
++ :
++ x=2
++ unset BASH_XTRACEFD
+xtracefd.sh: line 18: BASH_XTRACEFD: 9: invalid value for trace file descriptor
++ : ok
+[exit 0]

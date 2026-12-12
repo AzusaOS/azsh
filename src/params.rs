@@ -70,6 +70,8 @@ pub struct Specials {
     /// command running were expanded: what errors bash reports then are
     /// named after.
     pub expanded_under: Option<Vec<u8>>,
+    /// Where `set -x` writes (`BASH_XTRACEFD`); `None`: standard error.
+    pub xtrace_fd: Option<i32>,
     /// The shell's own name (its `argv[0]`): an interactive shell's
     /// messages start with it.
     pub shell_name: Vec<u8>,
@@ -138,6 +140,7 @@ impl Default for Specials {
             compound_args: Vec::new(),
             this_command: None,
             expanded_under: None,
+            xtrace_fd: None,
             shell_name: b"azsh".to_vec(),
             interactive_shell: false,
             input_name: None,
@@ -1067,6 +1070,9 @@ impl Shell {
         if resolved == b"PATH" {
             self.resolver.clear();
         }
+        if resolved == b"BASH_XTRACEFD" {
+            self.sv_xtracefd();
+        }
         // An assignment to OPTIND restarts `getopts` (bash).
         if resolved == b"OPTIND" {
             self.misc.getopts_char = 0;
@@ -1088,6 +1094,37 @@ impl Shell {
             self.vars.export(&resolved, true);
         }
         Ok(())
+    }
+
+    /// `BASH_XTRACEFD` changed: `set -x` writes to the descriptor it
+    /// names. Unset or empty, back to standard error, closing the one
+    /// used until then (bash's `sv_xtracefd`).
+    pub(crate) fn sv_xtracefd(&mut self) {
+        let v = self.vars.get(b"BASH_XTRACEFD").map(<[u8]>::to_vec);
+        let Some(v) = v.filter(|v| !v.is_empty()) else {
+            if let Some(fd) = self.specials.xtrace_fd.take() {
+                sys::close(fd);
+            }
+            return;
+        };
+        // strtol: leading blanks and a sign are allowed.
+        let fd = std::str::from_utf8(&v)
+            .ok()
+            .map(|t| t.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']))
+            .and_then(|t| t.parse::<i32>().ok());
+        match fd {
+            Some(fd) if fd >= 0 && sys::is_open(fd) => {
+                if sys::is_writable(fd) {
+                    self.specials.xtrace_fd = Some(fd);
+                } else {
+                    self.error(format!("BASH_XTRACEFD: {}: cannot open as FILE", lossy(&v)));
+                }
+            }
+            _ => self.error(format!(
+                "BASH_XTRACEFD: {}: invalid value for trace file descriptor",
+                lossy(&v)
+            )),
+        }
     }
 
     /// `name[sub]=value` (`+=` with `append`): `sub` is a key for an
@@ -1462,6 +1499,9 @@ impl Shell {
         }
         if resolved == b"GLOBIGNORE" && self.vars.get(&resolved).is_none() {
             self.shopt.dotglob = false;
+        }
+        if resolved == b"BASH_XTRACEFD" {
+            self.sv_xtracefd();
         }
         if resolved == b"POSIXLY_CORRECT" && self.opts.posix && self.vars.get(&resolved).is_none() {
             crate::builtins::posix_mode(self, false);
