@@ -1,7 +1,7 @@
 //! Applets that filter text: tail, tee, tr, cut, sort, uniq, seq, yes.
 //! Byte-oriented, as GNU coreutils in the C locale.
 
-use super::{err, fail, number, qf, quote, read_input, split_lines};
+use super::{err, fail, number, qf, quote, read_input};
 use crate::sys;
 
 /// The operands, or `-` (standard input) when there are none.
@@ -16,61 +16,6 @@ fn inputs(ops: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 /// Writes `out`; 1 when that failed.
 fn emit(out: &[u8]) -> i32 {
     i32::from(sys::write_all(1, out).is_err())
-}
-
-/// Options and operands, GNU style: options may follow operands, and an
-/// option taking a value (one of `with_value`) takes the rest of its
-/// word or the next one. Long options are returned whole.
-/// Options (letter and value; `-` for a long option) and operands.
-type Parsed = (Vec<(u8, Vec<u8>)>, Vec<Vec<u8>>);
-
-fn getopts(name: &str, argv: &[Vec<u8>], flags: &[u8], with_value: &[u8]) -> Option<Parsed> {
-    let mut opts = Vec::new();
-    let mut ops = Vec::new();
-    let mut i = 1;
-    while i < argv.len() {
-        let a = &argv[i];
-        i += 1;
-        if a == b"--" {
-            ops.extend(argv[i..].iter().cloned());
-            break;
-        }
-        if a.starts_with(b"--") {
-            opts.push((b'-', a[2..].to_vec()));
-            continue;
-        }
-        if a.len() < 2 || a[0] != b'-' {
-            ops.push(a.clone());
-            continue;
-        }
-        let mut j = 1;
-        while j < a.len() {
-            let c = a[j];
-            j += 1;
-            if with_value.contains(&c) {
-                let v = if j < a.len() {
-                    a[j..].to_vec()
-                } else if let Some(v) = argv.get(i) {
-                    i += 1;
-                    v.clone()
-                } else {
-                    err(
-                        name,
-                        format!("option requires an argument -- '{}'", c as char),
-                    );
-                    return None;
-                };
-                opts.push((c, v));
-                break;
-            }
-            if !flags.contains(&c) {
-                err(name, format!("invalid option -- '{}'", c as char));
-                return None;
-            }
-            opts.push((c, Vec::new()));
-        }
-    }
-    Some((opts, ops))
 }
 
 // ---- tail -------------------------------------------------------------------------
@@ -665,9 +610,24 @@ fn follow_files(
 
 /// `tee [-a] [FILE]...`
 pub fn tee(argv: &[Vec<u8>]) -> i32 {
-    let Some((flags, ops)) = super::parse_flags("tee", argv, b"ai") else {
+    use super::HasArg::{No, Optional};
+    const LONG: &[super::LongOpt] = &[
+        ("append", b'a', No),
+        ("ignore-interrupts", b'i', No),
+        ("output-error", b'o', Optional),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = super::getopt("tee", argv, "aip", LONG, false) else {
         return 1;
     };
+    if opts.iter().any(|o| o.0 == b'h') {
+        return super::help("tee", "[OPTION]... [FILE]...");
+    }
+    if opts.iter().any(|o| o.0 == b'V') {
+        return super::version("tee");
+    }
+    let flags: Vec<u8> = opts.iter().map(|o| o.0).collect();
     let mode = if flags.contains(&b'a') {
         sys::OpenMode::Append
     } else {
@@ -774,6 +734,11 @@ fn tr_set(s: &[u8]) -> Result<Vec<(u8, Option<usize>)>, String> {
                     String::from_utf8_lossy(name)
                 ));
             }
+            if rest.len() >= 5 && rest[1] == b'=' && rest[3] == b'=' && rest[4] == b']' {
+                out.push((rest[2], None));
+                i += 5;
+                continue;
+            }
             if rest.len() >= 4
                 && rest[2] == b'*'
                 && let Some(end) = rest.iter().position(|&b| b == b']')
@@ -831,27 +796,57 @@ fn tr_expand(set: &[(u8, Option<usize>)], len: usize) -> Vec<u8> {
 
 /// `tr [-cdsC] SET1 [SET2]`
 pub fn tr(argv: &[Vec<u8>]) -> i32 {
-    let Some((flags, ops)) = super::parse_flags("tr", argv, b"cCds") else {
+    use super::HasArg::No;
+    const LONG: &[super::LongOpt] = &[
+        ("complement", b'c', No),
+        ("delete", b'd', No),
+        ("squeeze-repeats", b's', No),
+        ("truncate-set1", b't', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = super::getopt("tr", argv, "cCdst", LONG, false) else {
         return 1;
     };
-    let complement = flags.contains(&b'c') || flags.contains(&b'C');
-    let delete = flags.contains(&b'd');
-    let squeeze = flags.contains(&b's');
-    let need = if delete && squeeze || !delete && !squeeze {
-        2
-    } else {
+    let has = |c: u8| opts.iter().any(|o| o.0 == c);
+    if has(b'h') {
+        return super::help("tr", "[OPTION]... STRING1 [STRING2]");
+    }
+    if has(b'V') {
+        return super::version("tr");
+    }
+    let complement = has(b'c') || has(b'C');
+    let delete = has(b'd');
+    let squeeze = has(b's');
+    let truncate = has(b't');
+    let usage = |msg: String, more: Option<&str>| {
+        err("tr", msg);
+        if let Some(m) = more {
+            let _ = sys::write_all(2, format!("{m}\n").as_bytes());
+        }
+        super::usage_hint("tr");
         1
     };
-    if ops.len() < need || (ops.is_empty()) {
-        err("tr", "missing operand");
-        return 1;
+    let need = if delete == squeeze { 2 } else { 1 };
+    if ops.is_empty() {
+        return usage("missing operand".into(), None);
     }
-    if ops.len() > need && !(need == 1 && squeeze && !delete) {
-        err(
-            "tr",
-            format!("extra operand '{}'", String::from_utf8_lossy(&ops[need])),
+    if ops.len() < need {
+        let why = if delete {
+            "Two strings must be given when both deleting and squeezing repeats."
+        } else {
+            "Two strings must be given when translating."
+        };
+        return usage(
+            format!("missing operand after {}", quote(&ops[0])),
+            Some(why),
         );
-        return 1;
+    }
+    let max = if delete && !squeeze { 1 } else { 2 };
+    if ops.len() > max {
+        let why = (delete && !squeeze)
+            .then_some("Only one string may be given when deleting without squeezing repeats.");
+        return usage(format!("extra operand {}", quote(&ops[max])), why);
     }
     let parse = |s: &[u8]| match tr_set(s) {
         Ok(v) => Some(v),
@@ -863,6 +858,37 @@ pub fn tr(argv: &[Vec<u8>]) -> i32 {
     let Some(s1) = parse(&ops[0]) else {
         return 1;
     };
+    if s1.iter().any(|x| x.1.is_some()) {
+        err("tr", "the [c*] repeat construct may not appear in string1");
+        return 1;
+    }
+    let translating = !delete && ops.len() > 1;
+    if translating {
+        let s2 = &ops[1];
+        let mut k = 0;
+        while let Some(p) = s2[k..].windows(2).position(|w| w == b"[:") {
+            let start = k + p + 2;
+            let Some(e) = s2[start..].windows(2).position(|w| w == b":]") else {
+                break;
+            };
+            let name = &s2[start..start + e];
+            if name != b"upper" && name != b"lower" {
+                err(
+                    "tr",
+                    "when translating, the only character classes that may appear in\nstring2 are 'upper' and 'lower'",
+                );
+                return 1;
+            }
+            k = start + e + 2;
+        }
+        if s2.windows(2).any(|w| w == b"[=") && s2.windows(2).any(|w| w == b"=]") {
+            err(
+                "tr",
+                "[=c=] expressions may not appear in string2 when translating",
+            );
+            return 1;
+        }
+    }
     let mut set1 = tr_expand(&s1, 0);
     if complement {
         set1 = (0..=255u8).filter(|b| !set1.contains(b)).collect();
@@ -876,6 +902,9 @@ pub fn tr(argv: &[Vec<u8>]) -> i32 {
         }
         None => Vec::new(),
     };
+    if truncate && translating && set1.len() > set2.len() {
+        set1.truncate(set2.len());
+    }
     let mut in1 = [false; 256];
     for &b in &set1 {
         in1[usize::from(b)] = true;
@@ -932,79 +961,155 @@ pub fn tr(argv: &[Vec<u8>]) -> i32 {
 // ---- cut --------------------------------------------------------------------------
 
 /// A list of ranges (`1,3-5,7-`), 1-based, inclusive.
-fn ranges(s: &[u8]) -> Option<Vec<(usize, usize)>> {
+fn ranges(s: &[u8], kind: u8) -> Result<Vec<(usize, usize)>, String> {
+    let what = if kind == b'f' {
+        "field"
+    } else {
+        "byte/character position"
+    };
+    let invalid = |p: &[u8]| format!("invalid {what} value {}", quote(p));
     let mut v = Vec::new();
-    for part in s.split(|&b| b == b',' || b == b' ') {
+    for part in s.split(|&b| b == b',' || b == b' ' || b == b'\t') {
+        if part.is_empty() {
+            return Err(format!(
+                "{}s are numbered from 1",
+                if kind == b'f' {
+                    "field"
+                } else {
+                    "byte/character position"
+                }
+            ));
+        }
+        let num = |t: &[u8]| -> Result<usize, String> {
+            if !t.iter().all(u8::is_ascii_digit) {
+                return Err(if kind == b'f' {
+                    invalid(t)
+                } else {
+                    format!("invalid byte/character position {}", quote(s))
+                });
+            }
+            Ok(number::<u64>(t).map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX)))
+        };
         let (lo, hi) = match part.iter().position(|&b| b == b'-') {
             Some(i) => {
-                let lo = if i == 0 { 1 } else { number(&part[..i])? };
+                if part.len() == 1 {
+                    return Err("invalid range with no endpoint: -".into());
+                }
+                if part[i + 1..].contains(&b'-') {
+                    return Err(format!("invalid {what} range"));
+                }
+                let lo = if i == 0 { 1 } else { num(&part[..i])? };
                 let hi = if i + 1 == part.len() {
                     usize::MAX
                 } else {
-                    number(&part[i + 1..])?
+                    num(&part[i + 1..])?
                 };
+                if lo == 0 {
+                    return Err(format!(
+                        "{}s are numbered from 1",
+                        if kind == b'f' {
+                            "field"
+                        } else {
+                            "byte/character position"
+                        }
+                    ));
+                }
+                if hi < lo {
+                    return Err("invalid decreasing range".into());
+                }
                 (lo, hi)
             }
             None => {
-                let n = number(part)?;
+                let n = num(part)?;
+                if n == 0 {
+                    return Err(format!(
+                        "{}s are numbered from 1",
+                        if kind == b'f' {
+                            "field"
+                        } else {
+                            "byte/character position"
+                        }
+                    ));
+                }
                 (n, n)
             }
         };
-        if lo == 0 || hi < lo {
-            return None;
-        }
         v.push((lo, hi));
     }
-    Some(v)
+    v.sort_unstable();
+    Ok(v)
 }
 
-/// `cut -b|-c|-f LIST [-d DELIM] [-s] [--complement]
+/// `cut -b|-c|-f LIST [-d DELIM] [-s] [-z] [--complement]
 /// [--output-delimiter=S] [FILE]...`
 pub fn cut(argv: &[Vec<u8>]) -> i32 {
-    let Some((opts, ops)) = getopts("cut", argv, b"sn", b"bcfd") else {
+    use super::HasArg::{No, Yes};
+    const LONG: &[super::LongOpt] = &[
+        ("bytes", b'b', Yes),
+        ("characters", b'c', Yes),
+        ("delimiter", b'd', Yes),
+        ("fields", b'f', Yes),
+        ("only-delimited", b's', No),
+        ("complement", 0x80, No),
+        ("output-delimiter", 0x81, Yes),
+        ("zero-terminated", b'z', No),
+        ("help", 0x82, No),
+        ("version", 0x83, No),
+    ];
+    let Some((opts, ops)) = super::getopt("cut", argv, "b:c:d:f:nsz", LONG, false) else {
         return 1;
     };
+    let usage = |msg: String| {
+        err("cut", msg);
+        super::usage_hint("cut");
+        1
+    };
     let mut list: Option<(u8, Vec<(usize, usize)>)> = None;
-    let mut delim = b'\t';
+    let mut delim: Option<u8> = None;
     let mut only_delimited = false;
     let mut complement = false;
+    let mut zero = false;
     let mut out_delim: Option<Vec<u8>> = None;
     for (c, v) in opts {
+        let v = v.unwrap_or_default();
         match c {
             b'b' | b'c' | b'f' => {
-                let Some(r) = ranges(&v) else {
-                    err("cut", "invalid field range");
-                    return 1;
-                };
-                list = Some((c, r));
+                if list.is_some() {
+                    return usage("only one list may be specified".into());
+                }
+                match ranges(&v, c) {
+                    Ok(r) => list = Some((c, r)),
+                    Err(e) => return usage(e),
+                }
             }
             b'd' => {
-                if v.len() != 1 {
-                    err("cut", "the delimiter must be a single character");
-                    return 1;
+                if v.len() > 1 {
+                    return usage("the delimiter must be a single character".into());
                 }
-                delim = v[0];
+                delim = Some(v.first().copied().unwrap_or(0));
             }
             b's' => only_delimited = true,
-            b'-' if v == b"complement" => complement = true,
-            b'-' if v.starts_with(b"output-delimiter=") => out_delim = Some(v[17..].to_vec()),
-            b'-' => {
-                err(
-                    "cut",
-                    format!("unrecognized option '--{}'", String::from_utf8_lossy(&v)),
-                );
-                return 1;
-            }
+            b'z' => zero = true,
+            0x80 => complement = true,
+            0x81 => out_delim = Some(v),
+            0x82 => return super::help("cut", "OPTION... [FILE]..."),
+            0x83 => return super::version("cut"),
             _ => {}
         }
     }
     let Some((kind, list)) = list else {
-        err(
-            "cut",
-            "you must specify a list of bytes, characters, or fields",
-        );
-        return 1;
+        return usage("you must specify a list of bytes, characters, or fields".into());
     };
+    if kind != b'f' && delim.is_some() {
+        return usage("an input delimiter makes sense\n\tonly when operating on fields".into());
+    }
+    if kind != b'f' && only_delimited {
+        return usage(
+            "suppressing non-delimited lines makes sense\n\tonly when operating on fields".into(),
+        );
+    }
+    let delim = delim.unwrap_or(b'\t');
+    let eol = if zero { 0 } else { b'\n' };
     let selected = |i: usize| list.iter().any(|&(lo, hi)| i >= lo && i <= hi) != complement;
     let mut status = 0;
     let mut out = Vec::new();
@@ -1013,12 +1118,16 @@ pub fn cut(argv: &[Vec<u8>]) -> i32 {
             status = 1;
             continue;
         };
-        for line in split_lines(&data) {
+        let mut lines: Vec<&[u8]> = data.split(|&b| b == eol).collect();
+        if data.is_empty() || data.last() == Some(&eol) {
+            lines.pop();
+        }
+        for line in lines {
             if kind == b'f' {
                 if !line.contains(&delim) {
                     if !only_delimited {
                         out.extend_from_slice(line);
-                        out.push(b'\n');
+                        out.push(eol);
                     }
                     continue;
                 }
@@ -1041,7 +1150,7 @@ pub fn cut(argv: &[Vec<u8>]) -> i32 {
                         if let Some(od) = &out_delim
                             && !prev_sel
                             && k > 0
-                            && out.last() != Some(&b'\n')
+                            && out.last() != Some(&eol)
                             && !out.is_empty()
                         {
                             out.extend_from_slice(od);
@@ -1051,7 +1160,7 @@ pub fn cut(argv: &[Vec<u8>]) -> i32 {
                     prev_sel = sel;
                 }
             }
-            out.push(b'\n');
+            out.push(eol);
         }
     }
     if emit(&out) != 0 {
@@ -1071,11 +1180,26 @@ struct KeyOpts {
     reverse: bool,
     fold: bool,
     blanks: bool,
+    dictionary: bool,
+    printable: bool,
+    month: bool,
+    version: bool,
+    random: bool,
 }
 
 impl KeyOpts {
     fn any(&self) -> bool {
-        self.numeric || self.general || self.human || self.reverse || self.fold || self.blanks
+        self.numeric
+            || self.general
+            || self.human
+            || self.reverse
+            || self.fold
+            || self.blanks
+            || self.dictionary
+            || self.printable
+            || self.month
+            || self.version
+            || self.random
     }
 }
 
@@ -1095,6 +1219,11 @@ fn key_opts(s: &[u8], o: &mut KeyOpts) -> Option<()> {
             b'r' => o.reverse = true,
             b'f' => o.fold = true,
             b'b' => o.blanks = true,
+            b'd' => o.dictionary = true,
+            b'i' => o.printable = true,
+            b'M' => o.month = true,
+            b'V' => o.version = true,
+            b'R' => o.random = true,
             _ => return None,
         }
     }
@@ -1277,13 +1406,62 @@ fn general_value(s: &[u8]) -> f64 {
     best
 }
 
+/// `-M`: the month a key names (0 for none).
+fn month_value(s: &[u8]) -> u8 {
+    let s = skip_blanks(s);
+    const M: [&[u8]; 12] = [
+        b"JAN", b"FEB", b"MAR", b"APR", b"MAY", b"JUN", b"JUL", b"AUG", b"SEP", b"OCT", b"NOV",
+        b"DEC",
+    ];
+    if s.len() < 3 {
+        return 0;
+    }
+    let up: Vec<u8> = s[..3].iter().map(u8::to_ascii_uppercase).collect();
+    M.iter()
+        .position(|m| *m == up.as_slice())
+        .map_or(0, |i| i as u8 + 1)
+}
+
+/// The key bytes `-d`/`-i`/`-f` compare.
+fn filtered(s: &[u8], o: &KeyOpts) -> Vec<u8> {
+    s.iter()
+        .filter(|&&c| !o.dictionary || c.is_ascii_alphanumeric() || c == b' ' || c == b'\t')
+        .filter(|&&c| !o.printable || (0x20..0x7f).contains(&c))
+        .map(|&c| if o.fold { c.to_ascii_uppercase() } else { c })
+        .collect()
+}
+
+/// The random key of `-R`: a hash of the text with this run's seed.
+fn random_key(s: &[u8]) -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        let mut b = [0u8; 8];
+        let _ = oscall::rand::fill(&mut b);
+        u64::from_ne_bytes(b)
+    });
+    let mut h = seed ^ 0xcbf2_9ce4_8422_2325;
+    for &c in s {
+        h ^= u64::from(c);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 fn compare_with(a: &[u8], b: &[u8], o: &KeyOpts) -> std::cmp::Ordering {
     let (a, b) = if o.blanks {
         (skip_blanks(a), skip_blanks(b))
     } else {
         (a, b)
     };
-    let ord = if o.numeric {
+    let ord = if o.random {
+        random_key(a).cmp(&random_key(b))
+    } else if o.month {
+        month_value(a).cmp(&month_value(b))
+    } else if o.version {
+        super::ls::filevercmp(a, b)
+    } else if o.dictionary || o.printable {
+        filtered(a, o).cmp(&filtered(b, o))
+    } else if o.numeric {
         num_prefix(a).total_cmp(&num_prefix(b))
     } else if o.general {
         general_value(a).total_cmp(&general_value(b))
@@ -1299,9 +1477,43 @@ fn compare_with(a: &[u8], b: &[u8], o: &KeyOpts) -> std::cmp::Ordering {
     if o.reverse { ord.reverse() } else { ord }
 }
 
-/// `sort [-bfghnrsu] [-k KEY]... [-t SEP] [-o FILE] [FILE]...`
+/// `sort [-bcCdfghiMmnRrsuVz] [-k KEY]... [-t SEP] [-o FILE] [FILE]...`
 pub fn sort(argv: &[Vec<u8>]) -> i32 {
-    let Some((opts, ops)) = getopts("sort", argv, b"bfghnrsuzcC", b"kto") else {
+    use super::HasArg::{No, Optional, Yes};
+    const LONG: &[super::LongOpt] = &[
+        ("ignore-leading-blanks", b'b', No),
+        ("check", 0x80, Optional),
+        ("dictionary-order", b'd', No),
+        ("ignore-case", b'f', No),
+        ("general-numeric-sort", b'g', No),
+        ("human-numeric-sort", b'h', No),
+        ("ignore-nonprinting", b'i', No),
+        ("key", b'k', Yes),
+        ("merge", b'm', No),
+        ("month-sort", b'M', No),
+        ("numeric-sort", b'n', No),
+        ("output", b'o', Yes),
+        ("random-sort", b'R', No),
+        ("random-source", 0x81, Yes),
+        ("reverse", b'r', No),
+        ("sort", 0x82, Yes),
+        ("stable", b's', No),
+        ("buffer-size", b'S', Yes),
+        ("field-separator", b't', Yes),
+        ("temporary-directory", b'T', Yes),
+        ("unique", b'u', No),
+        ("version-sort", b'V', No),
+        ("zero-terminated", b'z', No),
+        ("parallel", 0x83, Yes),
+        ("batch-size", 0x84, Yes),
+        ("compress-program", 0x85, Yes),
+        ("debug", 0x86, No),
+        ("files0-from", 0x87, Yes),
+        ("help", 0x88, No),
+        ("version", 0x89, No),
+    ];
+    let Some((opts, ops)) = super::getopt("sort", argv, "bcCdfghik:mMno:rRsS:t:T:uVz", LONG, false)
+    else {
         return 2;
     };
     let mut global = KeyOpts::default();
@@ -1311,35 +1523,105 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
     let mut stable = false;
     let mut output: Option<Vec<u8>> = None;
     let mut zero = false;
-    let mut check = false;
+    // 0: no check, 1: -c, 2: -C.
+    let mut check = 0;
+    let mut ops = ops;
+    let mut merge = false;
     for (c, v) in opts {
+        let v = v.unwrap_or_default();
         match c {
-            b'k' => match parse_key(&v) {
-                Some(k) => keys.push(k),
-                None => {
+            b'm' => merge = true,
+            b'k' => {
+                let fields = v.split(|&b| b == b',').collect::<Vec<_>>();
+                if fields.iter().any(|f| {
+                    f.split(|&b| b == b'.')
+                        .next()
+                        .is_some_and(|n| !n.is_empty() && n.iter().all(|&b| b == b'0'))
+                }) {
                     err(
                         "sort",
                         format!(
-                            "invalid key specification '{}'",
-                            String::from_utf8_lossy(&v)
+                            "field number is zero: invalid field specification {}",
+                            quote(&v)
                         ),
                     );
                     return 2;
                 }
-            },
+                match parse_key(&v) {
+                    Some(k) => keys.push(k),
+                    None => {
+                        err(
+                            "sort",
+                            format!(
+                                "invalid number at field start: invalid count at start of {}",
+                                quote(&v)
+                            ),
+                        );
+                        return 2;
+                    }
+                }
+            }
             b't' => {
-                if v.len() != 1 {
-                    err("sort", "multi-character tab");
+                if v.is_empty() {
+                    err("sort", "empty tab");
                     return 2;
                 }
-                sep = Some(v[0]);
+                if v.len() != 1 && v != b"\\0" {
+                    err("sort", format!("multi-character tab {}", quote(&v)));
+                    return 2;
+                }
+                sep = Some(if v.len() == 1 { v[0] } else { 0 });
             }
             b'o' => output = Some(v),
             b'u' => unique = true,
             b's' => stable = true,
             b'z' => zero = true,
-            b'c' | b'C' => check = true,
-            b'-' => {}
+            b'c' => check = 1,
+            b'C' => check = 2,
+            0x80 => {
+                check = match v.as_slice() {
+                    b"" | b"diagnose-first" => 1,
+                    b"quiet" | b"silent" => 2,
+                    _ => {
+                        err(
+                            "sort",
+                            format!("invalid argument {} for {}", quote(&v), quote(b"--check")),
+                        );
+                        return 2;
+                    }
+                }
+            }
+            0x82 => {
+                let c = match v.as_slice() {
+                    b"general-numeric" => b'g',
+                    b"human-numeric" => b'h',
+                    b"month" => b'M',
+                    b"numeric" => b'n',
+                    b"random" => b'R',
+                    b"version" => b'V',
+                    _ => {
+                        err(
+                            "sort",
+                            format!("invalid argument {} for {}", quote(&v), quote(b"--sort")),
+                        );
+                        return 2;
+                    }
+                };
+                let _ = key_opts(&[c], &mut global);
+            }
+            0x87 => {
+                let Some(list) = read_input("sort", &v) else {
+                    return 2;
+                };
+                ops = list
+                    .split(|&b| b == 0)
+                    .filter(|n| !n.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect();
+            }
+            0x88 => return super::help("sort", "[OPTION]... [FILE]..."),
+            0x89 => return super::version("sort"),
+            b'S' | b'T' | 0x81 | 0x83 | 0x84 | 0x85 | 0x86 => {}
             c => {
                 let _ = key_opts(&[c], &mut global);
             }
@@ -1353,15 +1635,36 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
     let eol = if zero { 0 } else { b'\n' };
     let mut data = Vec::new();
     let mut status = 0;
-    for p in inputs(ops) {
-        match read_input("sort", &p) {
-            Some(mut d) => {
+    let names = inputs(ops);
+    // Where each file's lines start (for `-c` messages).
+    let mut starts: Vec<(usize, Vec<u8>)> = Vec::new();
+    for p in &names {
+        let d = if p == b"-" {
+            let mut d = Vec::new();
+            sys::read_to_end(0, &mut d).map(|()| d)
+        } else {
+            std::fs::read(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(p))
+                .map_err(|e| sys::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0)))
+        };
+        match d {
+            Ok(mut d) => {
                 if !d.is_empty() && d.last() != Some(&eol) {
                     d.push(eol);
                 }
+                starts.push((data.len(), p.clone()));
                 data.extend_from_slice(&d);
             }
-            None => status = 2,
+            Err(e) => {
+                err(
+                    "sort",
+                    format!(
+                        "cannot read: {}: {}",
+                        String::from_utf8_lossy(p),
+                        sys::strerror(e)
+                    ),
+                );
+                status = 2;
+            }
         }
     }
     if status != 0 {
@@ -1383,23 +1686,72 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
     };
     let full = |a: &[u8], b: &[u8]| -> std::cmp::Ordering {
         let o = cmp_keys(a, b);
-        if o != std::cmp::Ordering::Equal || unique || stable {
+        if o != std::cmp::Ordering::Equal || unique || stable || global.random {
             return o;
         }
         // The last resort: the whole lines, bytewise.
         let o = a.cmp(b);
         if global.reverse { o.reverse() } else { o }
     };
-    if check {
-        for w in lines.windows(2) {
+    if check > 0 {
+        if names.len() > 1 {
+            err(
+                "sort",
+                format!("extra operand {} not allowed with -c", quote(&names[1])),
+            );
+            return 2;
+        }
+        for (k, w) in lines.windows(2).enumerate() {
             let o = full(w[0], w[1]);
             if o == std::cmp::Ordering::Greater || (unique && o == std::cmp::Ordering::Equal) {
+                if check == 1 {
+                    let _ = &starts;
+                    err(
+                        "sort",
+                        format!(
+                            "{}:{}: disorder: {}",
+                            String::from_utf8_lossy(&names[0]),
+                            k + 2,
+                            String::from_utf8_lossy(w[1])
+                        ),
+                    );
+                }
                 return 1;
             }
         }
         return 0;
     }
-    lines.sort_by(|a, b| full(a, b));
+    if merge {
+        // The inputs are sorted: take the least head each time, the
+        // first file's on ties.
+        let mut runs: Vec<&[&[u8]]> = Vec::new();
+        let mut at = 0;
+        for (k, (start, _)) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).map_or(data.len(), |s| s.0);
+            let n = data[*start..end].iter().filter(|&&b| b == eol).count();
+            runs.push(&lines[at..at + n]);
+            at += n;
+        }
+        let mut merged: Vec<&[u8]> = Vec::with_capacity(lines.len());
+        loop {
+            let mut best: Option<usize> = None;
+            for (k, r) in runs.iter().enumerate() {
+                if let Some(h) = r.first()
+                    && best.is_none_or(|b| full(h, runs[b][0]) == std::cmp::Ordering::Less)
+                {
+                    best = Some(k);
+                }
+            }
+            let Some(b) = best else {
+                break;
+            };
+            merged.push(runs[b][0]);
+            runs[b] = &runs[b][1..];
+        }
+        lines = merged;
+    } else {
+        lines.sort_by(|a, b| full(a, b));
+    }
     if unique {
         lines.dedup_by(|b, a| cmp_keys(a, b) == std::cmp::Ordering::Equal);
     }
@@ -1428,18 +1780,123 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
 
 /// `uniq [-cdiu] [-f N] [-s N] [INPUT [OUTPUT]]`
 pub fn uniq(argv: &[Vec<u8>]) -> i32 {
-    let Some((opts, ops)) = getopts("uniq", argv, b"cdiuD", b"fsw") else {
+    use super::HasArg::{No, Optional, Yes};
+    const LONG: &[super::LongOpt] = &[
+        ("count", b'c', No),
+        ("repeated", b'd', No),
+        ("all-repeated", b'D', Optional),
+        ("group", 0x80, Optional),
+        ("ignore-case", b'i', No),
+        ("unique", b'u', No),
+        ("skip-fields", b'f', Yes),
+        ("skip-chars", b's', Yes),
+        ("check-chars", b'w', Yes),
+        ("zero-terminated", b'z', No),
+        ("help", 0x81, No),
+        ("version", 0x82, No),
+    ];
+    let Some((opts, ops)) = super::getopt("uniq", argv, "cdD::f:is:uw:z", LONG, false) else {
         return 1;
     };
-    let has = |c: u8| opts.iter().any(|(o, _)| *o == c);
-    let val = |c: u8| {
-        opts.iter()
-            .rev()
-            .find(|(o, _)| *o == c)
-            .and_then(|(_, v)| number::<usize>(v))
-    };
-    let (count, dups, uniques, icase) = (has(b'c'), has(b'd'), has(b'u'), has(b'i'));
-    let (skip_f, skip_c, width) = (val(b'f').unwrap_or(0), val(b's').unwrap_or(0), val(b'w'));
+    let (mut count, mut dups, mut uniques, mut icase, mut zero) =
+        (false, false, false, false, false);
+    let (mut skip_f, mut skip_c, mut width) = (0usize, 0usize, None::<usize>);
+    // -D: 0 none, 1 none-separated, 2 prepend, 3 separate.
+    let mut all_rep = 0u8;
+    // --group: 0 off, else separate/prepend/append/both as 1..4.
+    let mut group = 0u8;
+    for (c, v) in &opts {
+        let v = v.clone().unwrap_or_default();
+        let num = |what: &str| -> Result<usize, i32> {
+            match std::str::from_utf8(&v)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                Some(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
+                None => {
+                    err(
+                        "uniq",
+                        format!("{}: invalid number of {what}", String::from_utf8_lossy(&v)),
+                    );
+                    Err(1)
+                }
+            }
+        };
+        match c {
+            b'c' => count = true,
+            b'd' => dups = true,
+            b'u' => uniques = true,
+            b'i' => icase = true,
+            b'z' => zero = true,
+            b'f' => match num("fields to skip") {
+                Ok(n) => skip_f = n,
+                Err(e) => return e,
+            },
+            b's' => match num("bytes to skip") {
+                Ok(n) => skip_c = n,
+                Err(e) => return e,
+            },
+            b'w' => match num("bytes to compare") {
+                Ok(n) => width = Some(n),
+                Err(e) => return e,
+            },
+            b'D' => {
+                all_rep = match v.as_slice() {
+                    b"" | b"none" => 1,
+                    b"prepend" => 2,
+                    b"separate" => 3,
+                    _ => {
+                        err(
+                            "uniq",
+                            format!(
+                                "invalid argument {} for {}",
+                                quote(&v),
+                                quote(b"--all-repeated")
+                            ),
+                        );
+                        return 1;
+                    }
+                }
+            }
+            0x80 => {
+                group = match v.as_slice() {
+                    b"" | b"separate" => 1,
+                    b"prepend" => 2,
+                    b"append" => 3,
+                    b"both" => 4,
+                    _ => {
+                        err(
+                            "uniq",
+                            format!("invalid argument {} for {}", quote(&v), quote(b"--group")),
+                        );
+                        return 1;
+                    }
+                }
+            }
+            0x81 => return super::help("uniq", "[OPTION]... [INPUT [OUTPUT]]"),
+            0x82 => return super::version("uniq"),
+            _ => {}
+        }
+    }
+    if ops.len() > 2 {
+        err("uniq", format!("extra operand {}", quote(&ops[2])));
+        super::usage_hint("uniq");
+        return 1;
+    }
+    if group > 0 && (count || dups || uniques || all_rep > 0) {
+        err("uniq", "--group is mutually exclusive with -c/-d/-D/-u");
+        super::usage_hint("uniq");
+        return 1;
+    }
+    if count && all_rep > 0 {
+        err(
+            "uniq",
+            "printing all duplicated lines and repeat counts is meaningless",
+        );
+        super::usage_hint("uniq");
+        return 1;
+    }
+    let eol = if zero { 0 } else { b'\n' };
     let input = ops.first().cloned().unwrap_or_else(|| b"-".to_vec());
     let Some(data) = read_input("uniq", &input) else {
         return 1;
@@ -1447,7 +1904,11 @@ pub fn uniq(argv: &[Vec<u8>]) -> i32 {
     let key = |l: &[u8]| -> Vec<u8> {
         let mut s = l;
         for _ in 0..skip_f {
-            s = skip_blanks(s);
+            let i = s
+                .iter()
+                .position(|&b| b != b' ' && b != b'\t')
+                .unwrap_or(s.len());
+            s = &s[i..];
             let i = s
                 .iter()
                 .position(|&b| b == b' ' || b == b'\t')
@@ -1462,9 +1923,13 @@ pub fn uniq(argv: &[Vec<u8>]) -> i32 {
             s.to_vec()
         }
     };
-    let lines = split_lines(&data);
+    let mut lines: Vec<&[u8]> = data.split(|&b| b == eol).collect();
+    if data.is_empty() || data.last() == Some(&eol) {
+        lines.pop();
+    }
     let mut out = Vec::new();
     let mut i = 0;
+    let mut first_group = true;
     while i < lines.len() {
         let k = key(lines[i]);
         let mut j = i + 1;
@@ -1472,12 +1937,37 @@ pub fn uniq(argv: &[Vec<u8>]) -> i32 {
             j += 1;
         }
         let n = j - i;
-        if (!dups || n > 1) && (!uniques || n == 1) {
+        if group > 0 {
+            // A delimiter between groups, and before the first
+            // (prepend, both) and after the last (append, both).
+            if !first_group || matches!(group, 2 | 4) {
+                out.push(eol);
+            }
+            for l in &lines[i..j] {
+                out.extend_from_slice(l);
+                out.push(eol);
+            }
+            if matches!(group, 3 | 4) && j == lines.len() {
+                out.push(eol);
+            }
+            first_group = false;
+        } else if all_rep > 0 {
+            if n > 1 {
+                if (all_rep == 3 && !first_group) || all_rep == 2 {
+                    out.push(eol);
+                }
+                for l in &lines[i..j] {
+                    out.extend_from_slice(l);
+                    out.push(eol);
+                }
+                first_group = false;
+            }
+        } else if (!dups || n > 1) && (!uniques || n == 1) {
             if count {
                 out.extend_from_slice(format!("{n:>7} ").as_bytes());
             }
             out.extend_from_slice(lines[i]);
-            out.push(b'\n');
+            out.push(eol);
         }
         i = j;
     }
@@ -1542,81 +2032,129 @@ pub fn seq(argv: &[Vec<u8>]) -> i32 {
         }
         i += 1;
     }
+    let usage = |msg: String| {
+        err("seq", msg);
+        super::usage_hint("seq");
+        1
+    };
     let (first, step, last) = match nums.as_slice() {
         [l] => (b"1".to_vec(), b"1".to_vec(), l.clone()),
         [f, l] => (f.clone(), b"1".to_vec(), l.clone()),
         [f, s, l] => (f.clone(), s.clone(), l.clone()),
-        [] => {
-            err("seq", "missing operand");
-            return 1;
-        }
-        _ => {
-            err(
-                "seq",
-                format!("extra operand '{}'", String::from_utf8_lossy(&nums[3])),
-            );
-            return 1;
-        }
+        [] => return usage("missing operand".into()),
+        _ => return usage(format!("extra operand {}", quote(&nums[3]))),
     };
     let parse = |s: &[u8]| -> Option<f64> {
         let t = std::str::from_utf8(s).ok()?.trim();
-        t.parse::<f64>().ok().filter(|_| !t.is_empty())
+        let ok = !t.is_empty()
+            && !t.eq_ignore_ascii_case("nan")
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
+        if !ok {
+            return None;
+        }
+        t.parse::<f64>().ok()
     };
-    let (Some(f), Some(st), Some(l)) = (parse(&first), parse(&step), parse(&last)) else {
-        let bad = [&first, &step, &last]
-            .into_iter()
-            .find(|s| parse(s).is_none())
-            .cloned()
-            .unwrap_or_default();
-        err(
-            "seq",
-            format!(
-                "invalid floating point argument: '{}'",
-                String::from_utf8_lossy(&bad)
-            ),
-        );
-        return 1;
-    };
+    for s in [&first, &step, &last] {
+        if parse(s).is_none() {
+            return usage(format!("invalid floating point argument: {}", quote(s)));
+        }
+    }
+    let (f, st, l) = (
+        parse(&first).unwrap_or(0.0),
+        parse(&step).unwrap_or(1.0),
+        parse(&last).unwrap_or(0.0),
+    );
     if st == 0.0 {
-        err("seq", "invalid Zero increment value: '0'");
-        return 1;
+        return usage(format!("invalid Zero increment value: {}", quote(&step)));
+    }
+    if let Some(fm) = &fmt {
+        if width {
+            err(
+                "seq",
+                "format string may not be specified when printing equal width strings",
+            );
+            super::usage_hint("seq");
+            return 1;
+        }
+        // Exactly one floating-point directive.
+        let mut count = 0;
+        let mut i = 0;
+        while i < fm.len() {
+            if fm[i] == b'%' {
+                if fm.get(i + 1) == Some(&b'%') {
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < fm.len() && b"-+ #0'123456789.".contains(&fm[j]) {
+                    j += 1;
+                }
+                match fm.get(j) {
+                    Some(c) if b"aAeEfFgG".contains(c) => count += 1,
+                    Some(c) => {
+                        err(
+                            "seq",
+                            format!("format {} has unknown %{} directive", quote(fm), *c as char),
+                        );
+                        return 1;
+                    }
+                    None => {
+                        err("seq", format!("format {} ends in %", quote(fm)));
+                        return 1;
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+            i += 1;
+        }
+        if count == 0 {
+            err("seq", format!("format {} has no % directive", quote(fm)));
+            return 1;
+        }
+        if count > 1 {
+            err(
+                "seq",
+                format!("format {} has too many % directives", quote(fm)),
+            );
+            return 1;
+        }
     }
     let prec = decimals(&first).max(decimals(&step));
-    let mut values = Vec::new();
+    let mut sh = fmt
+        .as_ref()
+        .map(|_| crate::Shell::new(b"seq".to_vec(), true));
+    let render = |v: f64, sh: &mut Option<crate::Shell>| -> Vec<u8> {
+        match (&fmt, sh.as_mut()) {
+            (Some(fm), Some(sh)) => {
+                let mut buf = Vec::new();
+                crate::printf::format(sh, fm, &[format!("{v}").into_bytes()], &mut buf);
+                buf
+            }
+            _ => format!("{v:.prec$}").into_bytes(),
+        }
+    };
+    // -w: as wide as the widest of the ends.
+    let w = if width {
+        render(f, &mut sh).len().max(render(l, &mut sh).len())
+    } else {
+        0
+    };
+    let mut out = Vec::new();
     let mut k = 0u64;
+    let mut any = false;
     loop {
         let v = f + st * k as f64;
         if (st > 0.0 && v > l + 1e-10 * st.abs()) || (st < 0.0 && v < l - 1e-10 * st.abs()) {
             break;
         }
-        values.push(v);
-        k += 1;
-    }
-    let mut texts: Vec<Vec<u8>> = match &fmt {
-        Some(fm) => {
-            let mut sh = crate::Shell::new(b"seq".to_vec(), true);
-            values
-                .iter()
-                .map(|v| {
-                    let mut buf = Vec::new();
-                    crate::printf::format(&mut sh, fm, &[format!("{v}").into_bytes()], &mut buf);
-                    buf
-                })
-                .collect()
+        if any {
+            out.extend_from_slice(&sep);
         }
-        None => values
-            .iter()
-            .map(|v| format!("{v:.prec$}").into_bytes())
-            .collect(),
-    };
-    if width && fmt.is_none() {
-        let w = texts
-            .iter()
-            .map(Vec::len)
-            .max()
-            .unwrap_or(0)
-            .max(format!("{l:.prec$}").len());
-        for t in &mut texts {
+        any = true;
+        let mut t = render(v, &mut sh);
+        if width && t.len() < w {
             let neg = t.first() == Some(&b'-');
             let body = if neg { t[1..].to_vec() } else { t.clone() };
             let mut n = if neg { b"-".to_vec() } else { Vec::new() };
@@ -1625,11 +2163,21 @@ pub fn seq(argv: &[Vec<u8>]) -> i32 {
                 n[0] = b'-';
             }
             n.extend_from_slice(&body);
-            *t = n;
+            t = n;
+        }
+        out.extend_from_slice(&t);
+        if out.len() > 1 << 16 {
+            if emit(&out) != 0 {
+                return 1;
+            }
+            out.clear();
+        }
+        k += 1;
+        if st.is_infinite() || (k > 0 && v.is_infinite()) {
+            break;
         }
     }
-    let mut out = texts.join(sep.as_slice());
-    if !texts.is_empty() {
+    if any {
         out.push(b'\n');
     }
     emit(&out)
@@ -1695,10 +2243,10 @@ mod tests {
     #[test]
     fn cut_ranges() {
         assert_eq!(
-            ranges(b"1,3-4,6-"),
-            Some(vec![(1, 1), (3, 4), (6, usize::MAX)])
+            ranges(b"1,3-4,6-", b'f'),
+            Ok(vec![(1, 1), (3, 4), (6, usize::MAX)])
         );
-        assert_eq!(ranges(b"-2"), Some(vec![(1, 2)]));
-        assert_eq!(ranges(b"0"), None);
+        assert_eq!(ranges(b"-2", b'f'), Ok(vec![(1, 2)]));
+        assert!(ranges(b"0", b'f').is_err());
     }
 }

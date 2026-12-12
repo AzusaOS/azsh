@@ -587,3 +587,27 @@ fn grep_gnu() {
         "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n2-l2\n3:l3\n4-l4\n--\n7-l7\n8:l8\n9-l9\nl3\n--\nl5\nfoo bar\nBaz qux\nfoo\nl3\nXX\nl5\nl3\nl4\nl5\nl6\nl7\ngrep: bin.dat: binary file matches\nrc=0\n1\ng.txt:foo bar\ng.txt:foo\ng.txt:foobar\n0:foo bar\n16:foo\n28:foobar\ngrep: Unmatched ( or \\(\nrc=2\nUsage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information.\nrc=2\nX:foo\nfoobar\n",
     );
 }
+
+#[test]
+fn text_utils_gnu() {
+    check(
+        "printf 'b 2\\na 10\\nc 1\\na 10\\nB 3\\n\\n' > s.txt; printf 'one two\\nthree  four five\\n\\tsix\\n' > w.txt; printf 'a:b:c\\nd:e\\nfgh\\n' > c.txt; printf 'x\\nx\\ny\\nX\\nx\\n' > u.txt; printf 'no newline' > nn.txt; mkdir d; ln -s s.txt l; ln -s nonex dang",
+        "(wc s.txt; wc -l s.txt w.txt; wc -m w.txt; wc -L w.txt; wc < w.txt; wc -lw w.txt nonex; echo rc=$?; wc --total=only w.txt s.txt; sort -c s.txt; echo rc=$?; sort -V <<< \"a10\na2\na1.5\"; sort -M <<< \"Mar\nJan\nfeb\"; sort -m s.txt s.txt | head -3; sort -k0 s.txt; sort nonex; sort -t \"\" s.txt; echo rc=$?) 2>&1",
+        " 6 10 23 s.txt\n 6 s.txt\n 3 w.txt\n 9 total\n30 w.txt\n16 w.txt\n 3  6 30\n 3  6 w.txt\nwc: nonex: No such file or directory\n 3  6 total\nrc=1\n9 16 53\nsort: s.txt:2: disorder: a 10\nrc=1\na1.5\na2\na10\nJan\nfeb\nMar\nb 2\na 10\nb 2\nsort: field number is zero: invalid field specification '0'\nsort: cannot read: nonex: No such file or directory\nsort: empty tab\nrc=2\n",
+    );
+    check(
+        "printf 'b 2\\na 10\\nc 1\\na 10\\nB 3\\n\\n' > s.txt; printf 'one two\\nthree  four five\\n\\tsix\\n' > w.txt; printf 'a:b:c\\nd:e\\nfgh\\n' > c.txt; printf 'x\\nx\\ny\\nX\\nx\\n' > u.txt; printf 'no newline' > nn.txt; mkdir d; ln -s s.txt l; ln -s nonex dang",
+        "(uniq -c u.txt; uniq -D u.txt; uniq --group=both u.txt; uniq -w1 u.txt; uniq a b c; cut -d: -f2 --complement c.txt; cut --output-delimiter=- -d: -f1,2 c.txt; cut -f0 c.txt; cut -c3-1 c.txt; cut -f1,,2 c.txt; cut -d: -c1 c.txt; echo rc=$?) 2>&1",
+        "      2 x\n      1 y\n      1 X\n      1 x\nx\nx\n\nx\nx\n\ny\n\nX\n\nx\n\nx\ny\nX\nx\nuniq: extra operand 'c'\nTry 'uniq --help' for more information.\na:c\nd\nfgh\na-b\nd-e\nfgh\ncut: fields are numbered from 1\nTry 'cut --help' for more information.\ncut: invalid decreasing range\nTry 'cut --help' for more information.\ncut: fields are numbered from 1\nTry 'cut --help' for more information.\ncut: an input delimiter makes sense\n	only when operating on fields\nTry 'cut --help' for more information.\nrc=1\n",
+    );
+    check(
+        "printf 'b 2\\na 10\\nc 1\\na 10\\nB 3\\n\\n' > s.txt; printf 'one two\\nthree  four five\\n\\tsix\\n' > w.txt; printf 'a:b:c\\nd:e\\nfgh\\n' > c.txt; printf 'x\\nx\\ny\\nX\\nx\\n' > u.txt; printf 'no newline' > nn.txt; mkdir d; ln -s s.txt l; ln -s nonex dang",
+        "(echo abc | tr -t abc x; tr a; echo abc | tr -d a b; echo abc | tr \"[a*]\" x; echo abc | tr \"[:lower:]\" \"[:digit:]\"; echo abc | tr -d \"[=b=]\"; seq -f %x 3; seq a; seq 1 0 3; seq inf | head -2; seq -w 0.5 1 3; echo q | tee -p t3; basename -s .txt a.txt b.txt; basename -a x/y z/w; basename a b c; dirname a/b/ x/y; dirname; echo rc=$?) 2>&1",
+        "xbc\ntr: missing operand after 'a'\nTwo strings must be given when translating.\nTry 'tr --help' for more information.\ntr: extra operand 'b'\nOnly one string may be given when deleting without squeezing repeats.\nTry 'tr --help' for more information.\ntr: the [c*] repeat construct may not appear in string1\ntr: when translating, the only character classes that may appear in\nstring2 are 'upper' and 'lower'\nac\nseq: format '%x' has unknown %x directive\nseq: invalid floating point argument: 'a'\nTry 'seq --help' for more information.\nseq: invalid Zero increment value: '0'\nTry 'seq --help' for more information.\n1\n2\n0.5\n1.5\n2.5\nq\na\nb\ny\nw\nbasename: extra operand 'c'\nTry 'basename --help' for more information.\na\nx\ndirname: missing operand\nTry 'dirname --help' for more information.\nrc=1\n",
+    );
+    check(
+        "printf 'b 2\\na 10\\nc 1\\na 10\\nB 3\\n\\n' > s.txt; printf 'one two\\nthree  four five\\n\\tsix\\n' > w.txt; printf 'a:b:c\\nd:e\\nfgh\\n' > c.txt; printf 'x\\nx\\ny\\nX\\nx\\n' > u.txt; printf 'no newline' > nn.txt; mkdir d; ln -s s.txt l; ln -s nonex dang",
+        "(readlink -f dang | sed \"s|.*/||\"; readlink -e dang; echo rc=$?; readlink -v s.txt; realpath --relative-to=d s.txt; realpath --relative-base=. s.txt /etc; realpath -e dang; stat -c \"%n %s %F %a %h\" s.txt d l; stat -c \"%10.3n|%.2s|%-5s|%05s|%#a\" s.txt; stat nonex; stat -t s.txt | wc -w; echo rc=$?) 2>&1",
+        "nonex\nrc=1\nreadlink: s.txt: Invalid argument\n../s.txt\ns.txt\n/etc\nrealpath: dang: No such file or directory\ns.txt 23 regular file 644 1\nd 0 directory 755 1\nl 5 symbolic link 777 1\n       s.t|23|23   |00023|0644\nstat: cannot statx 'nonex': No such file or directory\n16\nrc=0\n",
+    );
+}

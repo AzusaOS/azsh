@@ -385,7 +385,7 @@ fn ver_prefix_len(name: &[u8]) -> usize {
 }
 
 /// GNU's `filevercmp`.
-fn filevercmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+pub(super) fn filevercmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     use std::cmp::Ordering::{Equal, Greater, Less};
     if a == b {
         return Equal;

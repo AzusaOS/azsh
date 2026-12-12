@@ -2,7 +2,7 @@
 //! and readlink, realpath, stat, mktemp.
 
 use super::HasArg::{No, Optional, Yes};
-use super::{LongOpt, ask, base, err, fail, getopt, join, parse_flags, qf, quote, usage_hint};
+use super::{LongOpt, ask, base, err, fail, getopt, join, qf, quote, usage_hint};
 use crate::sys;
 use oscall::fs;
 use oscall::fs::unix::MetadataExt as _;
@@ -57,14 +57,6 @@ fn trim_slashes(path: &[u8]) -> &[u8] {
         p = &p[..p.len() - 1];
     }
     p
-}
-
-fn need_operands(name: &str, ops: &[Vec<u8>], n: usize) -> bool {
-    if ops.len() < n {
-        usage(name, "missing operand");
-        return false;
-    }
-    true
 }
 
 // ---- mkdir, rmdir -----------------------------------------------------------------
@@ -2067,22 +2059,46 @@ fn canonical(path: &[u8], need: Need, follow: bool) -> Result<Vec<u8>, sys::Erro
     Ok(render(&cur))
 }
 
-/// `readlink [-f|-e|-m] [-n] FILE...`
+/// `readlink [-f|-e|-m] [-n] [-q|-s|-v] [-z] FILE...`
 pub fn readlink(argv: &[Vec<u8>]) -> i32 {
-    let Some((flags, ops)) = parse_flags("readlink", argv, b"femnqsvz") else {
+    const LONG: &[LongOpt] = &[
+        ("canonicalize", b'f', No),
+        ("canonicalize-existing", b'e', No),
+        ("canonicalize-missing", b'm', No),
+        ("no-newline", b'n', No),
+        ("quiet", b'q', No),
+        ("silent", b's', No),
+        ("verbose", b'v', No),
+        ("zero", b'z', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("readlink", argv, "efmnqsvz", LONG, false) else {
         return 1;
     };
-    let need = if flags.contains(&b'e') {
-        Some(Need::All)
-    } else if flags.contains(&b'm') {
-        Some(Need::Nothing)
-    } else if flags.contains(&b'f') {
-        Some(Need::Parent)
-    } else {
-        None
-    };
-    if !need_operands("readlink", &ops, 1) {
-        return 1;
+    if let Some(r) = help_or_version("readlink", &opts, "[OPTION]... FILE...") {
+        return r;
+    }
+    let mut need = None;
+    let (mut no_newline, mut verbose, mut zero) = (false, false, false);
+    for (c, _) in &opts {
+        match c {
+            b'e' => need = Some(Need::All),
+            b'f' => need = Some(Need::Parent),
+            b'm' => need = Some(Need::Nothing),
+            b'n' => no_newline = true,
+            b'q' | b's' => verbose = false,
+            b'v' => verbose = true,
+            b'z' => zero = true,
+            _ => {}
+        }
+    }
+    if ops.is_empty() {
+        return usage("readlink", "missing operand");
+    }
+    if no_newline && ops.len() > 1 {
+        err("readlink", "ignoring --no-newline with multiple arguments");
+        no_newline = false;
     }
     let mut status = 0;
     let mut out = Vec::new();
@@ -2094,13 +2110,15 @@ pub fn readlink(argv: &[Vec<u8>]) -> i32 {
         match r {
             Ok(t) => {
                 out.extend_from_slice(&t);
-                if !(flags.contains(&b'n') && ops.len() == 1) {
-                    out.push(if flags.contains(&b'z') { 0 } else { b'\n' });
+                if !no_newline {
+                    out.push(if zero { 0 } else { b'\n' });
                 }
             }
             Err(e) => {
                 status = 1;
-                if flags.contains(&b'v') {
+                if verbose {
+                    let _ = sys::write_all(1, &out);
+                    out.clear();
                     fail("readlink", p, e);
                 }
             }
@@ -2110,32 +2128,109 @@ pub fn readlink(argv: &[Vec<u8>]) -> i32 {
     status
 }
 
-/// `realpath [-e|-m] [-s] [-q] FILE...`
+/// `realpath [-e|-m] [-L|-P|-s] [-q] [-z] [--relative-to=DIR]
+/// [--relative-base=DIR] FILE...`
 pub fn realpath(argv: &[Vec<u8>]) -> i32 {
-    let Some((flags, ops)) = parse_flags("realpath", argv, b"emsqLPz") else {
+    const LONG: &[LongOpt] = &[
+        ("canonicalize-existing", b'e', No),
+        ("canonicalize-missing", b'm', No),
+        ("logical", b'L', No),
+        ("physical", b'P', No),
+        ("quiet", b'q', No),
+        ("relative-to", 0x80, Yes),
+        ("relative-base", 0x81, Yes),
+        ("strip", b's', No),
+        ("no-symlinks", b's', No),
+        ("zero", b'z', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("realpath", argv, "eLmPqsz", LONG, false) else {
         return 1;
     };
-    let need = if flags.contains(&b'e') {
-        Need::All
-    } else if flags.contains(&b'm') {
-        Need::Nothing
-    } else {
-        Need::Parent
-    };
-    if !need_operands("realpath", &ops, 1) {
-        return 1;
+    if let Some(r) = help_or_version("realpath", &opts, "[OPTION]... FILE...") {
+        return r;
     }
+    let mut need = Need::Parent;
+    let (mut follow, mut quiet, mut zero, mut logical) = (true, false, false, false);
+    let mut rel_to: Option<Vec<u8>> = None;
+    let mut rel_base: Option<Vec<u8>> = None;
+    for (c, v) in &opts {
+        match c {
+            b'e' => need = Need::All,
+            b'm' => need = Need::Nothing,
+            b's' => follow = false,
+            b'L' => logical = true,
+            b'P' => {
+                logical = false;
+                follow = true;
+            }
+            b'q' => quiet = true,
+            b'z' => zero = true,
+            0x80 => rel_to = v.clone(),
+            0x81 => rel_base = v.clone(),
+            _ => {}
+        }
+    }
+    if ops.is_empty() {
+        return usage("realpath", "missing operand");
+    }
+    let resolve = |p: &[u8]| -> Result<Vec<u8>, sys::Error> {
+        if logical {
+            // `..` before links: resolve the path as written first.
+            let abs = if p.starts_with(b"/") {
+                p.to_vec()
+            } else {
+                join(&sys::getcwd()?, p)
+            };
+            let lexical = canonical(&abs, Need::Nothing, false)?;
+            canonical(&lexical, need, follow)
+        } else {
+            canonical(p, need, follow)
+        }
+    };
+    let to = match &rel_to {
+        Some(d) => match resolve(d) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                fail("realpath", d, e);
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let base_dir = match &rel_base {
+        Some(d) => match resolve(d) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                fail("realpath", d, e);
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let under = |p: &[u8], d: &[u8]| {
+        p == d || d == b"/" || (p.starts_with(d) && p.get(d.len()) == Some(&b'/'))
+    };
     let mut status = 0;
     let mut out = Vec::new();
     for p in &ops {
-        match canonical(p, need, !flags.contains(&b's')) {
+        match resolve(p) {
             Ok(t) => {
-                out.extend_from_slice(&t);
-                out.push(if flags.contains(&b'z') { 0 } else { b'\n' });
+                let shown = match (&to, &base_dir) {
+                    (Some(to), Some(b)) if under(&t, b) && under(to, b) => relative(to, &t),
+                    (Some(to), None) => relative(to, &t),
+                    (None, Some(b)) if under(&t, b) => relative(b, &t),
+                    _ => t,
+                };
+                out.extend_from_slice(&shown);
+                out.push(if zero { 0 } else { b'\n' });
             }
             Err(e) => {
                 status = 1;
-                if !flags.contains(&b'q') {
+                if !quiet {
+                    let _ = sys::write_all(1, &out);
+                    out.clear();
                     fail("realpath", p, e);
                 }
             }
@@ -2182,96 +2277,6 @@ fn type_name(m: &std::fs::Metadata) -> &'static str {
     }
 }
 
-fn stat_format(fmt: &[u8], path: &[u8], m: &std::fs::Metadata, escapes: bool) -> Vec<u8> {
-    use std::os::unix::fs::MetadataExt;
-    let mut out = Vec::new();
-    let mut i = 0;
-    let user = |id: u32, file: &str| {
-        std::fs::read(file)
-            .ok()
-            .and_then(|d| {
-                d.split(|&b| b == b'\n').find_map(|l| {
-                    let f: Vec<&[u8]> = l.split(|&b| b == b':').collect();
-                    (f.len() > 2 && f[2] == id.to_string().as_bytes()).then(|| f[0].to_vec())
-                })
-            })
-            .unwrap_or_else(|| b"UNKNOWN".to_vec())
-    };
-    while i < fmt.len() {
-        let c = fmt[i];
-        i += 1;
-        if escapes && c == b'\\' && i < fmt.len() {
-            let e = fmt[i];
-            i += 1;
-            let v = match e {
-                b'n' => b'\n',
-                b't' => b'\t',
-                b'\\' => b'\\',
-                b'"' => b'"',
-                b'a' => 7,
-                b'r' => b'\r',
-                other => {
-                    out.push(b'\\');
-                    other
-                }
-            };
-            out.push(v);
-            continue;
-        }
-        if c != b'%' || i >= fmt.len() {
-            out.push(c);
-            continue;
-        }
-        let d = fmt[i];
-        i += 1;
-        let mode = m.mode();
-        let s: Vec<u8> = match d {
-            b'%' => b"%".to_vec(),
-            b'n' => path.to_vec(),
-            b'N' => {
-                let mut v = format!("'{}'", String::from_utf8_lossy(path)).into_bytes();
-                if m.file_type().is_symlink()
-                    && let Ok(t) = fs::read_link_vec(path)
-                {
-                    v.extend_from_slice(
-                        format!(" -> '{}'", String::from_utf8_lossy(&t)).as_bytes(),
-                    );
-                }
-                v
-            }
-            b's' => m.len().to_string().into_bytes(),
-            b'a' => format!("{:o}", mode & 0o7777).into_bytes(),
-            b'A' => super::ls::mode_string_raw(mode, type_char(m)).into_bytes(),
-            b'f' => format!("{mode:x}").into_bytes(),
-            b'F' => type_name(m).as_bytes().to_vec(),
-            b'h' => m.nlink().to_string().into_bytes(),
-            b'i' => m.ino().to_string().into_bytes(),
-            b'u' => m.uid().to_string().into_bytes(),
-            b'g' => m.gid().to_string().into_bytes(),
-            b'U' => user(m.uid(), "/etc/passwd"),
-            b'G' => user(m.gid(), "/etc/group"),
-            b'b' => m.blocks().to_string().into_bytes(),
-            b'B' => b"512".to_vec(),
-            b'o' => m.blksize().to_string().into_bytes(),
-            b'd' => m.dev().to_string().into_bytes(),
-            b'D' => format!("{:x}", m.dev()).into_bytes(),
-            b't' => format!("{:x}", fs::unix::device_major(m.rdev())).into_bytes(),
-            b'T' => format!("{:x}", fs::unix::device_minor(m.rdev())).into_bytes(),
-            b'x' => stat_time(m.atime(), m.atime_nsec()).into_bytes(),
-            b'y' => stat_time(m.mtime(), m.mtime_nsec()).into_bytes(),
-            b'z' => stat_time(m.ctime(), m.ctime_nsec()).into_bytes(),
-            b'w' => b"-".to_vec(),
-            b'X' => m.atime().to_string().into_bytes(),
-            b'Y' => m.mtime().to_string().into_bytes(),
-            b'Z' => m.ctime().to_string().into_bytes(),
-            b'W' => b"0".to_vec(),
-            other => vec![b'?', other],
-        };
-        out.extend_from_slice(&s);
-    }
-    out
-}
-
 fn type_char(m: &std::fs::Metadata) -> char {
     use std::os::unix::fs::FileTypeExt;
     let t = m.file_type();
@@ -2292,36 +2297,525 @@ fn type_char(m: &std::fs::Metadata) -> char {
     }
 }
 
-/// `stat [-L] [-c FORMAT | --printf FORMAT] FILE...`
-pub fn stat(argv: &[Vec<u8>]) -> i32 {
-    let mut deref = false;
-    let mut fmt: Option<(Vec<u8>, bool)> = None;
-    let mut files = Vec::new();
-    let mut i = 1;
-    while let Some(a) = argv.get(i) {
-        match a.as_slice() {
-            b"-L" | b"--dereference" => deref = true,
-            b"-c" | b"--format" | b"--printf" => {
-                i += 1;
-                let Some(f) = argv.get(i) else {
-                    err("stat", "option requires an argument -- 'c'");
-                    return 1;
-                };
-                fmt = Some((f.clone(), a == b"--printf"));
+/// A user or group name, `UNKNOWN` when there is none.
+fn id_name_of(id: u32, file: &str) -> Vec<u8> {
+    std::fs::read(file)
+        .ok()
+        .and_then(|d| {
+            d.split(|&b| b == b'\n').find_map(|l| {
+                let f: Vec<&[u8]> = l.split(|&b| b == b':').collect();
+                (f.len() > 2 && f[2] == id.to_string().as_bytes()).then(|| f[0].to_vec())
+            })
+        })
+        .unwrap_or_else(|| b"UNKNOWN".to_vec())
+}
+
+/// A file name as `%N` shows it: in `$QUOTING_STYLE` (shell-escape-always
+/// by default).
+fn stat_quote(name: &[u8]) -> Vec<u8> {
+    match super::getenv(b"QUOTING_STYLE").as_deref() {
+        Some(b"literal") => name.to_vec(),
+        Some(b"c") | Some(b"escape") => {
+            let mut v = b"\"".to_vec();
+            for &c in name {
+                if c == b'"' || c == b'\\' {
+                    v.push(b'\\');
+                }
+                v.push(c);
             }
-            _ if a.starts_with(b"--format=") => fmt = Some((a[9..].to_vec(), false)),
-            _ if a.starts_with(b"--printf=") => fmt = Some((a[9..].to_vec(), true)),
-            _ if a.starts_with(b"-c") && a.len() > 2 => fmt = Some((a[2..].to_vec(), false)),
-            _ => files.push(a.clone()),
+            v.push(b'"');
+            v
         }
-        i += 1;
+        _ => qf(name).into_bytes(),
     }
-    if !need_operands("stat", &files, 1) {
+}
+
+/// The mount (point, type) holding `path`, from `/proc/self/mounts`.
+fn mount_of(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let full = canonical(path, Need::Nothing, true).ok()?;
+    let data = std::fs::read("/proc/self/mounts").ok()?;
+    let mut best: Option<(Vec<u8>, Vec<u8>)> = None;
+    for l in data.split(|&b| b == b'\n') {
+        let f: Vec<&[u8]> = l.split(|&b| b == b' ').collect();
+        if f.len() < 3 {
+            continue;
+        }
+        // `\040` and friends in mount points.
+        let mut point = Vec::new();
+        let mut k = 0;
+        while k < f[1].len() {
+            if f[1][k] == b'\\'
+                && k + 3 < f[1].len()
+                && let Ok(v) = u8::from_str_radix(&String::from_utf8_lossy(&f[1][k + 1..k + 4]), 8)
+            {
+                point.push(v);
+                k += 4;
+                continue;
+            }
+            point.push(f[1][k]);
+            k += 1;
+        }
+        let inside = full == point
+            || point == b"/"
+            || (full.starts_with(&point) && full.get(point.len()) == Some(&b'/'));
+        if inside && best.as_ref().is_none_or(|b| point.len() >= b.0.len()) {
+            best = Some((point, f[2].to_vec()));
+        }
+    }
+    best
+}
+
+/// Pads `text` as printf would with `flags`, `width` and `prec`
+/// (`numeric`: precision is a minimum of digits, `0` pads with zeros).
+fn pad_field(
+    text: &[u8],
+    flags: &[u8],
+    width: Option<usize>,
+    prec: Option<usize>,
+    numeric: bool,
+) -> Vec<u8> {
+    let mut t = text.to_vec();
+    if let Some(p) = prec {
+        if numeric {
+            let neg = t.first() == Some(&b'-');
+            let digits = t.len() - usize::from(neg);
+            if digits < p {
+                let mut v = if neg { b"-".to_vec() } else { Vec::new() };
+                v.extend(std::iter::repeat_n(b'0', p - digits));
+                v.extend_from_slice(&t[usize::from(neg)..]);
+                t = v;
+            }
+        } else {
+            t.truncate(p);
+        }
+    }
+    let Some(w) = width else {
+        return t;
+    };
+    let len = String::from_utf8_lossy(&t).chars().count();
+    if len >= w {
+        return t;
+    }
+    let fill = w - len;
+    if flags.contains(&b'-') {
+        t.extend(std::iter::repeat_n(b' ', fill));
+        t
+    } else if numeric && flags.contains(&b'0') && prec.is_none() {
+        let sign = usize::from(matches!(t.first(), Some(b'-' | b'+' | b' ')));
+        let mut v = t[..sign].to_vec();
+        v.extend(std::iter::repeat_n(b'0', fill));
+        v.extend_from_slice(&t[sign..]);
+        v
+    } else {
+        let mut v = vec![b' '; fill];
+        v.extend_from_slice(&t);
+        v
+    }
+}
+
+/// What a filesystem `statfs` reports (`stat -f`).
+struct FsInfo {
+    kind: u64,
+    bsize: u64,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: u64,
+    namelen: u64,
+    frsize: u64,
+}
+
+#[cfg(target_pointer_width = "64")]
+fn statfs(path: &[u8]) -> Result<FsInfo, sys::Error> {
+    let mut p = path.to_vec();
+    p.push(0);
+    let mut buf = [0u64; 15];
+    // SAFETY: statfs writes a `struct statfs` (120 bytes on 64-bit
+    // Linux) into `buf`, which is that big; `p` is NUL-terminated.
+    unsafe { oscall::raw::linux::syscall!(STATFS, p.as_ptr(), buf.as_mut_ptr()) }?;
+    Ok(FsInfo {
+        kind: buf[0],
+        bsize: buf[1],
+        blocks: buf[2],
+        bfree: buf[3],
+        bavail: buf[4],
+        files: buf[5],
+        ffree: buf[6],
+        fsid: (buf[7] & 0xffff_ffff) << 32 | buf[7] >> 32,
+        namelen: buf[8],
+        frsize: buf[9],
+    })
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn statfs(path: &[u8]) -> Result<FsInfo, sys::Error> {
+    let s = fs::space(path)?;
+    use oscall::fs::unix::SpaceExt as _;
+    Ok(FsInfo {
+        kind: 0,
+        bsize: 4096,
+        blocks: s.total() / 4096,
+        bfree: s.free() / 4096,
+        bavail: s.available() / 4096,
+        files: s.files(),
+        ffree: s.files_free(),
+        fsid: 0,
+        namelen: 255,
+        frsize: 4096,
+    })
+}
+
+/// The name `stat -f` gives a filesystem type.
+fn fs_type_name(kind: u64, path: &[u8]) -> String {
+    let name = match kind {
+        0x9123_683e => "btrfs",
+        0xef53 => "ext2/ext3",
+        0x0102_1994 => "tmpfs",
+        0x9fa0 => "proc",
+        0x6265_6572 => "sysfs",
+        0x5846_5342 => "xfs",
+        0x6969 => "nfs",
+        0x794c_7630 => "overlayfs",
+        0x1cd1 => "devpts",
+        0x4d44 => "msdos",
+        0x2fc1_2fc1 => "zfs",
+        0x6367_7270 => "cgroup2fs",
+        0x0027_e0eb => "cgroupfs",
+        0xf2f5_2010 => "f2fs",
+        0x6573_5546 => "fuseblk",
+        0x6573_5543 => "fusectl",
+        0x8584_58f6 => "ramfs",
+        0x7371_7368 => "squashfs",
+        0x9660 => "isofs",
+        0xcafe_4a11 => "bpf_fs",
+        0x6462_6720 => "debugfs",
+        0x7363_6673 => "securityfs",
+        0x9584_58f6 => "hugetlbfs",
+        0x1980_0202 => "mqueue",
+        0x0187 => "autofs",
+        0x2011_bab0 => "exfat",
+        0x5346_544e => "ntfs",
+        0x6e73_6673 => "nsfs",
+        0x7472_6163 => "tracefs",
+        0xf97c_ff8c => "selinux",
+        0 => {
+            return mount_of(path).map_or_else(
+                || "UNKNOWN".into(),
+                |m| String::from_utf8_lossy(&m.1).into_owned(),
+            );
+        }
+        _ => return format!("UNKNOWN (0x{kind:x})"),
+    };
+    name.into()
+}
+
+/// Expands a `stat` format for a file (`fs`: None) or a filesystem.
+fn stat_expand(
+    fmt: &[u8],
+    path: &[u8],
+    m: Option<&std::fs::Metadata>,
+    fsinfo: Option<&FsInfo>,
+    escapes: bool,
+) -> Vec<u8> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < fmt.len() {
+        let c = fmt[i];
+        i += 1;
+        if escapes && c == b'\\' && i < fmt.len() {
+            let e = fmt[i];
+            i += 1;
+            match e {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'a' => out.push(7),
+                b'b' => out.push(8),
+                b'e' => out.push(27),
+                b'f' => out.push(12),
+                b'r' => out.push(b'\r'),
+                b'v' => out.push(11),
+                b'0'..=b'7' => {
+                    let mut v = u32::from(e - b'0');
+                    let mut k = 0;
+                    while k < 2 && i < fmt.len() && (b'0'..=b'7').contains(&fmt[i]) {
+                        v = v * 8 + u32::from(fmt[i] - b'0');
+                        i += 1;
+                        k += 1;
+                    }
+                    out.push(v as u8);
+                }
+                b'x' => {
+                    let mut v = 0u32;
+                    let mut k = 0;
+                    while k < 2 && i < fmt.len() && fmt[i].is_ascii_hexdigit() {
+                        v = v * 16 + (fmt[i] as char).to_digit(16).unwrap_or(0);
+                        i += 1;
+                        k += 1;
+                    }
+                    if k == 0 {
+                        out.extend_from_slice(b"\\x");
+                    } else {
+                        out.push(v as u8);
+                    }
+                }
+                other => {
+                    out.push(b'\\');
+                    out.push(other);
+                }
+            }
+            continue;
+        }
+        if c != b'%' {
+            out.push(c);
+            continue;
+        }
+        let start = i - 1;
+        let mut flags = Vec::new();
+        while i < fmt.len() && b"-+ #0'I".contains(&fmt[i]) {
+            flags.push(fmt[i]);
+            i += 1;
+        }
+        let mut width = None;
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            width = Some(width.unwrap_or(0) * 10 + usize::from(fmt[i] - b'0'));
+            i += 1;
+        }
+        let mut prec = None;
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            let mut p = 0;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                p = p * 10 + usize::from(fmt[i] - b'0');
+                i += 1;
+            }
+            prec = Some(p);
+        }
+        let Some(&d) = fmt.get(i) else {
+            out.extend_from_slice(&fmt[start..]);
+            break;
+        };
+        i += 1;
+        // %Hd %Ld %Hr %Lr: the major and minor parts of a device.
+        let mut d = d;
+        let mut part = 0u8;
+        if (d == b'H' || d == b'L') && matches!(fmt.get(i), Some(b'd' | b'r')) {
+            part = d;
+            d = fmt[i];
+            i += 1;
+        }
+        let num = |v: String| (v.into_bytes(), true);
+        let txt = |v: Vec<u8>| (v, false);
+        let (val, numeric): (Vec<u8>, bool) = match (m, fsinfo) {
+            (_, _) if d == b'%' => {
+                out.push(b'%');
+                continue;
+            }
+            (Some(m), None) => {
+                let mode = m.mode();
+                let time = |secs: i64, nanos: i64| -> (Vec<u8>, bool) {
+                    match prec {
+                        Some(p) if p > 0 => {
+                            let frac = format!("{nanos:09}");
+                            let frac = if p <= 9 {
+                                frac[..p].to_string()
+                            } else {
+                                format!("{frac}{}", "0".repeat(p - 9))
+                            };
+                            (format!("{secs}.{frac}").into_bytes(), false)
+                        }
+                        _ => (secs.to_string().into_bytes(), true),
+                    }
+                };
+                let dev = |v: u64| match part {
+                    b'H' => fs::unix::device_major(v).to_string(),
+                    b'L' => fs::unix::device_minor(v).to_string(),
+                    _ => v.to_string(),
+                };
+                match d {
+                    b'n' => txt(path.to_vec()),
+                    b'N' => {
+                        let mut v = stat_quote(path);
+                        if m.file_type().is_symlink()
+                            && let Ok(t) = fs::read_link_vec(path)
+                        {
+                            v.extend_from_slice(b" -> ");
+                            v.extend_from_slice(&stat_quote(&t));
+                        }
+                        txt(v)
+                    }
+                    b's' => num(m.len().to_string()),
+                    b'a' => {
+                        let v = format!("{:o}", mode & 0o7777);
+                        if flags.contains(&b'#') {
+                            num(format!("0{v}"))
+                        } else {
+                            num(v)
+                        }
+                    }
+                    b'A' => txt(super::ls::mode_string_raw(mode, type_char(m)).into_bytes()),
+                    b'f' => txt(format!("{mode:x}").into_bytes()),
+                    b'F' => txt(type_name(m).as_bytes().to_vec()),
+                    b'h' => num(m.nlink().to_string()),
+                    b'i' => num(m.ino().to_string()),
+                    b'u' => num(m.uid().to_string()),
+                    b'g' => num(m.gid().to_string()),
+                    b'U' => txt(id_name_of(m.uid(), "/etc/passwd")),
+                    b'G' => txt(id_name_of(m.gid(), "/etc/group")),
+                    b'b' => num(m.blocks().to_string()),
+                    b'B' => num("512".into()),
+                    b'o' => num(m.blksize().to_string()),
+                    b'd' => num(dev(m.dev())),
+                    b'D' => txt(format!("{:x}", m.dev()).into_bytes()),
+                    b'r' => num(dev(m.rdev())),
+                    b'R' => txt(format!("{:x}", m.rdev()).into_bytes()),
+                    b't' => txt(format!("{:x}", fs::unix::device_major(m.rdev())).into_bytes()),
+                    b'T' => txt(format!("{:x}", fs::unix::device_minor(m.rdev())).into_bytes()),
+                    b'm' => txt(mount_of(path).map_or_else(|| b"?".to_vec(), |x| x.0)),
+                    b'x' => txt(stat_time(m.atime(), m.atime_nsec()).into_bytes()),
+                    b'y' => txt(stat_time(m.mtime(), m.mtime_nsec()).into_bytes()),
+                    b'z' => txt(stat_time(m.ctime(), m.ctime_nsec()).into_bytes()),
+                    b'w' => match m.created() {
+                        Ok(t) => {
+                            let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                            txt(stat_time(d.as_secs() as i64, i64::from(d.subsec_nanos()))
+                                .into_bytes())
+                        }
+                        Err(_) => txt(b"-".to_vec()),
+                    },
+                    b'W' => match m.created() {
+                        Ok(t) => {
+                            let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                            time(d.as_secs() as i64, i64::from(d.subsec_nanos()))
+                        }
+                        Err(_) => num("0".into()),
+                    },
+                    b'X' => time(m.atime(), m.atime_nsec()),
+                    b'Y' => time(m.mtime(), m.mtime_nsec()),
+                    b'Z' => time(m.ctime(), m.ctime_nsec()),
+                    b'C' => {
+                        err(
+                            "stat",
+                            format!(
+                                "failed to get security context of {}: Operation not supported",
+                                qf(path)
+                            ),
+                        );
+                        txt(b"?".to_vec())
+                    }
+                    _ => {
+                        out.push(b'?');
+                        out.push(d);
+                        continue;
+                    }
+                }
+            }
+            (_, Some(f)) => match d {
+                b'n' => txt(path.to_vec()),
+                b'i' => txt(format!("{:x}", f.fsid).into_bytes()),
+                b'l' => num(f.namelen.to_string()),
+                b't' => txt(format!("{:x}", f.kind).into_bytes()),
+                b'T' => txt(fs_type_name(f.kind, path).into_bytes()),
+                b's' => num(f.bsize.to_string()),
+                b'S' => num(f.frsize.to_string()),
+                b'b' => num(f.blocks.to_string()),
+                b'f' => num(f.bfree.to_string()),
+                b'a' => num(f.bavail.to_string()),
+                b'c' => num(f.files.to_string()),
+                b'd' => num(f.ffree.to_string()),
+                _ => {
+                    out.push(b'?');
+                    out.push(d);
+                    continue;
+                }
+            },
+            (None, None) => continue,
+        };
+        out.extend_from_slice(&pad_field(
+            &val,
+            &flags,
+            width,
+            prec.filter(|_| !matches!(d, b'X' | b'Y' | b'Z' | b'W')),
+            numeric,
+        ));
+    }
+    out
+}
+
+/// `stat [-L] [-f] [-t] [-c FORMAT | --printf FORMAT] FILE...`
+pub fn stat(argv: &[Vec<u8>]) -> i32 {
+    const LONG: &[LongOpt] = &[
+        ("dereference", b'L', No),
+        ("file-system", b'f', No),
+        ("format", b'c', Yes),
+        ("printf", 0x80, Yes),
+        ("terse", b't', No),
+        ("cached", 0x81, Yes),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, files)) = getopt("stat", argv, "Lfc:t", LONG, false) else {
         return 1;
+    };
+    if let Some(r) = help_or_version("stat", &opts, "[OPTION]... FILE...") {
+        return r;
+    }
+    let (mut deref, mut filesystem, mut terse) = (false, false, false);
+    let mut fmt: Option<(Vec<u8>, bool)> = None;
+    for (c, v) in &opts {
+        let v = v.clone().unwrap_or_default();
+        match c {
+            b'L' => deref = true,
+            b'f' => filesystem = true,
+            b't' => terse = true,
+            b'c' => {
+                let mut f = v;
+                f.push(b'\n');
+                fmt = Some((f, false));
+            }
+            0x80 => fmt = Some((v, true)),
+            _ => {}
+        }
+    }
+    if files.is_empty() {
+        return usage("stat", "missing operand");
     }
     let mut status = 0;
     let mut out = Vec::new();
     for p in &files {
+        if filesystem {
+            let f = match statfs(p) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = sys::write_all(1, &out);
+                    out.clear();
+                    err(
+                        "stat",
+                        format!(
+                            "cannot read file system information for {}: {}",
+                            qf(p),
+                            sys::strerror(e)
+                        ),
+                    );
+                    status = 1;
+                    continue;
+                }
+            };
+            let (f_fmt, esc) = match &fmt {
+                Some((f, e)) => (f.clone(), *e),
+                None if terse => (b"%n %i %l %t %s %S %b %f %a %c %d\n".to_vec(), false),
+                None => (
+                    b"  File: \"%n\"\n    ID: %-8i Namelen: %-7l Type: %T\nBlock size: %-10s Fundamental block size: %S\nBlocks: Total: %-10b Free: %-10f Available: %a\nInodes: Total: %-10c Free: %d\n".to_vec(),
+                    false,
+                ),
+            };
+            out.extend_from_slice(&stat_expand(&f_fmt, p, None, Some(&f), esc));
+            continue;
+        }
         let os = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(p);
         let r = if deref {
             std::fs::metadata(os)
@@ -2332,90 +2826,40 @@ pub fn stat(argv: &[Vec<u8>]) -> i32 {
             Ok(m) => m,
             Err(e) => {
                 let e = sys::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0));
+                let _ = sys::write_all(1, &out);
+                out.clear();
                 err(
                     "stat",
-                    format!(
-                        "cannot statx '{}': {}",
-                        String::from_utf8_lossy(p),
-                        sys::strerror(e)
-                    ),
+                    format!("cannot statx {}: {}", qf(p), sys::strerror(e)),
                 );
                 status = 1;
                 continue;
             }
         };
-        match &fmt {
-            Some((f, printf)) => {
-                out.extend_from_slice(&stat_format(f, p, &m, *printf));
-                if !printf {
-                    out.push(b'\n');
-                }
-            }
+        let (f, esc) = match &fmt {
+            Some((f, e)) => (f.clone(), *e),
+            None if terse => (
+                b"%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o\n".to_vec(),
+                false,
+            ),
             None => {
-                let f = b"  File: %N\n  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\n\
-Device: %Hd,%Ld\tInode: %-11i Links: %h\n\
-Access: (%04a/%A)  Uid: (%5u/%8U)   Gid: (%5g/%8G)\n\
-Access: %x\nModify: %y\nChange: %z\n Birth: %w\n";
-                out.extend_from_slice(&stat_default(f, p, &m));
+                use std::os::unix::fs::FileTypeExt;
+                let ft = m.file_type();
+                let dev_line = if ft.is_char_device() || ft.is_block_device() {
+                    "Device: %Hd,%Ld\tInode: %-11i Links: %-5h Device type: %Hr,%Lr\n"
+                } else {
+                    "Device: %Hd,%Ld\tInode: %-11i Links: %h\n"
+                };
+                let f = format!(
+                    "  File: %N\n  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\n{dev_line}Access: (%04a/%10.10A)  Uid: (%5u/%8U)   Gid: (%5g/%8G)\nAccess: %x\nModify: %y\nChange: %z\n Birth: %w\n"
+                );
+                (f.into_bytes(), false)
             }
-        }
+        };
+        out.extend_from_slice(&stat_expand(&f, p, Some(&m), None, esc));
     }
     let _ = sys::write_all(1, &out);
     status
-}
-
-/// The default `stat` report: [`stat_format`] plus the padding and
-/// device split it uses.
-fn stat_default(f: &[u8], p: &[u8], m: &std::fs::Metadata) -> Vec<u8> {
-    use std::os::unix::fs::MetadataExt;
-    let text = String::from_utf8_lossy(f).into_owned();
-    let pad = |w: usize, left: bool, v: String, zero: bool| {
-        if left {
-            format!("{v:<w$}")
-        } else if zero {
-            format!("{v:0>w$}")
-        } else {
-            format!("{v:>w$}")
-        }
-    };
-    let field = |c: u8| String::from_utf8_lossy(&stat_format(&[b'%', c], p, m, false)).into_owned();
-    let mut out = String::new();
-    let b = text.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != b'%' {
-            let ch = text[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        i += 1;
-        let left = b[i] == b'-';
-        if left {
-            i += 1;
-        }
-        let zero = b[i] == b'0';
-        let start = i;
-        while b[i].is_ascii_digit() {
-            i += 1;
-        }
-        let w: usize = text[start..i].parse().unwrap_or(0);
-        let c = b[i];
-        i += 1;
-        let v = match c {
-            b'H' => {
-                i += 1;
-                fs::unix::device_major(m.dev()).to_string()
-            }
-            b'L' => {
-                i += 1;
-                fs::unix::device_minor(m.dev()).to_string()
-            }
-            c => field(c),
-        };
-        out.push_str(&pad(w, left, v, zero));
-    }
-    out.into_bytes()
 }
 
 // ---- mktemp -----------------------------------------------------------------------

@@ -662,6 +662,13 @@ fn version(name: &str) -> i32 {
     i32::from(sys::write_all(1, line.as_bytes()).is_err())
 }
 
+/// Borrows descriptor `fd` (open for as long as the borrow is used).
+fn fd_handle(fd: i32) -> oscall::BorrowedHandle<'static> {
+    // SAFETY: descriptors are process-global; a closed one only makes a
+    // call fail with EBADF.
+    unsafe { oscall::BorrowedHandle::borrow_raw(fd) }
+}
+
 /// Joins a directory and a name.
 fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut p = dir.to_vec();

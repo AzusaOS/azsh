@@ -1,6 +1,6 @@
 //! Applets that read and print: cat, head, wc, basename, dirname, sleep.
 
-use super::{base, err, fail, parse_flags};
+use super::{base, err, fail};
 use crate::sys;
 
 /// Calls `f` with each chunk of `path` (`-` or none: standard input).
@@ -363,112 +363,349 @@ fn head_fd(fd: i32, bytes: bool, (all_but, n): (bool, u64), delim: u8) -> Result
     Ok(())
 }
 
+/// `wc [-clmwL] [--total=WHEN] [--files0-from=F] [FILE]...`
 pub fn wc(argv: &[Vec<u8>]) -> i32 {
-    let Some((mut flags, ops)) = parse_flags("wc", argv, b"lwc") else {
+    use super::HasArg::{No, Yes};
+    const LONG: &[super::LongOpt] = &[
+        ("bytes", b'c', No),
+        ("chars", b'm', No),
+        ("lines", b'l', No),
+        ("words", b'w', No),
+        ("max-line-length", b'L', No),
+        ("total", 0x80, Yes),
+        ("files0-from", 0x81, Yes),
+        ("help", 0x82, No),
+        ("version", 0x83, No),
+    ];
+    let Some((opts, mut ops)) = super::getopt("wc", argv, "clmwL", LONG, false) else {
         return 1;
     };
-    if flags.is_empty() {
-        flags = b"lwc".to_vec();
+    // Columns: lines, words, chars, bytes, max line length.
+    let mut show = [false; 5];
+    let mut total_mode = b'a';
+    for (c, v) in &opts {
+        let v = v.clone().unwrap_or_default();
+        match c {
+            b'l' => show[0] = true,
+            b'w' => show[1] = true,
+            b'm' => show[2] = true,
+            b'c' => show[3] = true,
+            b'L' => show[4] = true,
+            0x80 => {
+                total_mode = match v.as_slice() {
+                    b"auto" => b'a',
+                    b"always" => b'y',
+                    b"only" => b'o',
+                    b"never" => b'n',
+                    _ => {
+                        err(
+                            "wc",
+                            format!(
+                                "invalid argument {} for {}",
+                                super::quote(&v),
+                                super::quote(b"--total")
+                            ),
+                        );
+                        let valid = format!(
+                            "Valid arguments are:\n  - {}\n  - {}\n  - {}\n  - {}\n",
+                            super::quote(b"auto"),
+                            super::quote(b"always"),
+                            super::quote(b"only"),
+                            super::quote(b"never")
+                        );
+                        let _ = sys::write_all(2, valid.as_bytes());
+                        super::usage_hint("wc");
+                        return 1;
+                    }
+                }
+            }
+            0x81 => {
+                if !ops.is_empty() {
+                    err("wc", format!("extra operand {}", super::quote(&ops[0])));
+                    let _ =
+                        sys::write_all(2, b"file operands cannot be combined with --files0-from\n");
+                    super::usage_hint("wc");
+                    return 1;
+                }
+                let Some(list) = super::read_input("wc", &v) else {
+                    return 1;
+                };
+                ops = list
+                    .split(|&b| b == 0)
+                    .filter(|n| !n.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect();
+                if ops.is_empty() {
+                    return 0;
+                }
+            }
+            0x82 => return super::help("wc", "[OPTION]... [FILE]..."),
+            0x83 => return super::version("wc"),
+            _ => {}
+        }
     }
+    if !show.iter().any(|&s| s) {
+        show = [true, true, false, true, false];
+    }
+    let utf8 = super::utf8_locale();
     let show_name = !ops.is_empty();
     let files = operands_or_stdin(ops);
-    // One count of one input is printed unpadded, as GNU wc does.
-    let width = if files.len() == 1 && flags.len() == 1 {
+    // The width: digits of the total size of the regular files; 7 with
+    // anything else; none for one count of one file.
+    let mut size_sum: u64 = 0;
+    let mut irregular = false;
+    for p in &files {
+        if p == b"-" {
+            match oscall::fs::handle_metadata(super::fd_handle(0)) {
+                Ok(m) if m.is_file() => size_sum += m.len(),
+                _ => irregular = true,
+            }
+        } else if let Ok(m) = oscall::fs::metadata(&p[..]) {
+            if m.is_file() {
+                size_sum += m.len();
+            } else {
+                irregular = true;
+            }
+        }
+    }
+    let ncols = show.iter().filter(|&&s| s).count();
+    let width = if (ncols == 1 && files.len() == 1 && total_mode != b'y') || total_mode == b'o' {
         1
-    } else {
+    } else if irregular {
         7
+    } else {
+        size_sum.to_string().len()
     };
-    let mut total = [0u64; 3];
+    let mut total = [0u64; 5];
     let mut status = 0;
-    let print = |c: &[u64; 3], name: &[u8]| {
+    let print = |c: &[u64; 5], name: Option<&[u8]>, width: usize| {
         let mut line = String::new();
-        for (k, f) in b"lwc".iter().enumerate() {
-            if flags.contains(f) {
+        for k in 0..5 {
+            if show[k] {
                 if !line.is_empty() {
                     line.push(' ');
                 }
                 line.push_str(&format!("{:>width$}", c[k]));
             }
         }
-        if show_name {
+        if let Some(n) = name {
             line.push(' ');
-            line.push_str(&String::from_utf8_lossy(name));
+            line.push_str(&String::from_utf8_lossy(n));
         }
         line.push('\n');
         let _ = sys::write_all(1, line.as_bytes());
     };
     for p in &files {
-        let mut c = [0u64; 3];
+        let mut c = [0u64; 5];
         let mut in_word = false;
+        let mut col = 0u64;
+        // A UTF-8 sequence cut between two reads.
+        let mut pending: Vec<u8> = Vec::new();
+        if p != b"-" && oscall::fs::metadata(&p[..]).is_ok_and(|m| m.is_dir()) {
+            if total_mode != b'o' {
+                print(&c, show_name.then_some(p), width);
+            }
+            err(
+                "wc",
+                format!("{}: Is a directory", String::from_utf8_lossy(p)),
+            );
+            status = 1;
+            continue;
+        }
         let ok = each_chunk("wc", p, |buf| {
-            c[2] += buf.len() as u64;
-            for &b in buf {
-                if b == b'\n' {
-                    c[0] += 1;
+            c[3] += buf.len() as u64;
+            let data: Vec<u8>;
+            let buf = if pending.is_empty() {
+                buf
+            } else {
+                pending.extend_from_slice(buf);
+                data = std::mem::take(&mut pending);
+                &data[..]
+            };
+            let mut i = 0;
+            while i < buf.len() {
+                let b = buf[i];
+                let (len, valid) = if utf8 && b >= 0x80 {
+                    let need = match b {
+                        0xc2..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf4 => 4,
+                        _ => 1,
+                    };
+                    if i + need > buf.len() && need > 1 {
+                        pending.extend_from_slice(&buf[i..]);
+                        break;
+                    }
+                    let ok = need > 1 && std::str::from_utf8(&buf[i..i + need]).is_ok();
+                    if ok { (need, true) } else { (1, false) }
+                } else {
+                    (1, true)
+                };
+                if valid {
+                    c[2] += 1;
                 }
-                let ws = b.is_ascii_whitespace();
+                match b {
+                    b'\n' => {
+                        c[0] += 1;
+                        c[4] = c[4].max(col);
+                        col = 0;
+                    }
+                    b'\t' => col = (col / 8 + 1) * 8,
+                    b'\r' | 0x0c => {
+                        c[4] = c[4].max(col);
+                        col = 0;
+                    }
+                    0x20..=0x7e => col += 1,
+                    _ if b >= 0x80 && valid && utf8 => col += 1,
+                    _ => {}
+                }
+                let ws = matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r');
                 if !ws && !in_word {
                     c[1] += 1;
                 }
                 in_word = !ws;
+                i += len;
             }
             true
         });
+        c[4] = c[4].max(col);
+        if !utf8 {
+            c[2] = c[3];
+        }
         if !ok {
             status = 1;
             continue;
         }
-        for k in 0..3 {
+        for k in 0..4 {
             total[k] += c[k];
         }
-        print(&c, p);
+        total[4] = total[4].max(c[4]);
+        if total_mode != b'o' {
+            print(&c, show_name.then_some(p), width);
+        }
     }
-    if files.len() > 1 {
-        print(&total, b"total");
+    match total_mode {
+        b'y' => print(&total, Some(b"total"), width),
+        b'o' => print(&total, None, width),
+        b'a' if files.len() > 1 => print(&total, Some(b"total"), width),
+        _ => {}
     }
     status
 }
 
+/// `basename NAME [SUFFIX]`, `basename -a [-s SUFFIX] [-z] NAME...`
 pub fn basename(argv: &[Vec<u8>]) -> i32 {
-    let Some(path) = argv.get(1) else {
-        err("basename", "missing operand");
+    use super::HasArg::{No, Yes};
+    const LONG: &[super::LongOpt] = &[
+        ("multiple", b'a', No),
+        ("suffix", b's', Yes),
+        ("zero", b'z', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = super::getopt("basename", argv, "as:z", LONG, true) else {
         return 1;
     };
-    let mut b = base(path).to_vec();
-    if let Some(suffix) = argv.get(2)
-        && b.len() > suffix.len()
-        && b.ends_with(suffix)
-    {
-        b.truncate(b.len() - suffix.len());
+    let mut multiple = false;
+    let mut suffix: Option<Vec<u8>> = None;
+    let mut eol = b'\n';
+    for (c, v) in &opts {
+        match c {
+            b'a' => multiple = true,
+            b's' => {
+                multiple = true;
+                suffix = v.clone();
+            }
+            b'z' => eol = 0,
+            b'h' => return super::help("basename", "NAME [SUFFIX]"),
+            b'V' => return super::version("basename"),
+            _ => {}
+        }
     }
-    b.push(b'\n');
-    let _ = sys::write_all(1, &b);
-    0
+    if ops.is_empty() {
+        err("basename", "missing operand");
+        super::usage_hint("basename");
+        return 1;
+    }
+    let names: Vec<Vec<u8>> = if multiple {
+        ops.clone()
+    } else {
+        if ops.len() > 2 {
+            err(
+                "basename",
+                format!("extra operand {}", super::quote(&ops[2])),
+            );
+            super::usage_hint("basename");
+            return 1;
+        }
+        suffix = ops.get(1).cloned();
+        vec![ops[0].clone()]
+    };
+    let mut out = Vec::new();
+    for n in names {
+        let mut b = if n.is_empty() {
+            Vec::new()
+        } else {
+            base(&n).to_vec()
+        };
+        if let Some(s) = &suffix
+            && b.len() > s.len()
+            && b.ends_with(s)
+            && b != b"/"
+        {
+            b.truncate(b.len() - s.len());
+        }
+        out.extend_from_slice(&b);
+        out.push(eol);
+    }
+    i32::from(sys::write_all(1, &out).is_err())
 }
 
+/// `dirname [-z] NAME...`
 pub fn dirname(argv: &[Vec<u8>]) -> i32 {
-    let Some(path) = argv.get(1) else {
-        err("dirname", "missing operand");
+    use super::HasArg::No;
+    const LONG: &[super::LongOpt] = &[
+        ("zero", b'z', No),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = super::getopt("dirname", argv, "z", LONG, false) else {
         return 1;
     };
-    let mut p = path.as_slice();
-    while p.len() > 1 && p.ends_with(b"/") {
-        p = &p[..p.len() - 1];
-    }
-    let mut d = match p.iter().rposition(|&b| b == b'/') {
-        None => b".".to_vec(),
-        Some(0) => b"/".to_vec(),
-        Some(i) => {
-            let mut d = &p[..i];
-            while d.len() > 1 && d.ends_with(b"/") {
-                d = &d[..d.len() - 1];
-            }
-            d.to_vec()
+    let mut eol = b'\n';
+    for (c, _) in &opts {
+        match c {
+            b'z' => eol = 0,
+            b'h' => return super::help("dirname", "[OPTION] NAME..."),
+            b'V' => return super::version("dirname"),
+            _ => {}
         }
-    };
-    d.push(b'\n');
-    let _ = sys::write_all(1, &d);
-    0
+    }
+    if ops.is_empty() {
+        err("dirname", "missing operand");
+        super::usage_hint("dirname");
+        return 1;
+    }
+    let mut out = Vec::new();
+    for path in &ops {
+        let mut p = path.as_slice();
+        while p.len() > 1 && p.ends_with(b"/") {
+            p = &p[..p.len() - 1];
+        }
+        let d: &[u8] = match p.iter().rposition(|&b| b == b'/') {
+            None => b".",
+            Some(i) => {
+                let mut d = &p[..i];
+                while d.len() > 1 && d.ends_with(b"/") {
+                    d = &d[..d.len() - 1];
+                }
+                if d.is_empty() { b"/" } else { d }
+            }
+        };
+        out.extend_from_slice(d);
+        out.push(eol);
+    }
+    i32::from(sys::write_all(1, &out).is_err())
 }
 
 pub fn sleep(argv: &[Vec<u8>]) -> i32 {
