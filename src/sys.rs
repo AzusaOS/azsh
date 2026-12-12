@@ -265,6 +265,10 @@ pub fn wait(pid: i32, nohang: bool) -> Result<Option<(u32, WaitStatus)>> {
     wait_flags(pid, if nohang { WAIT_NOHANG } else { 0 }, false)
 }
 
+/// Children reaped that had ended: the `SIGCHLD` trap runs once for each
+/// (see `Shell::run_pending_traps`).
+pub static CHILDREN_REAPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// `wait4(pid, flags)`. With `interruptible`, a signal handler that runs
 /// during the wait makes it fail with `EINTR`; otherwise it is retried.
 pub fn wait_flags(pid: i32, flags: i32, interruptible: bool) -> Result<Option<(u32, WaitStatus)>> {
@@ -274,7 +278,13 @@ pub fn wait_flags(pid: i32, flags: i32, interruptible: bool) -> Result<Option<(u
         let r = unsafe { syscall!(WAIT4, pid, &raw mut status, flags, 0usize) };
         match r {
             Ok(0) => return Ok(None),
-            Ok(p) => return Ok(Some((p as u32, WaitStatus::from_raw(status)))),
+            Ok(p) => {
+                let st = WaitStatus::from_raw(status);
+                if !matches!(st, WaitStatus::Stopped(_) | WaitStatus::Continued) {
+                    CHILDREN_REAPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok(Some((p as u32, st)));
+            }
             Err(e) if e.raw_os_error() == errno::EINTR && !interruptible => {}
             Err(e) => return Err(e),
         }

@@ -507,12 +507,37 @@ impl Shell {
     /// the shell for a `SIGINT` nothing traps (in a script), or stops what
     /// an interactive shell runs. Called between commands.
     pub fn run_pending_traps(&mut self) -> Result<(), Flow> {
+        // A `SIGCHLD` trap runs once per child reaped, as in bash (the
+        // signal may also have been taken by a wait, or merged).
+        let chld = self.traps.command(sig::SIGCHLD).is_some()
+            && sys::CHILDREN_REAPED.load(Ordering::Relaxed) > 0;
+        if chld {
+            PENDING.fetch_or(bit(sig::SIGCHLD), Ordering::SeqCst);
+        }
         if PENDING.load(Ordering::Relaxed) == 0 {
             return Ok(());
         }
         let bits = PENDING.swap(0, Ordering::SeqCst);
         for s in 1..=sig::NSIG {
             if bits & bit(s) == 0 {
+                continue;
+            }
+            if s == sig::SIGCHLD
+                && let Some(cmd) = self.traps.command(s).map(<[u8]>::to_vec)
+            {
+                // Every child that ended is reaped now, as bash does.
+                self.update_jobs();
+                while let Ok(Some((pid, st))) = sys::wait(-1, true) {
+                    self.record_status(pid, st);
+                }
+                let n = sys::CHILDREN_REAPED.swap(0, Ordering::Relaxed).max(1);
+                for _ in 0..n {
+                    if let Err(f) = self.run_trap(&cmd, TrapKind::Signal) {
+                        let later = bits & !(bit(s) | (bit(s) - 1));
+                        PENDING.fetch_or(later, Ordering::SeqCst);
+                        return Err(f);
+                    }
+                }
                 continue;
             }
             // Signals after this one are still to handle if this one
@@ -670,6 +695,10 @@ impl Shell {
             Cond::Debug => self.traps.debug = action,
             Cond::Return => self.traps.ret = action,
             Cond::Sig(s) => {
+                if s == sig::SIGCHLD {
+                    // Children reaped before are not for this trap.
+                    sys::CHILDREN_REAPED.store(0, Ordering::Relaxed);
+                }
                 // A script cannot trap a signal ignored when it started.
                 if s != 0 && self.traps.was_ignored(s) && !self.opts.interactive {
                     return;

@@ -1,0 +1,12 @@
+chld 0
+chld 0
+wait: 0
+chld 0
+subshell
+chld 0
+chld 0
+pipeline
+chld 0
+comsub
+untrapped
+[exit 0]

@@ -354,8 +354,10 @@ impl Shell {
     /// The signal that interrupts `wait`: one that is trapped, or a
     /// Ctrl-C that ends the shell.
     fn wait_interrupt(&self) -> Option<i32> {
+        // Not `SIGCHLD`: its trap runs for the children `wait` reaps.
         (1..=sig::NSIG).find(|&s| {
-            trap::is_pending(s)
+            s != sig::SIGCHLD
+                && trap::is_pending(s)
                 && (self.traps.command(s).is_some()
                     || s == sig::SIGINT && self.traps.sig[s as usize].is_none())
         })
