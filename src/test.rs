@@ -148,74 +148,246 @@ fn binary(a: &[u8], op: &[u8], b: &[u8]) -> Result<bool, String> {
     })
 }
 
+/// `test`'s argument list as bash's `test.c` reads it: `argv[0]` is the
+/// command name, `pos` the argument being read.
 struct T<'a> {
-    args: &'a [Vec<u8>],
-    i: usize,
+    argv: Vec<&'a [u8]>,
+    pos: usize,
     sh: &'a Shell,
 }
 
-impl T<'_> {
-    fn peek(&self) -> Option<&[u8]> {
-        self.args.get(self.i).map(Vec::as_slice)
-    }
-    fn next(&mut self) -> Option<&[u8]> {
-        let a = self.args.get(self.i)?;
-        self.i += 1;
-        Some(a)
+type TR<V> = Result<V, String>;
+
+/// `-a`, `-o`: `test`'s `and` and `or`.
+fn and_or(s: &[u8]) -> bool {
+    s == b"-a" || s == b"-o"
+}
+
+/// bash's `test_binop`: the binary operators of `test`.
+fn test_binop(op: &[u8]) -> bool {
+    is_binary(op)
+}
+
+/// bash's `test_unop`.
+fn test_unop(op: &[u8]) -> bool {
+    op.len() == 2 && op[0] == b'-' && b"abcdefghknoprstuvwxzGLOSNR".contains(&op[1])
+}
+
+impl<'a> T<'a> {
+    fn argc(&self) -> usize {
+        self.argv.len()
     }
 
-    fn or(&mut self) -> Result<bool, String> {
-        let mut v = self.and()?;
-        while self.peek() == Some(b"-o") {
-            self.i += 1;
-            let r = self.and()?;
-            v = v || r;
-        }
-        Ok(v)
+    fn arg(&self, i: usize) -> &'a [u8] {
+        self.argv.get(i).copied().unwrap_or_default()
     }
 
-    fn and(&mut self) -> Result<bool, String> {
-        let mut v = self.not()?;
-        while self.peek() == Some(b"-a") {
-            self.i += 1;
-            let r = self.not()?;
-            v = v && r;
-        }
-        Ok(v)
-    }
-
-    fn not(&mut self) -> Result<bool, String> {
-        if self.peek() == Some(b"!") && self.i + 1 < self.args.len() {
-            self.i += 1;
-            return Ok(!self.not()?);
-        }
-        self.primary()
-    }
-
-    fn primary(&mut self) -> Result<bool, String> {
-        let Some(a) = self.next().map(<[u8]>::to_vec) else {
+    fn advance(&mut self, check: bool) -> TR<()> {
+        self.pos += 1;
+        if check && self.pos >= self.argc() {
             return Err("argument expected".into());
-        };
-        if a == b"(" {
-            let v = self.or()?;
-            if self.next() != Some(b")") {
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self) -> TR<bool> {
+        if self.pos >= self.argc() {
+            return Err("argument expected".into());
+        }
+        self.or()
+    }
+
+    fn or(&mut self) -> TR<bool> {
+        let v = self.and()?;
+        if self.pos < self.argc() && self.arg(self.pos) == b"-o" {
+            self.advance(false)?;
+            let v2 = self.or()?;
+            return Ok(v || v2);
+        }
+        Ok(v)
+    }
+
+    fn and(&mut self) -> TR<bool> {
+        let v = self.term()?;
+        if self.pos < self.argc() && self.arg(self.pos) == b"-a" {
+            self.advance(false)?;
+            let v2 = self.and()?;
+            return Ok(v && v2);
+        }
+        Ok(v)
+    }
+
+    fn term(&mut self) -> TR<bool> {
+        if self.pos >= self.argc() {
+            return Err("argument expected".into());
+        }
+        if self.arg(self.pos) == b"!" {
+            let mut neg = false;
+            while self.pos < self.argc() && self.arg(self.pos) == b"!" {
+                self.advance(true)?;
+                neg = !neg;
+            }
+            let v = self.term()?;
+            return Ok(if neg { !v } else { v });
+        }
+        if self.arg(self.pos) == b"(" {
+            self.advance(true)?;
+            // As bash 5.3: where the `)` seems to be, and a short
+            // expression up to it is read with the POSIX rules.
+            let mut nargs = 1;
+            let mut count = 1;
+            while self.pos + nargs < self.argc() {
+                match self.arg(self.pos + nargs) {
+                    b")" => count -= 1,
+                    b"(" => count += 1,
+                    _ => {}
+                }
+                if count == 0 {
+                    break;
+                }
+                nargs += 1;
+            }
+            let v = if self.pos + nargs < self.argc() && nargs <= 4 {
+                self.posixtest(nargs)?
+            } else {
+                self.expr()?
+            };
+            if self.pos >= self.argc() {
                 return Err("`)' expected".into());
             }
+            if self.arg(self.pos) != b")" {
+                return Err(format!("`)' expected, found {}", lossy(self.arg(self.pos))));
+            }
+            self.advance(false)?;
             return Ok(v);
         }
-        if let Some(op) = self.peek().map(<[u8]>::to_vec)
-            && is_binary(&op)
-            && self.i + 1 < self.args.len()
-        {
-            self.i += 1;
-            let b = self.next().unwrap_or_default().to_vec();
-            return binary(&a, &op, &b);
+        if self.pos + 3 <= self.argc() && test_binop(self.arg(self.pos + 1)) {
+            return self.binary_operator();
         }
-        if is_unary(&a) && self.i < self.args.len() {
-            let arg = self.next().unwrap_or_default().to_vec();
-            return Ok(unary_shell(self.sh, &a, &arg).unwrap_or(false));
+        if self.pos + 2 <= self.argc() && test_unop(self.arg(self.pos)) {
+            return self.unary_operator();
         }
-        Ok(!a.is_empty())
+        let v = !self.arg(self.pos).is_empty();
+        self.advance(false)?;
+        Ok(v)
+    }
+
+    fn binary_operator(&mut self) -> TR<bool> {
+        let (a, op, b) = (
+            self.arg(self.pos),
+            self.arg(self.pos + 1),
+            self.arg(self.pos + 2),
+        );
+        if !test_binop(op) {
+            return Err(format!("{}: binary operator expected", lossy(op)));
+        }
+        let v = binary(a, op, b)?;
+        self.pos += 3;
+        Ok(v)
+    }
+
+    fn unary_operator(&mut self) -> TR<bool> {
+        let op = self.arg(self.pos);
+        if !test_unop(op) {
+            return Ok(false);
+        }
+        // `-t` alone is `-t 1`.
+        if op == b"-t" && !self.sh.opts.posix {
+            self.advance(false)?;
+            if self.pos < self.argc() {
+                let a = self.arg(self.pos);
+                if int(a).is_ok() {
+                    self.advance(false)?;
+                    return self.unary_test(op, a);
+                }
+                if self.argc() >= 5 && and_or(a) {
+                    return self.unary_test(op, b"1");
+                }
+                return Err(format!("{}: integer expected", lossy(a)));
+            }
+            return self.unary_test(op, b"1");
+        }
+        self.advance(true)?;
+        self.pos += 1;
+        let a = self.arg(self.pos - 1);
+        self.unary_test(op, a)
+    }
+
+    fn unary_test(&self, op: &[u8], arg: &[u8]) -> TR<bool> {
+        if op == b"-t" {
+            let fd = int(arg)?;
+            return Ok(i32::try_from(fd).is_ok_and(crate::sys::isatty));
+        }
+        Ok(unary_shell(self.sh, op, arg).unwrap_or(false))
+    }
+
+    fn two_arguments(&mut self) -> TR<bool> {
+        let a = self.arg(self.pos);
+        if a == b"!" {
+            self.advance(false)?;
+            let v = self.arg(self.pos).is_empty();
+            self.pos += 1;
+            return Ok(v);
+        }
+        if a.len() == 2 && a[0] == b'-' && test_unop(a) {
+            return self.unary_operator();
+        }
+        Err(format!("{}: unary operator expected", lossy(a)))
+    }
+
+    fn three_arguments(&mut self) -> TR<bool> {
+        let (a, op, b) = (
+            self.arg(self.pos),
+            self.arg(self.pos + 1),
+            self.arg(self.pos + 2),
+        );
+        if test_binop(op) {
+            return self.binary_operator();
+        }
+        if and_or(op) {
+            self.pos += 3;
+            return Ok(if op == b"-a" {
+                !a.is_empty() && !b.is_empty()
+            } else {
+                !a.is_empty() || !b.is_empty()
+            });
+        }
+        if a == b"!" {
+            self.advance(true)?;
+            return Ok(!self.two_arguments()?);
+        }
+        if a == b"(" && b == b")" {
+            self.advance(false)?;
+            let v = !self.arg(self.pos).is_empty();
+            self.pos += 2;
+            return Ok(v);
+        }
+        Err(format!("{}: binary operator expected", lossy(op)))
+    }
+
+    fn posixtest(&mut self, nargs: usize) -> TR<bool> {
+        match nargs {
+            0 => Ok(false),
+            1 => {
+                // As bash: the first argument, wherever this is.
+                let v = !self.arg(1).is_empty();
+                self.advance(false)?;
+                Ok(v)
+            }
+            2 => self.two_arguments(),
+            3 => self.three_arguments(),
+            4 if self.arg(self.pos) == b"!" => {
+                self.advance(true)?;
+                Ok(!self.three_arguments()?)
+            }
+            4 if self.arg(self.pos) == b"(" && self.arg(self.pos + 3) == b")" => {
+                self.advance(true)?;
+                let v = self.two_arguments()?;
+                self.advance(false)?;
+                Ok(v)
+            }
+            _ => self.expr(),
+        }
     }
 }
 
@@ -227,39 +399,24 @@ pub fn test(sh: &Shell, args: &[Vec<u8>]) -> i32 {
 
 /// [`test()`], with errors reported as from `name` (`test` or `[`).
 pub fn test_named(sh: &Shell, name: &str, args: &[Vec<u8>]) -> i32 {
-    let three = |a: &Vec<u8>, op: &Vec<u8>, b: &Vec<u8>| -> Option<Result<bool, String>> {
-        if is_binary(op) {
-            return Some(binary(a, op, b));
+    let mut argv: Vec<&[u8]> = vec![name.as_bytes()];
+    argv.extend(args.iter().map(Vec::as_slice));
+    let mut t = T { argv, pos: 1, sh };
+    if t.argc() <= 1 {
+        return 1;
+    }
+    let r = t.posixtest(t.argc() - 1).and_then(|v| {
+        if t.pos == t.argc() {
+            Ok(v)
+        } else if t.arg(t.pos).starts_with(b"-") {
+            Err(format!(
+                "syntax error: `{}' unexpected",
+                lossy(t.arg(t.pos))
+            ))
+        } else {
+            Err("too many arguments".into())
         }
-        match op.as_slice() {
-            b"-a" => return Some(Ok(!a.is_empty() && !b.is_empty())),
-            b"-o" => return Some(Ok(!a.is_empty() || !b.is_empty())),
-            _ => {}
-        }
-        if a == b"!" {
-            return Some(two(sh, op, b).map(|v| !v));
-        }
-        if a == b"(" && b == b")" {
-            return Some(Ok(!op.is_empty()));
-        }
-        None
-    };
-    // POSIX: decided by the number of arguments first.
-    let r = match args {
-        [] => Ok(false),
-        [a] => Ok(!a.is_empty()),
-        [a, b] => two(sh, a, b),
-        [a, op, b] => match three(a, op, b) {
-            Some(r) => r,
-            None => Err(format!("{}: binary operator expected", lossy(op))),
-        },
-        [n, a, op, b] if n == b"!" => match three(a, op, b) {
-            Some(r) => r.map(|v| !v),
-            None => general(sh, args),
-        },
-        [o, a, b, c] if o == b"(" && c == b")" => two(sh, a, b),
-        _ => general(sh, args),
-    };
+    });
     match r {
         Ok(v) => (!v) as i32,
         Err(e) => {
@@ -269,35 +426,14 @@ pub fn test_named(sh: &Shell, name: &str, args: &[Vec<u8>]) -> i32 {
     }
 }
 
-/// The two-argument form of `test`.
-fn two(sh: &Shell, a: &[u8], b: &[u8]) -> Result<bool, String> {
-    if a == b"!" {
-        return Ok(b.is_empty());
-    }
-    if is_unary(a) {
-        return Ok(unary_shell(sh, a, b).unwrap_or(false));
-    }
-    Err(format!("{}: unary operator expected", lossy(a)))
-}
-
-/// `test` with more than four arguments, or a form the counts do not
-/// settle: the full grammar.
-fn general(sh: &Shell, args: &[Vec<u8>]) -> Result<bool, String> {
-    let mut t = T { args, i: 0, sh };
-    t.or().and_then(|v| {
-        if t.i < args.len() {
-            Err("too many arguments".to_string())
-        } else {
-            Ok(v)
-        }
-    })
-}
-
 // ---- [[ ]] -------------------------------------------------------------------
 
 struct C<'a> {
     toks: &'a [CondToken],
     i: usize,
+    /// The value just computed is false with status 2 (bash's `-t x`
+    /// error), not 1.
+    err2: bool,
 }
 
 fn word_of(t: &CondToken) -> Option<&Word> {
@@ -324,29 +460,40 @@ fn op_text(w: &Word) -> Option<Vec<u8>> {
 impl C<'_> {
     fn or(&mut self, sh: &mut Shell, eval: bool) -> Result<bool, Flow> {
         let mut v = self.and(sh, eval)?;
+        let mut err2 = self.err2;
         while matches!(self.toks.get(self.i), Some(CondToken::Or)) {
             self.i += 1;
             let r = self.and(sh, eval && !v)?;
-            v = v || r;
+            if !v {
+                (v, err2) = (r, self.err2);
+            }
         }
+        self.err2 = err2;
         Ok(v)
     }
 
     fn and(&mut self, sh: &mut Shell, eval: bool) -> Result<bool, Flow> {
         let mut v = self.not(sh, eval)?;
+        let mut err2 = self.err2;
         while matches!(self.toks.get(self.i), Some(CondToken::And)) {
             self.i += 1;
             let r = self.not(sh, eval && v)?;
-            v = v && r;
+            if v {
+                (v, err2) = (r, self.err2);
+            }
         }
+        self.err2 = err2;
         Ok(v)
     }
 
     fn not(&mut self, sh: &mut Shell, eval: bool) -> Result<bool, Flow> {
         if matches!(self.toks.get(self.i), Some(CondToken::Not)) {
             self.i += 1;
-            return Ok(!self.not(sh, eval)?);
+            let v = !self.not(sh, eval)?;
+            self.err2 = false;
+            return Ok(v);
         }
+        self.err2 = false;
         self.primary(sh, eval)
     }
 
@@ -378,6 +525,17 @@ impl C<'_> {
                     }
                     let a = sh.expand_string(arg)?;
                     trace_cond(sh, &[&op, &a]);
+                    if op == b"-t" {
+                        // As bash: an error that makes this test false.
+                        return Ok(match int(&a) {
+                            Ok(fd) => i32::try_from(fd).is_ok_and(crate::sys::isatty),
+                            Err(e) => {
+                                sh.error(format!("[[: {e}"));
+                                self.err2 = true;
+                                false
+                            }
+                        });
+                    }
                     return Ok(unary_shell(sh, &op, &a).unwrap_or(false));
                 }
                 // Binary operator?
@@ -418,12 +576,22 @@ impl C<'_> {
                         b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
                             let r = sh.expand_string(rhs)?;
                             trace_cond(sh, &[&lhs, &op, &r]);
+                            // As bash: an error makes this test false.
                             let num = |sh: &mut Shell, t: &[u8]| {
-                                sh.arith(t).map_err(|e| {
-                                    sh.arith_error("[[: ", &e).unwrap_or(Flow::Error(1))
-                                })
+                                match sh.arith(t) {
+                                    Ok(v) => Ok(Some(v)),
+                                    Err(e) => match sh.arith_error("[[: ", &e) {
+                                        Some(f) => Err(f),
+                                        None => Ok(None),
+                                    },
+                                }
                             };
-                            let (a, b) = (num(sh, &lhs)?, num(sh, &r)?);
+                            let Some(a) = num(sh, &lhs)? else {
+                                return Ok(false);
+                            };
+                            let Some(b) = num(sh, &r)? else {
+                                return Ok(false);
+                            };
                             Ok(match op.as_slice() {
                                 b"-eq" => a == b,
                                 b"-ne" => a != b,
@@ -522,7 +690,11 @@ fn trace_cond(sh: &mut Shell, parts: &[&[u8]]) {
 }
 
 pub fn cond(sh: &mut Shell, toks: &[CondToken]) -> Exec {
-    let mut c = C { toks, i: 0 };
+    let mut c = C {
+        toks,
+        i: 0,
+        err2: false,
+    };
     let v = match c.or(sh, true) {
         Ok(v) => v,
         Err(Flow::Error(n)) => return Ok(n),
@@ -532,5 +704,11 @@ pub fn cond(sh: &mut Shell, toks: &[CondToken]) -> Exec {
         sh.error("[[: syntax error in conditional expression");
         return Ok(2);
     }
-    Ok((!v) as i32)
+    Ok(if v {
+        0
+    } else if c.err2 {
+        2
+    } else {
+        1
+    })
 }

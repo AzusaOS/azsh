@@ -1,0 +1,141 @@
+test -v arr -> 0
+[[ -v arr ]] -> 0
+test -v arr[0] -> 0
+[[ -v arr[0] ]] -> 0
+test -v arr[1] -> 0
+[[ -v arr[1] ]] -> 0
+test -v arr[5] -> 1
+[[ -v arr[5] ]] -> 1
+test -v arr[@] -> 0
+[[ -v arr[@] ]] -> 0
+test -v emp -> 1
+[[ -v emp ]] -> 1
+test -v emp[@] -> 1
+[[ -v emp[@] ]] -> 1
+test -v as[k] -> 0
+[[ -v as[k] ]] -> 0
+test -v as[z] -> 1
+[[ -v as[z] ]] -> 1
+test -v as -> 1
+[[ -v as ]] -> 1
+test -v s -> 0
+[[ -v s ]] -> 0
+test -v u -> 1
+[[ -v u ]] -> 1
+test -v nr -> 0
+[[ -v nr ]] -> 0
+test -v in -> 1
+[[ -v in ]] -> 1
+test -v 1x -> 1
+[[ -v 1x ]] -> 1
+test -v arr[x -> 1
+[[ -v arr[x ]] -> 1
+test -v  -> 1
+[[ -v  ]] -> 1
+test -R nr -> 0
+test -R s -> 1
+R 0
+test -o posix -> 1
+test -o noclobber -> 1
+test -o nonexistent -> 1
+o 1
+ob 1
+test a < b -> 0
+test b < a -> 1
+test a > b -> 1
+lt 0
+Ba 0
+test 1 -eq 1 -> 0
+test_matrix.sh: line 4: test: a: integer expected
+test 1 -eq a -> 2
+test_matrix.sh: line 4: test: a: integer expected
+test a -eq 1 -> 2
+test_matrix.sh: line 4: test: : integer expected
+test  -eq 1 -> 2
+test  1  -eq 1 -> 0
+test_matrix.sh: line 4: test: 1x: integer expected
+test 1x -lt 2 -> 2
+test_matrix.sh: line 4: test: 0x10: integer expected
+test 0x10 -eq 16 -> 2
+test -1 -lt 0 -> 0
+c1 1
+c2 0
+c3 0
+test_matrix.sh: line 12: [[: a b: arithmetic syntax error in expression (error token is "b")
+c4 1
+test -> 1
+test  -> 1
+test x -> 0
+test -n -> 0
+test -z -> 0
+test ! -> 0
+test ( -> 0
+test ) -> 0
+test ! x -> 1
+test !  -> 0
+test ! -n x -> 1
+test -n x -a -z  -> 0
+test x -a  -> 1
+test  -o x -> 0
+test ( x ) -> 0
+test (  ) -> 1
+test ! ( x ) -> 1
+test x = x -a y = y -> 0
+test x = y -o y = y -> 0
+test ! x = x -> 1
+test ! ! x -> 0
+test -a -> 0
+test -o -> 0
+test_matrix.sh: line 4: test: x: unary operator expected
+test x -a -> 2
+test = = = -> 0
+test -n = -n -> 0
+test ! = ! -> 0
+test ( = ) -> 1
+test_matrix.sh: line 4: test: too many arguments
+test a = b = c -> 2
+test_matrix.sh: line 4: test: 2: binary operator expected
+test 1 2 3 -> 2
+test -f -o x -> 0
+test x -o -f -> 0
+test ( -f ) -> 0
+test ! -f / -a x -> 0
+test -z -a -z -> 0
+test_matrix.sh: line 4: test: -l: unary operator expected
+test -l x -> 2
+test x -ot y -> 1
+test / -ef / -> 0
+test / -nt /nonexist -> 0
+test -t -> 0
+test -t 99 -> 1
+test_matrix.sh: line 4: test: x: integer expected
+test -t x -> 2
+test -h / -> 1
+test -N / -> 1
+test -k /tmp -> 0
+test -S / -> 1
+test -p / -> 1
+test -b / -> 1
+test -c /dev/null -> 0
+test -s /etc/passwd -> 0
+[ x ] -> 0
+test_matrix.sh: line 4: [: missing `]'
+[ x -> 2
+[ ] -> 1
+[ ( x ) ] -> 0
+test_matrix.sh: line 4: [: missing `]'
+[ x = x ] extra -> 2
+test x == x -> 0
+test x != x -> 1
+test_matrix.sh: line 4: test: =~: binary operator expected
+test x =~ x -> 2
+test -e -> 0
+test 1 -eq 1 -a 2 -gt 1 -o x = y -> 0
+test ( 1 -eq 1 ) -a ( 2 -lt 1 ) -> 1
+test ! ( ! x ) -> 0
+test ( ! ) -> 0
+test_matrix.sh: line 4: test: (: unary operator expected
+test ( ( x ) ) -> 2
+test_matrix.sh: line 24: syntax error near unexpected token `)'
+test_matrix.sh: line 24: `test ) 1 ">"; echo "0 $?"'
+[exit 2]
