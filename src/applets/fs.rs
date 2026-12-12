@@ -2365,6 +2365,25 @@ fn mount_of(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     best
 }
 
+/// `statfs` of `path` for df: blocks, free, available, files, free
+/// files, fragment size.
+pub(super) fn statfs_info(path: &[u8]) -> Result<(u64, u64, u64, u64, u64, u64), sys::Error> {
+    let f = statfs(path)?;
+    Ok((
+        f.blocks,
+        f.bfree,
+        f.bavail,
+        f.files,
+        f.ffree,
+        f.frsize.max(1),
+    ))
+}
+
+/// `path` made absolute, links resolved.
+pub(super) fn canonical_path(path: &[u8]) -> Option<Vec<u8>> {
+    canonical(path, Need::Nothing, true).ok()
+}
+
 /// The type of the filesystem holding `path` (`find -fstype`, `%F`).
 pub(super) fn mount_type(path: &[u8]) -> Option<Vec<u8>> {
     mount_of(path).map(|m| m.1)

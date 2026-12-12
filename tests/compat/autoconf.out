@@ -2,6 +2,7 @@ LIBS= -lm -lz
 as_val=42
 status=3
 ECHO_N=-n
+lineno works
 #define HAVE_STDIO_H 1
 args: '--prefix=/usr' 'CFLAGS=-O2 -g' 'it'\''s'
 [--prefix=/usr][CFLAGS=-O2 -g][it's]

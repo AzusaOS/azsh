@@ -39,6 +39,9 @@ case `echo -n x` in #(((((
 esac
 echo "ECHO_N=$ECHO_N"
 as_me=configure
+# No external commands here: expr (an azsh fallback applet, missing for
+# bash) is a function doing what this check needs.
+expr() { echo $(($1 + $3)); }
 as_lineno_1=$LINENO as_lineno_1a=$LINENO
 as_lineno_2=$LINENO as_lineno_2a=$LINENO
 eval 'test "x$as_lineno_1'$as_run'" != "x$as_lineno_2'$as_run'" &&

@@ -12,10 +12,13 @@
 //! would get set by [`run_with_env`].
 
 mod datetime;
+mod disk;
+mod expr;
 mod find;
 mod fs;
 mod grep;
 mod ls;
+mod od;
 mod sed;
 mod sysinfo;
 mod text;
@@ -36,9 +39,12 @@ const LIST: &[(&str, Applet)] = &[
     ("cp", fs::cp),
     ("cut", textproc::cut),
     ("date", sysinfo::date),
+    ("df", disk::df),
     ("dirname", text::dirname),
+    ("du", disk::du),
     ("echo", sysinfo::echo),
     ("env", sysinfo::env),
+    ("expr", expr::expr),
     ("false", sysinfo::false_),
     ("find", find::find),
     ("grep", grep::grep),
@@ -50,6 +56,7 @@ const LIST: &[(&str, Applet)] = &[
     ("mkdir", fs::mkdir),
     ("mktemp", fs::mktemp),
     ("mv", fs::mv),
+    ("od", od::od),
     ("printf", sysinfo::printf),
     ("pwd", sysinfo::pwd),
     ("readlink", fs::readlink),
