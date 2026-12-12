@@ -147,6 +147,16 @@ const DYNAMIC: &[&[u8]] = &[
     b"BASH_SUBSHELL",
 ];
 
+/// The login shell of user `uid`, from `/etc/passwd`.
+fn login_shell(uid: u32) -> Option<Vec<u8>> {
+    let passwd = std::fs::read("/etc/passwd").ok()?;
+    let uid = uid.to_string();
+    passwd.split(|&b| b == b'\n').find_map(|line| {
+        let f: Vec<&[u8]> = line.split(|&b| b == b':').collect();
+        (f.len() >= 7 && f[2] == uid.as_bytes() && !f[6].is_empty()).then(|| f[6].to_vec())
+    })
+}
+
 /// The version of bash azsh presents itself as.
 pub const BASH_COMPAT_VERSION: &str = "5.2.0(1)-release";
 
@@ -204,6 +214,11 @@ impl Shell {
             let var = self.vars.entry(k);
             var.integer = true;
             var.readonly = true;
+        }
+        // As bash: `SHELL`, when unset, is the user's login shell.
+        if self.vars.get(b"SHELL").is_none() {
+            let shell = login_shell(uid).unwrap_or_else(|| b"/bin/sh".to_vec());
+            set(self, b"SHELL", &shell);
         }
         let gid = oscall::process::linux::group_id();
         let mut groups = vec![gid];
