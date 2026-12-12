@@ -193,7 +193,21 @@ pub fn print_set(sh: &Shell) -> i32 {
             buf.push(b'\n');
         }
     }
+    all_functions(sh, &mut buf);
     out(&buf)
+}
+
+/// Every function's definition, as `set` and `declare` with no
+/// arguments end with them (not in POSIX mode).
+fn all_functions(sh: &Shell, buf: &mut Vec<u8>) {
+    if sh.opts.posix {
+        return;
+    }
+    for f in func_names(sh) {
+        if let Some(body) = sh.funcs.get(&f) {
+            buf.extend_from_slice(crate::print::function(&f, body).as_bytes());
+        }
+    }
 }
 
 /// Function names, sorted.
@@ -385,10 +399,7 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
             }
         }
         if !listing {
-            for f in func_names(sh) {
-                buf.extend_from_slice(&f);
-                buf.extend_from_slice(b" ()\n");
-            }
+            all_functions(sh, &mut buf);
         }
         return Ok(out(&buf));
     }

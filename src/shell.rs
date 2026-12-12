@@ -1686,13 +1686,19 @@ impl Shell {
     }
 
     fn trace(&mut self, assigns: &[(Vec<u8>, Vec<u8>)], argv: &[Vec<u8>]) {
-        let mut line = self.ps4();
+        // Each assignment on a line of its own, then the command.
+        let ps4 = self.ps4();
+        let mut line = Vec::new();
         for (k, v) in assigns {
+            line.extend_from_slice(&ps4);
             line.extend_from_slice(k);
             line.push(b'=');
-            line.extend_from_slice(&quote_for_trace(v));
-            line.push(b' ');
+            if !v.is_empty() {
+                line.extend_from_slice(&quote_for_trace(v));
+            }
+            line.push(b'\n');
         }
+        line.extend_from_slice(&ps4);
         for (i, a) in argv.iter().enumerate() {
             if i > 0 {
                 line.push(b' ');
