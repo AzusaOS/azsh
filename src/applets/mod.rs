@@ -11,6 +11,7 @@
 //! The shell runs them in its own process, with the environment a command
 //! would get set by [`run_with_env`].
 
+mod datetime;
 mod find;
 mod fs;
 mod grep;

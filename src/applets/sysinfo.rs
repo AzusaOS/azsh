@@ -370,197 +370,249 @@ pub fn id(argv: &[Vec<u8>]) -> i32 {
     i32::from(sys::write_all(1, format!("{line}\n").as_bytes()).is_err())
 }
 
-/// Parses a `date -d` string: `@SECONDS`, `YYYY-MM-DD`, with ` HH:MM`
-/// or ` HH:MM:SS` (or `T` between), local time unless it ends in `Z`
-/// or `UTC`, or `now`.
-fn parse_date(s: &[u8], tz: Option<&[u8]>) -> Option<i64> {
-    let s = std::str::from_utf8(s).ok()?.trim();
-    if let Some(n) = s.strip_prefix('@') {
-        return n.trim().parse().ok();
-    }
-    if s.is_empty() || s == "now" || s == "today" {
-        return Some(crate::tz::now());
-    }
-    let (s, utc) = match s.strip_suffix('Z').or_else(|| s.strip_suffix(" UTC")) {
-        Some(r) => (r.trim(), true),
-        None => (s, false),
-    };
-    let (d, t) = match s.find([' ', 'T']) {
-        Some(i) => (&s[..i], s[i + 1..].trim()),
-        None => (s, ""),
-    };
-    let mut dp = d.split('-');
-    let y: i64 = dp.next()?.parse().ok()?;
-    let m: u32 = dp.next()?.parse().ok()?;
-    let day: u32 = dp.next()?.parse().ok()?;
-    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let mut secs = 0i64;
-    if !t.is_empty() {
-        let mut tp = t.split(':');
-        let h: i64 = tp.next()?.parse().ok()?;
-        let mi: i64 = tp.next()?.parse().ok()?;
-        let se: i64 = tp.next().map_or(Some(0), |x| x.parse().ok())?;
-        secs = h * 3600 + mi * 60 + se;
-    }
-    let local = crate::tz::days_from_civil(y, m, day) * 86400 + secs;
-    if utc {
-        return Some(local);
-    }
-    Some(local_to_utc(local, tz))
+/// The time now, seconds and nanoseconds.
+fn now() -> (i64, u32) {
+    oscall::time::now().map_or((0, 0), |t| (t.secs, t.nanos))
 }
 
 /// The time whose local time (in `tz`) is `local` seconds after the epoch.
 pub(super) fn local_to_utc(local: i64, tz: Option<&[u8]>) -> i64 {
-    // The offset in effect at that local time (tried twice for changes).
-    let off1 = crate::tz::localtime(local, tz).gmtoff;
-    let off2 = crate::tz::localtime(local - off1, tz).gmtoff;
-    local - off2
+    super::datetime::local_to_utc(local, tz)
 }
 
 /// A `date -d` string as seconds and nanoseconds, relative to `base`
 /// (default: now).
 pub(super) fn parse_datetime(s: &[u8], tz: Option<&[u8]>, base: Option<i64>) -> Option<(i64, u32)> {
-    let _ = base;
-    parse_date(s, tz).map(|t| (t, 0))
+    let now = base.map_or_else(now, |b| (b, 0));
+    super::datetime::parse(s, tz, now)
 }
 
-/// `date [-u] [-d STRING | -r FILE] [-R | -I[FMT]] [+FORMAT]`
+/// [`super::datetime::date_extensions`].
+pub(super) fn date_extensions_nanos(fmt: &[u8], tm: &crate::tz::Tm, nanos: u32) -> Vec<u8> {
+    super::datetime::date_extensions(fmt, tm, nanos)
+}
+
+/// `date [-u] [-d STRING | -f FILE | -r FILE] [-R | -I[FMT] | --rfc-3339=FMT] [+FORMAT]`
 pub fn date(argv: &[Vec<u8>]) -> i32 {
+    use super::HasArg::{No, Optional, Yes};
+    use super::quote;
+    const LONG: &[super::LongOpt] = &[
+        ("date", b'd', Yes),
+        ("debug", 0x80, No),
+        ("file", b'f', Yes),
+        ("iso-8601", b'I', Optional),
+        ("resolution", 0x81, No),
+        ("reference", b'r', Yes),
+        ("rfc-email", b'R', No),
+        ("rfc-822", b'R', No),
+        ("rfc-2822", b'R', No),
+        ("rfc-3339", 0x82, Yes),
+        ("set", b's', Yes),
+        ("uct", b'u', No),
+        ("utc", b'u', No),
+        ("universal", b'u', No),
+        ("help", 0x83, No),
+        ("version", 0x84, No),
+    ];
+    let Some((opts, ops)) = super::getopt("date", argv, "d:f:I::r:Rs:u", LONG, false) else {
+        return 1;
+    };
     let mut utc = false;
-    let mut when: Option<i64> = None;
-    let mut fmt: Vec<u8> = b"%a %b %e %H:%M:%S %Z %Y".to_vec();
-    let mut tz = getenv(b"TZ");
-    let mut i = 1;
-    let mut pending_d: Option<Vec<u8>> = None;
-    while let Some(a) = argv.get(i) {
-        let a = a.as_slice();
-        let take = |i: &mut usize| -> Option<Vec<u8>> {
-            *i += 1;
-            argv.get(*i).cloned()
-        };
-        match a {
-            b"-u" | b"--utc" | b"--universal" => utc = true,
-            b"-d" | b"--date" => match take(&mut i) {
-                Some(v) => pending_d = Some(v),
-                None => {
-                    err("date", "option requires an argument -- 'd'");
-                    return 1;
+    let mut dates: Vec<Vec<u8>> = Vec::new();
+    let mut file: Option<Vec<u8>> = None;
+    let mut reference: Option<Vec<u8>> = None;
+    let mut set: Option<Vec<u8>> = None;
+    let mut fmt: Option<Vec<u8>> = None;
+    let mut resolution = false;
+    let multiple = || {
+        err("date", "multiple output formats specified");
+        1
+    };
+    for (c, v) in &opts {
+        let v = v.clone().unwrap_or_default();
+        match c {
+            b'd' => dates.push(v),
+            b'f' => file = Some(v),
+            b'r' => reference = Some(v),
+            b's' => set = Some(v),
+            b'u' => utc = true,
+            0x81 => resolution = true,
+            b'R' => {
+                if fmt.is_some() {
+                    return multiple();
                 }
-            },
-            b"-r" | b"--reference" => {
-                let Some(f) = take(&mut i) else {
-                    err("date", "option requires an argument -- 'r'");
-                    return 1;
-                };
-                match oscall::fs::metadata(&f[..]) {
-                    Ok(m) => when = Some(m.modified().secs),
-                    Err(e) => {
-                        super::fail("date", &f, e);
+                fmt = Some(b"%a, %d %b %Y %H:%M:%S %z".to_vec());
+            }
+            b'I' => {
+                if fmt.is_some() {
+                    return multiple();
+                }
+                fmt = Some(match v.as_slice() {
+                    b"" | b"date" | b"d" | b"da" | b"dat" => b"%Y-%m-%d".to_vec(),
+                    b"hours" | b"h" | b"ho" | b"hou" | b"hour" => b"%Y-%m-%dT%H%:z".to_vec(),
+                    b"minutes" | b"m" | b"mi" | b"min" | b"minu" | b"minut" | b"minute" => {
+                        b"%Y-%m-%dT%H:%M%:z".to_vec()
+                    }
+                    b"seconds" | b"s" | b"se" | b"sec" | b"seco" | b"secon" | b"second" => {
+                        b"%Y-%m-%dT%H:%M:%S%:z".to_vec()
+                    }
+                    b"ns" | b"n" => b"%Y-%m-%dT%H:%M:%S,%N%:z".to_vec(),
+                    _ => {
+                        err(
+                            "date",
+                            format!(
+                                "invalid argument {} for {}",
+                                quote(&v),
+                                quote(b"--iso-8601")
+                            ),
+                        );
+                        let valid = format!(
+                            "Valid arguments are:\n  - {}\n  - {}\n  - {}\n  - {}\n  - {}\n",
+                            quote(b"hours"),
+                            quote(b"minutes"),
+                            quote(b"date"),
+                            quote(b"seconds"),
+                            quote(b"ns")
+                        );
+                        let _ = sys::write_all(2, valid.as_bytes());
+                        super::usage_hint("date");
                         return 1;
                     }
+                });
+            }
+            0x82 => {
+                if fmt.is_some() {
+                    return multiple();
                 }
+                fmt = Some(match v.as_slice() {
+                    b"date" => b"%Y-%m-%d".to_vec(),
+                    b"seconds" => b"%Y-%m-%d %H:%M:%S%:z".to_vec(),
+                    b"ns" => b"%Y-%m-%d %H:%M:%S.%N%:z".to_vec(),
+                    _ => {
+                        err(
+                            "date",
+                            format!(
+                                "invalid argument {} for {}",
+                                quote(&v),
+                                quote(b"--rfc-3339")
+                            ),
+                        );
+                        let valid = format!(
+                            "Valid arguments are:\n  - {}\n  - {}\n  - {}\n",
+                            quote(b"date"),
+                            quote(b"seconds"),
+                            quote(b"ns")
+                        );
+                        let _ = sys::write_all(2, valid.as_bytes());
+                        super::usage_hint("date");
+                        return 1;
+                    }
+                });
             }
-            b"-R" | b"--rfc-email" => fmt = b"%a, %d %b %Y %H:%M:%S %z".to_vec(),
-            _ if a.starts_with(b"-I") || a.starts_with(b"--iso-8601") => {
-                let spec = a
-                    .strip_prefix(b"-I")
-                    .or_else(|| a.strip_prefix(b"--iso-8601="))
-                    .unwrap_or(b"");
-                fmt = match spec {
-                    b"" | b"date" => b"%Y-%m-%d".to_vec(),
-                    b"hours" => b"%Y-%m-%dT%H%:z".to_vec(),
-                    b"minutes" => b"%Y-%m-%dT%H:%M%:z".to_vec(),
-                    _ => b"%Y-%m-%dT%H:%M:%S%:z".to_vec(),
-                };
-            }
-            _ if a.starts_with(b"--date=") => pending_d = Some(a[7..].to_vec()),
-            _ if a.starts_with(b"-d") => pending_d = Some(a[2..].to_vec()),
-            _ if a.starts_with(b"+") => fmt = a[1..].to_vec(),
-            _ => {
-                err(
-                    "date",
-                    format!("invalid date '{}'", String::from_utf8_lossy(a)),
-                );
-                return 1;
-            }
+            0x83 => return super::help("date", "[OPTION]... [+FORMAT]"),
+            0x84 => return super::version("date"),
+            _ => {}
         }
-        i += 1;
     }
+    let mut ops = ops.into_iter();
+    if let Some(first) = ops.next() {
+        if let Some(f) = first.strip_prefix(b"+") {
+            if fmt.is_some() {
+                return multiple();
+            }
+            fmt = Some(f.to_vec());
+        } else {
+            // `date MMDDhhmm[[CC]YY][.ss]` sets the clock.
+            set = Some(first);
+        }
+        if let Some(extra) = ops.next() {
+            err("date", format!("extra operand {}", quote(&extra)));
+            super::usage_hint("date");
+            return 1;
+        }
+    }
+    let sources = usize::from(!dates.is_empty())
+        + usize::from(file.is_some())
+        + usize::from(reference.is_some())
+        + usize::from(resolution);
+    if sources > 1 {
+        err(
+            "date",
+            "the options to specify dates for printing are mutually exclusive",
+        );
+        super::usage_hint("date");
+        return 1;
+    }
+    let mut tz = getenv(b"TZ");
     if utc {
         tz = Some(b"UTC0".to_vec());
     }
-    if let Some(d) = pending_d {
-        match parse_date(&d, tz.as_deref()) {
-            Some(t) => when = Some(t),
-            None => {
+    let fmt = fmt.unwrap_or_else(|| b"%a %b %e %H:%M:%S %Z %Y".to_vec());
+    let show = |t: (i64, u32), out: &mut Vec<u8>| {
+        let mut tm = crate::tz::localtime(t.0, tz.as_deref());
+        if utc {
+            tm.zone = "UTC".into();
+        }
+        let f = super::datetime::date_extensions(&fmt, &tm, t.1);
+        out.extend_from_slice(&crate::tz::strftime(&f, &tm));
+        out.push(b'\n');
+    };
+    if let Some(s) = set {
+        if super::datetime::parse(&s, tz.as_deref(), now()).is_none()
+            && !s.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+        {
+            err("date", format!("invalid date {}", quote(&s)));
+            return 1;
+        }
+        err("date", "cannot set date: Operation not permitted");
+        return 1;
+    }
+    let mut out = Vec::new();
+    let mut status = 0;
+    if let Some(f) = file {
+        let Some(data) = super::read_input("date", &f) else {
+            return 1;
+        };
+        for line in super::split_lines(&data) {
+            match super::datetime::parse(line, tz.as_deref(), now()) {
+                Some(t) => show(t, &mut out),
+                None => {
+                    let _ = sys::write_all(1, &out);
+                    out.clear();
+                    err("date", format!("invalid date {}", quote(line)));
+                    status = 1;
+                }
+            }
+        }
+        let _ = sys::write_all(1, &out);
+        return status;
+    }
+    let t = if let Some(r) = reference {
+        match oscall::fs::metadata(&r[..]) {
+            Ok(m) => (m.modified().secs, m.modified().nanos),
+            Err(e) => {
                 err(
                     "date",
-                    format!("invalid date '{}'", String::from_utf8_lossy(&d)),
+                    format!("{}: {}", String::from_utf8_lossy(&r), sys::strerror(e)),
                 );
                 return 1;
             }
         }
-    }
-    let t = when.unwrap_or_else(crate::tz::now);
-    let mut tm = crate::tz::localtime(t, tz.as_deref());
-    if utc {
-        tm.zone = "UTC".into();
-    }
-    let fmt = date_extensions(&fmt, &tm);
-    let mut out = crate::tz::strftime(&fmt, &tm);
-    out.push(b'\n');
-    i32::from(sys::write_all(1, &out).is_err())
-}
-
-/// [`date_extensions`] with `nanos` for `%N`.
-pub(super) fn date_extensions_nanos(fmt: &[u8], tm: &crate::tz::Tm, nanos: u32) -> Vec<u8> {
-    let _ = nanos;
-    date_extensions(fmt, tm)
-}
-
-/// GNU date's own conversions, done before `strftime`: `%:z`
-/// (`+hh:mm`), `%::z` (`+hh:mm:ss`), `%N` (nanoseconds: 0 here).
-fn date_extensions(fmt: &[u8], tm: &crate::tz::Tm) -> Vec<u8> {
-    let mut out = Vec::with_capacity(fmt.len());
-    let mut i = 0;
-    let o = tm.gmtoff;
-    let sign = if o < 0 { '-' } else { '+' };
-    let a = o.abs();
-    while i < fmt.len() {
-        if fmt[i] == b'%' {
-            let rest = &fmt[i + 1..];
-            let (len, text) = if rest.starts_with(b"%") {
-                (2, None)
-            } else if rest.starts_with(b":z") {
-                (3, Some(format!("{sign}{:02}:{:02}", a / 3600, a / 60 % 60)))
-            } else if rest.starts_with(b"::z") {
-                (
-                    4,
-                    Some(format!(
-                        "{sign}{:02}:{:02}:{:02}",
-                        a / 3600,
-                        a / 60 % 60,
-                        a % 60
-                    )),
-                )
-            } else if rest.starts_with(b"N") {
-                (2, Some("000000000".to_string()))
-            } else {
-                (1, None)
-            };
-            match text {
-                Some(t) => out.extend_from_slice(t.as_bytes()),
-                None => out.extend_from_slice(&fmt[i..i + len]),
+    } else if resolution {
+        (0, 1)
+    } else if let Some(d) = dates.last() {
+        match super::datetime::parse(d, tz.as_deref(), now()) {
+            Some(t) => t,
+            None => {
+                err("date", format!("invalid date {}", quote(d)));
+                return 1;
             }
-            i += len;
-        } else {
-            out.push(fmt[i]);
-            i += 1;
         }
-    }
-    out
+    } else {
+        now()
+    };
+    show(t, &mut out);
+    i32::from(sys::write_all(1, &out).is_err())
 }
 
 /// `which [-a] NAME...`
