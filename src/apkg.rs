@@ -260,10 +260,16 @@ impl Mount {
     /// Every path below `prefix` with its best provider (host platform
     /// only), following `APKG_REPLY_MORE`.
     pub fn list(&self, prefix: &[u8], flags: u32) -> sys::Result<Vec<Entry>> {
+        self.list_on(prefix, flags, b"")
+    }
+
+    /// Every path below `prefix` on `platform` (empty: the host's), with
+    /// its best provider, following `APKG_REPLY_MORE`.
+    pub fn list_on(&self, prefix: &[u8], flags: u32, platform: &[u8]) -> sys::Result<Vec<Entry>> {
         let mut out = Vec::new();
         let mut after = Vec::new();
         loop {
-            let r = self.call(IOC_LIST, flags, prefix, &after, b"")?;
+            let r = self.call(IOC_LIST, flags, prefix, &after, platform)?;
             let Some(last) = r.entries.last() else { break };
             after = last.s1.clone();
             let more = r.more;
@@ -274,6 +280,59 @@ impl Mount {
         }
         Ok(out)
     }
+
+    /// Every path below `prefix` that something provides on this machine:
+    /// the host platform's, then `linux.any`'s and `any.any`'s (those
+    /// that cannot be loaded are skipped), each path once (from the first
+    /// platform that has it), in byte order.
+    pub fn list_host(&self, prefix: &[u8], flags: u32) -> Vec<Entry> {
+        let lists = HOST_PLATFORMS
+            .iter()
+            .filter_map(|p| self.list_on(prefix, flags, p).ok())
+            .collect();
+        merge_listings(lists)
+    }
+
+    /// Names of the commands directly in `dir` (e.g. `bin`) whose name
+    /// starts with `start`, for completion: subdirectories are left out.
+    pub fn commands(&self, dir: &[u8], start: &[u8]) -> Vec<Vec<u8>> {
+        let mut prefix = dir.to_vec();
+        if !prefix.is_empty() && !prefix.ends_with(b"/") {
+            prefix.push(b'/');
+        }
+        let dir_len = prefix.len();
+        prefix.extend_from_slice(start);
+        children(&self.list_host(&prefix, LIST_COLLAPSE), dir_len)
+    }
+}
+
+/// Merges listings, the first one that has a path winning, sorted.
+pub fn merge_listings(lists: Vec<Vec<Entry>>) -> Vec<Entry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for list in lists {
+        for e in list {
+            if seen.insert(e.s1.clone()) {
+                out.push(e);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.s1.cmp(&b.s1));
+    out
+}
+
+/// The names below a directory prefix `dir_len` bytes long that are
+/// direct children and not directories.
+pub fn children(entries: &[Entry], dir_len: usize) -> Vec<Vec<u8>> {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
+    entries
+        .iter()
+        .filter(|e| e.mode & S_IFMT != S_IFDIR && e.s1.len() > dir_len)
+        .map(|e| &e.s1[dir_len..])
+        .filter(|n| !n.contains(&b'/'))
+        .map(<[u8]>::to_vec)
+        .collect()
 }
 
 #[cfg(test)]
@@ -340,6 +399,29 @@ mod tests {
         assert_eq!(r.entries[0].size, 4709000);
         assert_eq!(r.entries[0].flags, ENTRY_CURRENT);
         assert_eq!(r.entries[1].s3, b"bash");
+    }
+
+    fn e(path: &str, pkg: &str, mode: u32) -> Entry {
+        Entry {
+            s1: path.as_bytes().to_vec(),
+            s2: pkg.as_bytes().to_vec(),
+            s3: Vec::new(),
+            mode,
+            size: 0,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn merge_and_children() {
+        let host = vec![e("bin/ls", "a", 0o100755), e("bin/lsx/", "", 0o040755)];
+        let any = vec![e("bin/ls", "b", 0o100755), e("bin/lsblk", "c", 0o120777)];
+        let m = merge_listings(vec![host, any]);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[0].s2, b"a");
+        assert_eq!(children(&m, 4), vec![b"ls".to_vec(), b"lsblk".to_vec()]);
+        let deep = vec![e("bin/x/y", "a", 0o100755)];
+        assert!(children(&deep, 4).is_empty());
     }
 
     #[test]

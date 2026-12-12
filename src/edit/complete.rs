@@ -1,0 +1,1541 @@
+//! Completion: what Tab offers, `complete`/`compgen`/`compopt` specs, and
+//! the apkg-aware command list.
+//!
+//! The line is cut into words here (a light lexer, not the parser: the
+//! line is usually incomplete), candidates come from actions (files,
+//! commands, variables...), word lists, or shell functions, and the
+//! editor gets back what to insert.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crate::parser::is_name;
+use crate::shell::Shell;
+
+/// A source of completions (`-A action`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// `alias` (`-a`)
+    Alias,
+    /// `arrayvar`
+    ArrayVar,
+    /// `binding`
+    Binding,
+    /// `builtin` (`-b`)
+    Builtin,
+    /// `command` (`-c`)
+    Command,
+    /// `directory` (`-d`)
+    Directory,
+    /// `disabled`
+    Disabled,
+    /// `enabled`
+    Enabled,
+    /// `export` (`-e`)
+    Export,
+    /// `file` (`-f`)
+    File,
+    /// `function`
+    Function,
+    /// `group` (`-g`)
+    Group,
+    /// `helptopic`
+    HelpTopic,
+    /// `hostname`
+    Hostname,
+    /// `job` (`-j`)
+    Job,
+    /// `keyword` (`-k`)
+    Keyword,
+    /// `running`
+    Running,
+    /// `service` (`-s`)
+    Service,
+    /// `setopt`
+    SetOpt,
+    /// `shopt`
+    Shopt,
+    /// `signal`
+    Signal,
+    /// `stopped`
+    Stopped,
+    /// `user` (`-u`)
+    User,
+    /// `variable` (`-v`)
+    Variable,
+}
+
+const ACTIONS: &[(&str, Action, Option<u8>)] = &[
+    ("alias", Action::Alias, Some(b'a')),
+    ("arrayvar", Action::ArrayVar, None),
+    ("binding", Action::Binding, None),
+    ("builtin", Action::Builtin, Some(b'b')),
+    ("command", Action::Command, Some(b'c')),
+    ("directory", Action::Directory, Some(b'd')),
+    ("disabled", Action::Disabled, None),
+    ("enabled", Action::Enabled, None),
+    ("export", Action::Export, Some(b'e')),
+    ("file", Action::File, Some(b'f')),
+    ("function", Action::Function, None),
+    ("group", Action::Group, Some(b'g')),
+    ("helptopic", Action::HelpTopic, None),
+    ("hostname", Action::Hostname, None),
+    ("job", Action::Job, Some(b'j')),
+    ("keyword", Action::Keyword, Some(b'k')),
+    ("running", Action::Running, None),
+    ("service", Action::Service, Some(b's')),
+    ("setopt", Action::SetOpt, None),
+    ("shopt", Action::Shopt, None),
+    ("signal", Action::Signal, None),
+    ("stopped", Action::Stopped, None),
+    ("user", Action::User, Some(b'u')),
+    ("variable", Action::Variable, Some(b'v')),
+];
+
+impl Action {
+    /// The action named `n` (`-A n`).
+    pub fn from_name(n: &[u8]) -> Option<Action> {
+        ACTIONS.iter().find(|a| a.0.as_bytes() == n).map(|a| a.1)
+    }
+
+    /// The action of a one-letter option (`-c`).
+    pub fn from_flag(c: u8) -> Option<Action> {
+        ACTIONS.iter().find(|a| a.2 == Some(c)).map(|a| a.1)
+    }
+
+    fn describe(self) -> String {
+        let a = ACTIONS.iter().find(|a| a.1 == self).expect("listed");
+        match a.2 {
+            Some(c) => format!("-{}", c as char),
+            None => format!("-A {}", a.0),
+        }
+    }
+}
+
+/// `-o` options of a completion spec.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompOpts {
+    /// `bashdefault`
+    pub bashdefault: bool,
+    /// `default`
+    pub default: bool,
+    /// `dirnames`
+    pub dirnames: bool,
+    /// `filenames`
+    pub filenames: bool,
+    /// `noquote`
+    pub noquote: bool,
+    /// `nosort`
+    pub nosort: bool,
+    /// `nospace`
+    pub nospace: bool,
+    /// `plusdirs`
+    pub plusdirs: bool,
+}
+
+const OPT_NAMES: &[&str] = &[
+    "bashdefault",
+    "default",
+    "dirnames",
+    "filenames",
+    "noquote",
+    "nosort",
+    "nospace",
+    "plusdirs",
+];
+
+impl CompOpts {
+    fn field(&mut self, name: &[u8]) -> Option<&mut bool> {
+        Some(match name {
+            b"bashdefault" => &mut self.bashdefault,
+            b"default" => &mut self.default,
+            b"dirnames" => &mut self.dirnames,
+            b"filenames" => &mut self.filenames,
+            b"noquote" => &mut self.noquote,
+            b"nosort" => &mut self.nosort,
+            b"nospace" => &mut self.nospace,
+            b"plusdirs" => &mut self.plusdirs,
+            _ => return None,
+        })
+    }
+
+    /// Turns option `name` on or off; `false` if there is no such option.
+    pub fn set(&mut self, name: &[u8], on: bool) -> bool {
+        match self.field(name) {
+            Some(f) => {
+                *f = on;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether option `name` is on.
+    pub fn get(&self, name: &[u8]) -> bool {
+        let mut c = *self;
+        c.field(name).is_some_and(|f| *f)
+    }
+
+    /// The names of the options that are on.
+    pub fn on(&self) -> Vec<&'static str> {
+        OPT_NAMES
+            .iter()
+            .copied()
+            .filter(|n| self.get(n.as_bytes()))
+            .collect()
+    }
+
+    /// Every option name.
+    pub fn all() -> &'static [&'static str] {
+        OPT_NAMES
+    }
+}
+
+/// A completion spec, as `complete` sets it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompSpec {
+    /// `-A`, `-a`, `-b`...
+    pub actions: Vec<Action>,
+    /// `-W wordlist`
+    pub wordlist: Option<Vec<u8>>,
+    /// `-F function`
+    pub function: Option<Vec<u8>>,
+    /// `-C command`
+    pub command: Option<Vec<u8>>,
+    /// `-G globpat`
+    pub glob: Option<Vec<u8>>,
+    /// `-X filterpat`
+    pub filter: Option<Vec<u8>>,
+    /// `-P prefix`
+    pub prefix: Vec<u8>,
+    /// `-S suffix`
+    pub suffix: Vec<u8>,
+    /// `-o` options.
+    pub opts: CompOpts,
+}
+
+fn sh_quote(s: &[u8]) -> String {
+    let s = String::from_utf8_lossy(s);
+    if !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_./=:,+@%".contains(&c))
+    {
+        return s.into_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+impl CompSpec {
+    /// The `complete` command that makes this spec, for `complete -p`.
+    pub fn print(&self, target: &str) -> String {
+        let mut s = String::from("complete");
+        for o in self.opts.on() {
+            s.push_str(" -o ");
+            s.push_str(o);
+        }
+        for a in &self.actions {
+            s.push(' ');
+            s.push_str(&a.describe());
+        }
+        for (flag, v) in [
+            ("-G", &self.glob),
+            ("-W", &self.wordlist),
+            ("-C", &self.command),
+            ("-F", &self.function),
+            ("-X", &self.filter),
+        ] {
+            if let Some(v) = v {
+                s.push_str(&format!(" {flag} {}", sh_quote(v)));
+            }
+        }
+        if !self.prefix.is_empty() {
+            s.push_str(&format!(" -P {}", sh_quote(&self.prefix)));
+        }
+        if !self.suffix.is_empty() {
+            s.push_str(&format!(" -S {}", sh_quote(&self.suffix)));
+        }
+        s.push(' ');
+        s.push_str(target);
+        s
+    }
+}
+
+/// How long an apkg listing is reused.
+const APKG_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// An apkg listing: when it was asked, for which start, and the names.
+type ApkgListing = (Instant, Vec<u8>, Vec<Vec<u8>>);
+
+/// Completion state kept by the shell.
+#[derive(Debug, Default)]
+pub struct CompState {
+    /// Specs by command name.
+    pub specs: HashMap<Vec<u8>, CompSpec>,
+    /// `complete -D`
+    pub default: Option<CompSpec>,
+    /// `complete -E`
+    pub empty: Option<CompSpec>,
+    /// `complete -I`
+    pub initial: Option<CompSpec>,
+    /// Options of the completion being computed (`compopt` without a
+    /// name changes them).
+    pub current: Option<CompOpts>,
+    /// apkg listings: for a `@/` directory, when it was asked, the typed
+    /// start it was asked for, and the names.
+    apkg_cache: HashMap<Vec<u8>, ApkgListing>,
+}
+
+// ---- words of the line ------------------------------------------------------
+
+/// The command being completed, cut into words.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Words {
+    /// Words of the current simple command, as typed.
+    pub words: Vec<Vec<u8>>,
+    /// Index of the word with the cursor.
+    pub cword: usize,
+    /// Where that word starts in the line.
+    pub start: usize,
+    /// Index of the command name, if the cursor is past it or on it.
+    pub cmd: Option<usize>,
+    /// The word before the cursor's word is a redirection operator.
+    pub redirect: bool,
+}
+
+const KEYWORDS: &[&str] = &[
+    "!", "[[", "]]", "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for",
+    "function", "if", "in", "select", "then", "time", "until", "while", "{", "}",
+];
+
+/// Words after which a command name comes.
+fn starts_command(w: &[u8]) -> bool {
+    matches!(
+        w,
+        b"!" | b"{" | b"if" | b"then" | b"else" | b"elif" | b"do" | b"while" | b"until" | b"time"
+    )
+}
+
+fn is_assignment(w: &[u8]) -> bool {
+    match w.iter().position(|&c| c == b'=') {
+        Some(p) => {
+            let name = w[..p].strip_suffix(b"+").unwrap_or(&w[..p]);
+            is_name(name)
+        }
+        None => false,
+    }
+}
+
+fn is_redir_op(w: &[u8]) -> bool {
+    !w.is_empty()
+        && w.iter()
+            .all(|&c| b"<>&|".contains(&c) || c.is_ascii_digit())
+        && w.iter().any(|&c| c == b'<' || c == b'>')
+}
+
+/// Cuts `line` into the words of the simple command around `point`.
+pub fn words(line: &[u8], point: usize) -> Words {
+    let point = point.min(line.len());
+    // Tokens (start, end); a separator before the point starts a new
+    // command, one after it ends the current one.
+    let mut toks: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut tok_start: Option<usize> = None;
+    let mut depth = 0usize;
+    let mut stop = false;
+    while i < line.len() && !stop {
+        let c = line[i];
+        if let Some(q) = quote {
+            if c == b'\\' && q == b'"' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'\\' => {
+                tok_start.get_or_insert(i);
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => {
+                tok_start.get_or_insert(i);
+                quote = Some(c);
+            }
+            b'$' if line.get(i + 1) == Some(&b'(') => {
+                // `$(`: a new command starts inside.
+                if let Some(s) = tok_start.take() {
+                    toks.push((s, i));
+                }
+                if i + 2 <= point {
+                    toks.clear();
+                    depth += 1;
+                } else {
+                    stop = true;
+                }
+                i += 2;
+                continue;
+            }
+            b' ' | b'\t' => {
+                if let Some(s) = tok_start.take() {
+                    toks.push((s, i));
+                }
+            }
+            b';' | b'&' | b'|' | b'(' | b')' | b'\n' | b'`' => {
+                if let Some(s) = tok_start.take() {
+                    toks.push((s, i));
+                }
+                // `>&`, `&>`, `>|` are redirections, not separators.
+                let redir = (c == b'&' && (line.get(i + 1) == Some(&b'>')))
+                    || ((c == b'&' || c == b'|') && i > 0 && line[i - 1] == b'>');
+                if redir {
+                    if let Some((s, e)) = toks.last_mut()
+                        && *e == i
+                        && is_redir_op(&line[*s..*e])
+                    {
+                        *e = i + 1;
+                    } else {
+                        toks.push((i, i + 1));
+                    }
+                    i += 1;
+                    continue;
+                }
+                if c == b')' && depth > 0 && i >= point {
+                    stop = true;
+                    continue;
+                }
+                if i < point {
+                    toks.clear();
+                } else {
+                    stop = true;
+                }
+            }
+            b'<' | b'>' => {
+                // An operator is a word of its own (digits before it
+                // stay with it: `2>`).
+                let s = match tok_start.take() {
+                    Some(s) if line[s..i].iter().all(u8::is_ascii_digit) => s,
+                    Some(s) => {
+                        toks.push((s, i));
+                        i
+                    }
+                    None => i,
+                };
+                let mut e = i + 1;
+                while e < line.len() && b"<>".contains(&line[e]) {
+                    e += 1;
+                }
+                toks.push((s, e));
+                i = e;
+                continue;
+            }
+            _ => {
+                tok_start.get_or_insert(i);
+            }
+        }
+        i += 1;
+    }
+    if !stop && let Some(s) = tok_start.take() {
+        toks.push((s, line.len()));
+    }
+    // The word with the cursor: one that contains it (or ends at it), or
+    // a new empty word.
+    let idx = toks.iter().position(|&(s, e)| s <= point && point <= e);
+    let (cword, start) = match idx {
+        Some(k) if !is_redir_op(&line[toks[k].0..toks[k].1]) || toks[k].1 != point => {
+            (k, toks[k].0)
+        }
+        _ => {
+            let k = toks
+                .iter()
+                .position(|&(s, _)| s >= point)
+                .unwrap_or(toks.len());
+            toks.insert(k, (point, point));
+            (k, point)
+        }
+    };
+    let words: Vec<Vec<u8>> = toks.iter().map(|&(s, e)| line[s..e].to_vec()).collect();
+    // The command name: the first word that is not an assignment, a
+    // keyword before a command, or part of a redirection.
+    let mut cmd = None;
+    let mut k = 0;
+    while k < words.len() {
+        let w = &words[k];
+        if is_redir_op(w) {
+            k += 2;
+            continue;
+        }
+        if k == cword {
+            cmd = Some(k);
+            break;
+        }
+        if is_assignment(w) || starts_command(w) {
+            k += 1;
+            continue;
+        }
+        cmd = Some(k);
+        break;
+    }
+    let redirect = cword > 0 && is_redir_op(&words[cword - 1]);
+    Words {
+        words,
+        cword,
+        start,
+        cmd,
+        redirect,
+    }
+}
+
+/// Removes the quoting of a word as typed. Returns the text, and the
+/// quote left open at its end.
+pub fn dequote(w: &[u8]) -> (Vec<u8>, Option<u8>) {
+    let mut out = Vec::new();
+    let mut q: Option<u8> = None;
+    let mut i = 0;
+    while i < w.len() {
+        let c = w[i];
+        match q {
+            Some(b'\'') => {
+                if c == b'\'' {
+                    q = None;
+                } else {
+                    out.push(c);
+                }
+            }
+            Some(_) => {
+                if c == b'"' {
+                    q = None;
+                } else if c == b'\\' && i + 1 < w.len() && b"\"\\$`".contains(&w[i + 1]) {
+                    out.push(w[i + 1]);
+                    i += 1;
+                } else {
+                    out.push(c);
+                }
+            }
+            None => match c {
+                b'\'' | b'"' => q = Some(c),
+                b'\\' if i + 1 < w.len() => {
+                    out.push(w[i + 1]);
+                    i += 1;
+                }
+                _ => out.push(c),
+            },
+        }
+        i += 1;
+    }
+    (out, q)
+}
+
+/// Quotes a completed name for insertion after an opening quote `q` (or
+/// with backslashes when there is none).
+pub fn quote(s: &[u8], q: Option<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, &c) in s.iter().enumerate() {
+        match q {
+            Some(b'\'') => {
+                if c == b'\'' {
+                    out.extend_from_slice(b"'\\''");
+                } else {
+                    out.push(c);
+                }
+            }
+            Some(_) => {
+                if b"\"\\$`".contains(&c) {
+                    out.push(b'\\');
+                }
+                out.push(c);
+            }
+            None => {
+                let special =
+                    b" \t\n\"'\\$`<>|;&()*?[]#=!{},^".contains(&c) || (c == b'~' && i == 0);
+                if special {
+                    out.push(b'\\');
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+// ---- generating candidates --------------------------------------------------
+
+fn home_of(user: &[u8]) -> Option<Vec<u8>> {
+    let passwd = std::fs::read("/etc/passwd").ok()?;
+    passwd.split(|&b| b == b'\n').find_map(|line| {
+        let f: Vec<&[u8]> = line.split(|&b| b == b':').collect();
+        (f.len() >= 6 && f[0] == user).then(|| f[5].to_vec())
+    })
+}
+
+/// Tilde and `$VAR`/`${VAR}` expansion of a typed (dequoted) path, for
+/// reading directories. Command substitutions are never run.
+pub fn expand_path(sh: &Shell, s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    if s.first() == Some(&b'~') {
+        let end = s.iter().position(|&c| c == b'/').unwrap_or(s.len());
+        let user = &s[1..end];
+        let home = if user.is_empty() {
+            sh.vars.get(b"HOME").map(<[u8]>::to_vec)
+        } else {
+            home_of(user)
+        };
+        if let Some(h) = home {
+            out.extend_from_slice(&h);
+            i = end;
+        }
+    }
+    while i < s.len() {
+        if s[i] == b'$' {
+            let (name, next) = if s.get(i + 1) == Some(&b'{') {
+                match s[i + 2..].iter().position(|&c| c == b'}') {
+                    Some(p) => (&s[i + 2..i + 2 + p], i + 3 + p),
+                    None => (&s[i + 2..], s.len()),
+                }
+            } else {
+                let mut e = i + 1;
+                while e < s.len() && (s[e].is_ascii_alphanumeric() || s[e] == b'_') {
+                    e += 1;
+                }
+                (&s[i + 1..e], e)
+            };
+            if !name.is_empty() && is_name(name) {
+                out.extend_from_slice(sh.vars.get(name).unwrap_or_default());
+                i = next;
+                continue;
+            }
+        }
+        out.push(s[i]);
+        i += 1;
+    }
+    out
+}
+
+fn read_dir_names(dir: &[u8]) -> Vec<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = if dir.is_empty() { &b"."[..] } else { dir };
+    let Ok(rd) = std::fs::read_dir(std::ffi::OsStr::from_bytes(path)) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| e.ok())
+        .map(|e| e.file_name().as_bytes().to_vec())
+        .collect()
+}
+
+fn is_dir(path: &[u8]) -> bool {
+    oscall::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    All,
+    Dirs,
+    /// Executables and directories (a command typed with a `/`).
+    Exec,
+}
+
+/// File names starting with `word`, as typed (`~/` and `$HOME/` are kept).
+fn files(sh: &Shell, word: &[u8], kind: FileKind) -> Vec<Vec<u8>> {
+    let (dir, base) = match word.iter().rposition(|&c| c == b'/') {
+        Some(p) => (&word[..=p], &word[p + 1..]),
+        None => (&word[..0], word),
+    };
+    let real = expand_path(sh, dir);
+    let mut out = Vec::new();
+    for name in read_dir_names(&real) {
+        if !name.starts_with(base) || name == b"." || name == b".." {
+            continue;
+        }
+        if name.starts_with(b".") && !base.starts_with(b".") {
+            continue;
+        }
+        let mut full = real.clone();
+        full.extend_from_slice(&name);
+        let keep = match kind {
+            FileKind::All => true,
+            FileKind::Dirs => is_dir(&full),
+            FileKind::Exec => is_dir(&full) || crate::sys::is_executable(&full),
+        };
+        if keep {
+            let mut c = dir.to_vec();
+            c.extend_from_slice(&name);
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn lines_field(path: &str, field: usize) -> Vec<Vec<u8>> {
+    let data = std::fs::read(path).unwrap_or_default();
+    data.split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty() && !l.starts_with(b"#"))
+        .filter_map(|l| l.split(|&b| b == b':').nth(field).map(<[u8]>::to_vec))
+        .collect()
+}
+
+fn hostnames(sh: &Shell) -> Vec<Vec<u8>> {
+    let file = sh.vars.get(b"HOSTFILE").map_or_else(
+        || "/etc/hosts".to_string(),
+        |f| String::from_utf8_lossy(f).into_owned(),
+    );
+    let data = std::fs::read(file).unwrap_or_default();
+    let mut out = Vec::new();
+    for l in data.split(|&b| b == b'\n') {
+        let l = l.split(|&b| b == b'#').next().unwrap_or_default();
+        out.extend(
+            l.split(|c| c.is_ascii_whitespace())
+                .filter(|w| !w.is_empty())
+                .skip(1)
+                .map(<[u8]>::to_vec),
+        );
+    }
+    out
+}
+
+const SIGNALS: &[&str] = &[
+    "SIGHUP",
+    "SIGINT",
+    "SIGQUIT",
+    "SIGILL",
+    "SIGTRAP",
+    "SIGABRT",
+    "SIGBUS",
+    "SIGFPE",
+    "SIGKILL",
+    "SIGUSR1",
+    "SIGSEGV",
+    "SIGUSR2",
+    "SIGPIPE",
+    "SIGALRM",
+    "SIGTERM",
+    "SIGSTKFLT",
+    "SIGCHLD",
+    "SIGCONT",
+    "SIGSTOP",
+    "SIGTSTP",
+    "SIGTTIN",
+    "SIGTTOU",
+    "SIGURG",
+    "SIGXCPU",
+    "SIGXFSZ",
+    "SIGVTALRM",
+    "SIGPROF",
+    "SIGWINCH",
+    "SIGIO",
+    "SIGPWR",
+    "SIGSYS",
+];
+
+const SET_OPTS: &[&str] = &[
+    "allexport",
+    "braceexpand",
+    "emacs",
+    "errexit",
+    "errtrace",
+    "functrace",
+    "hashall",
+    "histexpand",
+    "history",
+    "ignoreeof",
+    "interactive-comments",
+    "keyword",
+    "monitor",
+    "noclobber",
+    "noexec",
+    "noglob",
+    "nolog",
+    "notify",
+    "nounset",
+    "onecmd",
+    "physical",
+    "pipefail",
+    "posix",
+    "privileged",
+    "verbose",
+    "vi",
+    "xtrace",
+];
+
+const SHOPTS: &[&str] = &[
+    "autocd",
+    "cdable_vars",
+    "cdspell",
+    "checkhash",
+    "checkjobs",
+    "checkwinsize",
+    "cmdhist",
+    "dotglob",
+    "expand_aliases",
+    "extglob",
+    "extquote",
+    "failglob",
+    "globstar",
+    "histappend",
+    "histreedit",
+    "histverify",
+    "huponexit",
+    "lastpipe",
+    "lithist",
+    "login_shell",
+    "nocaseglob",
+    "nocasematch",
+    "nullglob",
+    "progcomp",
+    "promptvars",
+    "sourcepath",
+    "xpg_echo",
+];
+
+const BINDINGS: &[&str] = &[
+    "accept-line",
+    "backward-char",
+    "backward-delete-char",
+    "backward-kill-word",
+    "backward-word",
+    "beginning-of-history",
+    "beginning-of-line",
+    "capitalize-word",
+    "clear-screen",
+    "complete",
+    "delete-char",
+    "downcase-word",
+    "edit-and-execute-command",
+    "end-of-history",
+    "end-of-line",
+    "forward-char",
+    "forward-search-history",
+    "forward-word",
+    "insert-comment",
+    "kill-line",
+    "kill-word",
+    "next-history",
+    "operate-and-get-next",
+    "possible-completions",
+    "previous-history",
+    "quoted-insert",
+    "reverse-search-history",
+    "transpose-chars",
+    "undo",
+    "unix-line-discard",
+    "unix-word-rubout",
+    "upcase-word",
+    "yank",
+    "yank-last-arg",
+    "yank-pop",
+];
+
+fn strs(list: &[&str]) -> Vec<Vec<u8>> {
+    list.iter().map(|s| s.as_bytes().to_vec()).collect()
+}
+
+/// Commands named in `@/dir` entries of `PATH`, asked to apkg (and kept
+/// for a while: a listing that started with a shorter prefix is
+/// filtered rather than asked again).
+fn apkg_commands(sh: &mut Shell, dir: &[u8], word: &[u8]) -> Vec<Vec<u8>> {
+    let now = Instant::now();
+    if let Some((t, start, names)) = sh.edit.comp.apkg_cache.get(dir)
+        && now.duration_since(*t) < APKG_CACHE_TTL
+        && word.starts_with(start)
+    {
+        return names
+            .iter()
+            .filter(|n| n.starts_with(word))
+            .cloned()
+            .collect();
+    }
+    let Some(mount) = sh.resolver.mount() else {
+        return Vec::new();
+    };
+    let names = mount.commands(dir, word);
+    sh.edit
+        .comp
+        .apkg_cache
+        .insert(dir.to_vec(), (now, word.to_vec(), names.clone()));
+    names
+}
+
+/// Command names starting with `word`: functions, builtins, keywords,
+/// applets, then `PATH` (asking apkg for `@/` entries).
+pub fn commands(sh: &mut Shell, word: &[u8]) -> Vec<Vec<u8>> {
+    if word.contains(&b'/') {
+        return files(sh, word, FileKind::Exec);
+    }
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    // TODO: aliases, once the shell has an alias table.
+    let mut funcs: Vec<Vec<u8>> = sh
+        .funcs
+        .keys()
+        .filter(|k| k.starts_with(word))
+        .cloned()
+        .collect();
+    funcs.sort();
+    out.extend(funcs);
+    for list in [crate::builtins::NAMES, KEYWORDS] {
+        out.extend(
+            list.iter()
+                .filter(|n| n.as_bytes().starts_with(word))
+                .map(|n| n.as_bytes().to_vec()),
+        );
+    }
+    out.extend(
+        crate::applets::names()
+            .filter(|n| n.as_bytes().starts_with(word))
+            .map(|n| n.as_bytes().to_vec()),
+    );
+    let path = sh
+        .vars
+        .get(b"PATH")
+        .unwrap_or(crate::path::DEFAULT_PATH)
+        .to_vec();
+    for dir in path.split(|&b| b == b':') {
+        if let Some(sub) = dir.strip_prefix(b"@/") {
+            out.extend(apkg_commands(sh, sub, word));
+            continue;
+        }
+        for name in read_dir_names(dir) {
+            if !name.starts_with(word) {
+                continue;
+            }
+            let mut full = if dir.is_empty() {
+                b".".to_vec()
+            } else {
+                dir.to_vec()
+            };
+            full.push(b'/');
+            full.extend_from_slice(&name);
+            if crate::sys::is_executable(&full) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Candidates from one action.
+fn action(sh: &mut Shell, a: Action, word: &[u8]) -> Vec<Vec<u8>> {
+    let all = match a {
+        Action::File => return files(sh, word, FileKind::All),
+        Action::Directory => return files(sh, word, FileKind::Dirs),
+        Action::Command => return commands(sh, word),
+        Action::Alias | Action::ArrayVar | Action::Service | Action::Disabled => Vec::new(),
+        // TODO: jobs, once the job table names its jobs.
+        Action::Job | Action::Running | Action::Stopped => Vec::new(),
+        Action::Binding => strs(BINDINGS),
+        Action::Builtin | Action::Enabled | Action::HelpTopic => strs(crate::builtins::NAMES),
+        Action::Keyword => strs(KEYWORDS),
+        Action::Export => sh
+            .vars
+            .iter()
+            .filter(|(_, v)| v.exported)
+            .map(|(k, _)| k.clone())
+            .collect(),
+        Action::Variable => sh.vars.iter().map(|(k, _)| k.clone()).collect(),
+        Action::Function => sh.funcs.keys().cloned().collect(),
+        Action::User => lines_field("/etc/passwd", 0),
+        Action::Group => lines_field("/etc/group", 0),
+        Action::Hostname => hostnames(sh),
+        Action::Signal => strs(SIGNALS),
+        Action::SetOpt => strs(SET_OPTS),
+        Action::Shopt => strs(SHOPTS),
+    };
+    let mut v: Vec<Vec<u8>> = all.into_iter().filter(|n| n.starts_with(word)).collect();
+    if matches!(a, Action::Export | Action::Variable | Action::Function) {
+        // From hash tables: in a stable order.
+        v.sort();
+    }
+    v
+}
+
+// ---- arrays (TODO: real arrays) -------------------------------------------
+
+/// Sets `name` to a list of words.
+///
+/// TODO: azsh has no arrays yet. Until it does, the words are stored
+/// joined by spaces, and `COMP_WORDS` is also kept whole in
+/// [`CompState`]-independent form by the caller.
+pub fn set_array(sh: &mut Shell, name: &[u8], items: &[Vec<u8>]) {
+    let _ = sh.vars.set(name, items.join(&b' '));
+}
+
+/// Reads a list of words from `name` (`COMPREPLY`).
+///
+/// TODO: arrays. Until then the scalar value is split at newlines when it
+/// has any, else at blanks.
+pub fn get_array(sh: &Shell, name: &[u8]) -> Vec<Vec<u8>> {
+    let Some(v) = sh.vars.get(name) else {
+        return Vec::new();
+    };
+    if v.contains(&b'\n') {
+        v.split(|&c| c == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    } else {
+        v.split(|c| c.is_ascii_whitespace())
+            .filter(|l| !l.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+}
+
+/// Expands a `-W` word list as the shell would expand command arguments
+/// (parameters, command substitution, splitting, quote removal).
+fn expand_wordlist(sh: &mut Shell, list: &[u8]) -> Vec<Vec<u8>> {
+    let mut src = b": ".to_vec();
+    src.extend_from_slice(list);
+    let Ok(prog) = crate::parser::Parser::parse_all(&src) else {
+        return Vec::new();
+    };
+    let Some(item) = prog.first() else {
+        return Vec::new();
+    };
+    let crate::ast::Command::Simple(cmd) = &item.and_or.first.commands[0] else {
+        return Vec::new();
+    };
+    let words = cmd.words[1..].to_vec();
+    sh.expand_words(&words).unwrap_or_default()
+}
+
+/// What a completion function or command gets to know.
+#[derive(Clone, Debug, Default)]
+pub struct Context {
+    /// `COMP_LINE`
+    pub line: Vec<u8>,
+    /// `COMP_POINT`
+    pub point: usize,
+    /// `COMP_WORDS`
+    pub words: Vec<Vec<u8>>,
+    /// `COMP_CWORD`
+    pub cword: usize,
+    /// The command name (`$1`).
+    pub cmd: Vec<u8>,
+    /// The word being completed (`$2`).
+    pub word: Vec<u8>,
+    /// The word before it (`$3`).
+    pub prev: Vec<u8>,
+    /// `COMP_TYPE`: 9 (Tab), 63 (`?`, listing).
+    pub kind: u8,
+}
+
+const COMP_VARS: &[&[u8]] = &[
+    b"COMP_LINE",
+    b"COMP_POINT",
+    b"COMP_CWORD",
+    b"COMP_WORDS",
+    b"COMP_KEY",
+    b"COMP_TYPE",
+];
+
+fn set_comp_vars(sh: &mut Shell, cx: &Context) {
+    let _ = sh.vars.set(b"COMP_LINE", cx.line.clone());
+    let _ = sh.vars.set(b"COMP_POINT", cx.point.to_string());
+    let _ = sh.vars.set(b"COMP_CWORD", cx.cword.to_string());
+    let _ = sh.vars.set(b"COMP_KEY", b"9".to_vec());
+    let _ = sh.vars.set(b"COMP_TYPE", cx.kind.to_string());
+    set_array(sh, b"COMP_WORDS", &cx.words);
+}
+
+fn unset_comp_vars(sh: &mut Shell) {
+    for v in COMP_VARS {
+        let _ = sh.vars.unset(v);
+    }
+}
+
+/// Runs a `-F` function; `None` if it does not exist. The status is the
+/// function's (124: try again with a new spec).
+fn run_function(sh: &mut Shell, f: &[u8], cx: &Context) -> Option<(Vec<Vec<u8>>, i32)> {
+    let Some(body) = sh.funcs.get(f).cloned() else {
+        sh.error(format!(
+            "completion: function `{}' not found",
+            String::from_utf8_lossy(f)
+        ));
+        return None;
+    };
+    let saved = sh.status;
+    set_comp_vars(sh, cx);
+    let _ = sh.vars.unset(b"COMPREPLY");
+    let argv = vec![f.to_vec(), cx.cmd.clone(), cx.word.clone(), cx.prev.clone()];
+    let status = match sh.call_function(&body, &argv) {
+        Ok(n) => n,
+        Err(crate::shell::Flow::Exit(n) | crate::shell::Flow::Error(n)) => n,
+        Err(_) => 0,
+    };
+    let reply = get_array(sh, b"COMPREPLY");
+    unset_comp_vars(sh);
+    sh.status = saved;
+    Some((reply, status))
+}
+
+/// Runs a `-C` command and takes its output lines.
+fn run_command(sh: &mut Shell, c: &[u8], cx: &Context) -> Vec<Vec<u8>> {
+    let mut src = c.to_vec();
+    for a in [&cx.cmd, &cx.word, &cx.prev] {
+        src.push(b' ');
+        src.extend_from_slice(sh_quote(a).as_bytes());
+        if a.is_empty() {
+            src.extend_from_slice(b"''");
+        }
+    }
+    let Ok(prog) = crate::parser::Parser::parse_all(&src) else {
+        return Vec::new();
+    };
+    let saved = sh.status;
+    set_comp_vars(sh, cx);
+    let out = sh.command_substitution(&prog);
+    unset_comp_vars(sh);
+    sh.status = saved;
+    out.split(|&c| c == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Candidates of `spec` for the word `cx.word`, as `compgen` prints them.
+/// The status is 124 when a function asked to try again.
+pub fn generate(sh: &mut Shell, spec: &CompSpec, cx: &Context) -> (Vec<Vec<u8>>, i32) {
+    let word = cx.word.as_slice();
+    let mut out = Vec::new();
+    let mut status = 0;
+    for &a in &spec.actions {
+        out.extend(action(sh, a, word));
+    }
+    if let Some(g) = &spec.glob {
+        out.extend(crate::glob::glob(g));
+    }
+    if let Some(wl) = &spec.wordlist {
+        let wl = wl.clone();
+        out.extend(
+            expand_wordlist(sh, &wl)
+                .into_iter()
+                .filter(|w| w.starts_with(word)),
+        );
+    }
+    if let Some(f) = &spec.function {
+        let f = f.clone();
+        if let Some((r, st)) = run_function(sh, &f, cx) {
+            out.extend(r);
+            status = st;
+        }
+    }
+    if let Some(c) = &spec.command {
+        let c = c.clone();
+        out.extend(run_command(sh, &c, cx));
+    }
+    if let Some(x) = &spec.filter {
+        let (neg, pat) = match x.strip_prefix(b"!") {
+            Some(p) => (true, p),
+            None => (false, x.as_slice()),
+        };
+        let mut p = Vec::new();
+        for &c in pat {
+            if c == b'&' {
+                crate::glob::escape(word, &mut p);
+            } else {
+                p.push(c);
+            }
+        }
+        out.retain(|w| crate::glob::matches(&p, w) == neg);
+    }
+    if !spec.prefix.is_empty() || !spec.suffix.is_empty() {
+        for w in &mut out {
+            let mut n = spec.prefix.clone();
+            n.extend_from_slice(w);
+            n.extend_from_slice(&spec.suffix);
+            *w = n;
+        }
+    }
+    if spec.opts.plusdirs {
+        out.extend(files(sh, word, FileKind::Dirs));
+    }
+    (out, status)
+}
+
+// ---- completing a line ----------------------------------------------------------
+
+/// What Tab found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// Start of the text to replace (it ends at the cursor).
+    pub start: usize,
+    /// The word as typed, without its quotes.
+    pub word: Vec<u8>,
+    /// The quote left open in the typed word.
+    pub quote: Option<u8>,
+    /// The candidates, sorted and without duplicates (unless `nosort`);
+    /// directories end with `/` when `filenames`.
+    pub matches: Vec<Vec<u8>>,
+    /// Matches are file names: quote them, show their last component.
+    pub filenames: bool,
+    /// No space after a unique match.
+    pub nospace: bool,
+    /// Insert matches as they are.
+    pub noquote: bool,
+    /// Close a `${` after a unique match.
+    pub brace: bool,
+}
+
+fn finish_matches(found: &mut Found, sh: &Shell, nosort: bool) {
+    if !nosort {
+        found.matches.sort();
+    }
+    let mut seen = std::collections::HashSet::new();
+    found.matches.retain(|m| seen.insert(m.clone()));
+    if found.filenames {
+        for m in &mut found.matches {
+            if !m.ends_with(b"/") && is_dir(&expand_path(sh, m)) {
+                m.push(b'/');
+            }
+        }
+    }
+}
+
+/// The spec for command `cmd`: by its full name, then its last
+/// component, then `-D`.
+fn spec_for(sh: &Shell, cmd: &[u8]) -> Option<(CompSpec, bool)> {
+    let c = &sh.edit.comp;
+    if let Some(s) = c.specs.get(cmd) {
+        return Some((s.clone(), false));
+    }
+    let base = cmd.rsplit(|&b| b == b'/').next().unwrap_or(cmd);
+    if let Some(s) = c.specs.get(base) {
+        return Some((s.clone(), false));
+    }
+    c.default.clone().map(|s| (s, true))
+}
+
+/// Default completion (no spec): variables after `$`, users after `~`,
+/// commands in command position, file names elsewhere.
+fn default_completion(sh: &mut Shell, w: &Words, found: &mut Found, line: &[u8], point: usize) {
+    let typed = &line[w.start..point];
+    // `$name` or `${name` at the end of the word.
+    if let Some(d) = typed.iter().rposition(|&c| c == b'$') {
+        let after = &typed[d + 1..];
+        let (brace, name) = match after.strip_prefix(b"{") {
+            Some(n) => (true, n),
+            None => (false, after),
+        };
+        let in_squote = dequote(&typed[..d]).1 == Some(b'\'');
+        if !in_squote && name.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_') {
+            found.start = w.start + d + 1 + usize::from(brace);
+            found.word = name.to_vec();
+            found.quote = None;
+            found.matches = action(sh, Action::Variable, name);
+            found.brace = brace;
+            found.noquote = true;
+            return;
+        }
+    }
+    if found.word.starts_with(b"~") && !found.word.contains(&b'/') {
+        let users = action(sh, Action::User, &found.word[1..]);
+        found.matches = users
+            .into_iter()
+            .map(|u| {
+                let mut s = b"~".to_vec();
+                s.extend_from_slice(&u);
+                s.push(b'/');
+                s
+            })
+            .collect();
+        found.nospace = true;
+        found.noquote = true;
+        return;
+    }
+    if w.cmd == Some(w.cword) && !w.redirect {
+        let word = found.word.clone();
+        found.matches = commands(sh, &word);
+        found.filenames = word.contains(&b'/');
+        return;
+    }
+    let word = found.word.clone();
+    found.matches = files(sh, &word, FileKind::All);
+    found.filenames = true;
+}
+
+/// Completes the word before `point` in `line`.
+pub fn complete(sh: &mut Shell, line: &[u8], point: usize, kind: u8) -> Found {
+    let w = words(line, point);
+    let (word, quote) = dequote(&line[w.start..point]);
+    let mut found = Found {
+        start: w.start,
+        word: word.clone(),
+        quote,
+        ..Found::default()
+    };
+    let cmd_pos = w.cmd == Some(w.cword) && !w.redirect;
+    let spec = if line[..point].iter().all(u8::is_ascii_whitespace) {
+        sh.edit.comp.empty.clone().map(|s| (s, false))
+    } else if cmd_pos {
+        sh.edit.comp.initial.clone().map(|s| (s, false))
+    } else if let Some(c) = w.cmd {
+        let (name, _) = dequote(&w.words[c]);
+        spec_for(sh, &name)
+    } else {
+        None
+    };
+    let Some((mut spec, mut from_default)) = spec else {
+        default_completion(sh, &w, &mut found, line, point);
+        finish_matches(&mut found, sh, false);
+        return found;
+    };
+    let cmd_name = w.cmd.map(|c| dequote(&w.words[c]).0).unwrap_or_default();
+    let cx = Context {
+        line: line.to_vec(),
+        point,
+        words: w.words[w.cmd.unwrap_or(0)..].to_vec(),
+        cword: w.cword - w.cmd.unwrap_or(0).min(w.cword),
+        cmd: cmd_name.clone(),
+        word: word.clone(),
+        prev: if w.cword > 0 {
+            dequote(&w.words[w.cword - 1]).0
+        } else {
+            Vec::new()
+        },
+        kind,
+    };
+    let mut tries = 0;
+    let (matches, opts) = loop {
+        sh.edit.comp.current = Some(spec.opts);
+        let (m, status) = generate(sh, &spec, &cx);
+        let opts = sh.edit.comp.current.take().unwrap_or(spec.opts);
+        // A `-D` function that returns 124 has loaded a spec: use it.
+        tries += 1;
+        if status == 124
+            && from_default
+            && tries < 3
+            && let Some((s, d)) = spec_for(sh, &cmd_name)
+        {
+            spec = s;
+            from_default = d;
+            continue;
+        }
+        break (m, opts);
+    };
+    found.matches = matches;
+    found.filenames = opts.filenames;
+    found.nospace = opts.nospace;
+    found.noquote = opts.noquote;
+    if found.matches.is_empty() {
+        if opts.bashdefault {
+            default_completion(sh, &w, &mut found, line, point);
+        }
+        if found.matches.is_empty() && opts.dirnames {
+            found.matches = files(sh, &word, FileKind::Dirs);
+            found.filenames = true;
+        }
+        if found.matches.is_empty() && opts.default {
+            found.matches = files(sh, &word, FileKind::All);
+            found.filenames = true;
+        }
+    } else if opts.filenames {
+        found.filenames = true;
+    }
+    finish_matches(&mut found, sh, opts.nosort);
+    found
+}
+
+/// The longest common prefix of `items`.
+pub fn common_prefix(items: &[Vec<u8>]) -> Vec<u8> {
+    let Some(first) = items.first() else {
+        return Vec::new();
+    };
+    let mut n = first.len();
+    for it in &items[1..] {
+        n = n.min(it.len());
+        n = first[..n]
+            .iter()
+            .zip(it.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(n);
+    }
+    // Do not cut a UTF-8 character.
+    while n > 0 && n < first.len() && (first[n] & 0xc0) == 0x80 {
+        n -= 1;
+    }
+    first[..n].to_vec()
+}
+
+/// The text to put in place of `found.start..point`: `None` when there is
+/// nothing to add.
+pub fn insertion(found: &Found) -> Option<Vec<u8>> {
+    if found.matches.is_empty() {
+        return None;
+    }
+    let unique = found.matches.len() == 1;
+    let text = if unique {
+        found.matches[0].clone()
+    } else {
+        common_prefix(&found.matches)
+    };
+    if !unique && text.len() <= found.word.len() {
+        return None;
+    }
+    let quoting = found.filenames && !found.noquote;
+    // The replaced text starts with the typed word's opening quote.
+    let mut out = Vec::new();
+    if let Some(q) = found.quote {
+        out.push(q);
+    }
+    if quoting {
+        out.extend_from_slice(&quote(&text, found.quote));
+    } else {
+        out.extend_from_slice(&text);
+    }
+    if unique {
+        if found.brace {
+            out.push(b'}');
+        }
+        if !text.ends_with(b"/") {
+            if let Some(q) = found.quote {
+                out.push(q);
+            }
+            if !found.nospace {
+                out.push(b' ');
+            }
+        }
+    }
+    Some(out)
+}
+
+/// How the candidates are listed: file names by their last component.
+pub fn display_names(found: &Found) -> Vec<Vec<u8>> {
+    found
+        .matches
+        .iter()
+        .map(|m| {
+            if !found.filenames {
+                return m.clone();
+            }
+            let trimmed = m.strip_suffix(b"/").unwrap_or(m);
+            let base = match trimmed.iter().rposition(|&c| c == b'/') {
+                Some(p) => &m[p + 1..],
+                None => &m[..],
+            };
+            base.to_vec()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws(line: &str) -> Words {
+        words(line.as_bytes(), line.len())
+    }
+
+    fn v(list: &[&str]) -> Vec<Vec<u8>> {
+        list.iter().map(|s| s.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn word_cutting() {
+        let w = ws("ls -l fo");
+        assert_eq!(w.words, v(&["ls", "-l", "fo"]));
+        assert_eq!((w.cword, w.start, w.cmd), (2, 6, Some(0)));
+        let w = ws("ls ");
+        assert_eq!(w.words, v(&["ls", ""]));
+        assert_eq!(w.cword, 1);
+        let w = ws("echo a; gi");
+        assert_eq!(w.words, v(&["gi"]));
+        assert_eq!(w.cmd, Some(0));
+        let w = ws("FOO=1 sudo");
+        assert_eq!(w.cmd, Some(1));
+        assert_eq!(w.cword, 1);
+        let w = ws("if gr");
+        assert_eq!(w.cmd, Some(1));
+        let w = ws("cat <fi");
+        assert_eq!(w.words, v(&["cat", "<", "fi"]));
+        assert!(w.redirect);
+        let w = ws("cat 2>fi");
+        assert_eq!(w.words, v(&["cat", "2>", "fi"]));
+        assert!(w.redirect);
+        let w = ws("echo 'a b' c\\ d e");
+        assert_eq!(w.words, v(&["echo", "'a b'", "c\\ d", "e"]));
+        let w = ws("x | gr");
+        assert_eq!(w.cmd, Some(0));
+        let w = ws("echo $(ca");
+        assert_eq!(w.words, v(&["ca"]));
+        // Cursor in the middle of the line.
+        let w = words(b"ls fo bar", 5);
+        assert_eq!((w.cword, w.start), (1, 3));
+        let w = words(b"ls  bar", 3);
+        assert_eq!(w.words, v(&["ls", "", "bar"]));
+        assert_eq!(w.cword, 1);
+        let w = ws("echo >&2 x");
+        assert_eq!(w.words, v(&["echo", ">&", "2", "x"]));
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(dequote(b"a\\ b"), (b"a b".to_vec(), None));
+        assert_eq!(dequote(b"'a b"), (b"a b".to_vec(), Some(b'\'')));
+        assert_eq!(dequote(b"\"x\\$"), (b"x$".to_vec(), Some(b'"')));
+        assert_eq!(quote(b"a b&c", None), b"a\\ b\\&c");
+        assert_eq!(quote(b"it's", Some(b'\'')), b"it'\\''s");
+        assert_eq!(quote(b"~x", None), b"\\~x");
+        assert_eq!(quote(b"a~x", None), b"a~x");
+    }
+
+    #[test]
+    fn prefix_and_insertion() {
+        assert_eq!(common_prefix(&v(&["foobar", "foobaz", "foo"])), b"foo");
+        assert_eq!(common_prefix(&v(&["é1", "é2"])), "é".as_bytes());
+        let mut f = Found {
+            word: b"fo".to_vec(),
+            matches: v(&["foo bar"]),
+            filenames: true,
+            ..Found::default()
+        };
+        assert_eq!(insertion(&f).unwrap(), b"foo\\ bar ");
+        f.quote = Some(b'"');
+        assert_eq!(insertion(&f).unwrap(), b"\"foo bar\" ");
+        f.quote = None;
+        f.matches = v(&["dir/"]);
+        assert_eq!(insertion(&f).unwrap(), b"dir/");
+        f.matches = v(&["fox", "foy"]);
+        assert_eq!(insertion(&f), None);
+        f.matches = v(&["foox", "fooy"]);
+        assert_eq!(insertion(&f).unwrap(), b"foo");
+        let f = Found {
+            word: b"HO".to_vec(),
+            matches: v(&["HOME"]),
+            brace: true,
+            noquote: true,
+            ..Found::default()
+        };
+        assert_eq!(insertion(&f).unwrap(), b"HOME} ");
+    }
+
+    #[test]
+    fn display() {
+        let f = Found {
+            matches: v(&["src/a.rs", "src/edit/"]),
+            filenames: true,
+            ..Found::default()
+        };
+        assert_eq!(display_names(&f), v(&["a.rs", "edit/"]));
+    }
+
+    #[test]
+    fn spec_printing() {
+        let s = CompSpec {
+            actions: vec![Action::Directory, Action::Signal],
+            function: Some(b"_f".to_vec()),
+            wordlist: Some(b"a b".to_vec()),
+            opts: CompOpts {
+                nospace: true,
+                ..CompOpts::default()
+            },
+            ..CompSpec::default()
+        };
+        assert_eq!(
+            s.print("cmd"),
+            "complete -o nospace -d -A signal -W 'a b' -F _f cmd"
+        );
+    }
+}

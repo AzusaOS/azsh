@@ -62,6 +62,11 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
         b"source" => dot,
         b"umask" => umask,
         b"shopt" => crate::shopt::shopt,
+        b"history" => crate::builtins_interactive::history,
+        b"fc" => crate::builtins_interactive::fc,
+        b"complete" => crate::builtins_interactive::complete,
+        b"compgen" => crate::builtins_interactive::compgen,
+        b"compopt" => crate::builtins_interactive::compopt,
         _ => return None,
     })
 }
@@ -72,6 +77,8 @@ pub const NAMES: &[&str] = &[
     "export", "false", "hash", "local", "printf", "pwd", "read", "readonly", "return", "set",
     "shift", "shopt", "source", "test", "trap", "true", "type", "umask", "unset", "wait", "jobs",
     "fg", "bg", "disown", "suspend", "kill", "ulimit", "times",
+    // Interactive use (builtins_interactive.rs).
+    "compgen", "complete", "compopt", "fc", "history",
 ];
 
 fn out(s: &[u8]) -> i32 {

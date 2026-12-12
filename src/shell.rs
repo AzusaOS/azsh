@@ -118,6 +118,8 @@ pub struct Shell {
     pub rematch: Vec<Vec<u8>>,
     /// Process substitutions in use: the shell's descriptor and the pid.
     pub procsubs: Vec<(i32, u32)>,
+    /// History, line editing and completion.
+    pub edit: crate::edit::EditState,
 }
 
 /// Bytes of a value, for messages.
@@ -187,6 +189,7 @@ impl Shell {
             shopt: crate::shopt::ShoptOptions::default(),
             rematch: Vec::new(),
             procsubs: Vec::new(),
+            edit: crate::edit::EditState::default(),
         }
     }
 
@@ -261,11 +264,15 @@ impl Shell {
         loop {
             self.reap_jobs();
             if self.opts.interactive {
-                let ps = if buf.is_empty() { b"PS1" } else { b"PS2" };
-                let prompt = self.prompt(ps);
-                let _ = sys::write_all(2, &prompt);
-            }
-            if !read_line(fd, &mut buf) {
+                match crate::edit::read_input(self, fd, &mut buf) {
+                    crate::edit::Read::Line => {}
+                    crate::edit::Read::Eof => eof = true,
+                    crate::edit::Read::Discard => {
+                        buf.clear();
+                        continue;
+                    }
+                }
+            } else if !read_line(fd, &mut buf) {
                 eof = true;
             }
             if buf.is_empty() && eof {
@@ -333,62 +340,10 @@ impl Shell {
         status
     }
 
-    fn prompt(&mut self, which: &[u8]) -> Vec<u8> {
-        let raw = self.vars.get(which).unwrap_or_default().to_vec();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < raw.len() {
-            if raw[i] == b'\\' && i + 1 < raw.len() {
-                i += 1;
-                match raw[i] {
-                    b'w' | b'W' => {
-                        let pwd = self.vars.get(b"PWD").unwrap_or_default().to_vec();
-                        let home = self.vars.get(b"HOME").unwrap_or_default().to_vec();
-                        let shown = if !home.is_empty()
-                            && pwd.starts_with(&home)
-                            && (pwd.len() == home.len() || pwd[home.len()] == b'/')
-                        {
-                            let mut s = b"~".to_vec();
-                            s.extend_from_slice(&pwd[home.len()..]);
-                            s
-                        } else {
-                            pwd
-                        };
-                        if raw[i] == b'W' && shown != b"/" {
-                            let base = shown.rsplit(|&b| b == b'/').next().unwrap_or(&shown);
-                            out.extend_from_slice(base);
-                        } else {
-                            out.extend_from_slice(&shown);
-                        }
-                    }
-                    b'u' => out.extend_from_slice(self.vars.get(b"USER").unwrap_or_default()),
-                    b'h' | b'H' => {
-                        let host = std::fs::read("/proc/sys/kernel/hostname").unwrap_or_default();
-                        let host = host.trim_ascii_end();
-                        if raw[i] == b'h' {
-                            out.extend_from_slice(
-                                host.split(|&b| b == b'.').next().unwrap_or(host),
-                            );
-                        } else {
-                            out.extend_from_slice(host);
-                        }
-                    }
-                    b'$' => out.push(if is_root() { b'#' } else { b'$' }),
-                    b's' => out.extend_from_slice(b"azsh"),
-                    b'n' => out.push(b'\n'),
-                    b'\\' => out.push(b'\\'),
-                    b'[' | b']' => {}
-                    c => {
-                        out.push(b'\\');
-                        out.push(c);
-                    }
-                }
-            } else {
-                out.push(raw[i]);
-            }
-            i += 1;
-        }
-        out
+    /// The prompt `which` (`PS1`, `PS2`), escapes decoded and expanded;
+    /// `\[`/`\]` are left as bytes 1 and 2 for the line editor.
+    pub(crate) fn prompt(&mut self, which: &[u8]) -> Vec<u8> {
+        crate::edit::prompt::render(self, which)
     }
 
     // ---- lists ---------------------------------------------------------------
@@ -1320,10 +1275,6 @@ fn read_line(fd: i32, buf: &mut Vec<u8>) -> bool {
             _ => return false,
         }
     }
-}
-
-fn is_root() -> bool {
-    oscall::process::linux::effective_user_id() == 0
 }
 
 fn quote_for_trace(s: &[u8]) -> Vec<u8> {

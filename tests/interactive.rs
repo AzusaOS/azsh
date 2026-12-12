@@ -1,0 +1,261 @@
+//! Interactive features driven without a terminal: `compgen`,
+//! `complete`, `history`, `fc`, history expansion and startup files.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+/// A scratch directory, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
+    let d = std::env::temp_dir().join(format!("azsh-it-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    Scratch(d)
+}
+
+/// Runs azsh with `args`, `HOME` set to `home`, feeding `stdin`.
+fn run_in(home: &std::path::Path, args: &[&str], stdin: &str) -> (String, String, i32) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("PS1", "$ ")
+        .current_dir(home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start azsh");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+fn c(home: &std::path::Path, script: &str) -> (String, String, i32) {
+    run_in(home, &["-c", script], "")
+}
+
+#[test]
+fn compgen_actions() {
+    let d = scratch("compgen");
+    std::fs::create_dir(d.join("adir")).unwrap();
+    std::fs::write(d.join("afile"), "").unwrap();
+    std::fs::write(d.join(".hidden"), "").unwrap();
+    let (o, _, st) = c(&d, "compgen -c ech");
+    assert_eq!(st, 0);
+    assert!(o.lines().any(|l| l == "echo"), "{o}");
+    assert_eq!(c(&d, "compgen -b hist").0, "history\n");
+    assert_eq!(c(&d, "compgen -k fu").0, "function\n");
+    let mut f: Vec<String> = c(&d, "compgen -f a").0.lines().map(String::from).collect();
+    f.sort();
+    assert_eq!(f, ["adir", "afile"]);
+    assert_eq!(c(&d, "compgen -d a").0, "adir\n");
+    assert_eq!(c(&d, "compgen -f .h").0, ".hidden\n");
+    assert_eq!(c(&d, "compgen -W 'alpha beta alfa' al").0, "alpha\nalfa\n");
+    assert_eq!(c(&d, "x=1; compgen -W '$x two' ''").0, "1\ntwo\n");
+    assert_eq!(c(&d, "compgen -A signal SIGTS").0, "SIGTSTP\n");
+    assert_eq!(c(&d, "ZZTOP=1 ZZTAP=2; compgen -v ZZT").0, "ZZTAP\nZZTOP\n");
+    assert_eq!(c(&d, "export ZZE=1; ZZF=1; compgen -e ZZ").0, "ZZE\n");
+    assert_eq!(
+        c(&d, "fa() { :; }; fb() { :; }; compgen -A function f").0,
+        "fa\nfb\n"
+    );
+    assert_eq!(c(&d, "compgen -A setopt pipe").0, "pipefail\n");
+    assert_eq!(c(&d, "compgen -f '~/af'").0, "~/afile\n");
+    assert_eq!(c(&d, "compgen -W 'a1 a2 b' -X 'a1' a").0, "a2\n");
+    assert_eq!(c(&d, "compgen -W 'a1 a2 b' -X '!a1' ''").0, "a1\n");
+    assert_eq!(c(&d, "compgen -W 'x y' -P '<' -S '>' ''").0, "<x>\n<y>\n");
+    let (o, _, st) = c(&d, "compgen -W 'a b' z");
+    assert_eq!((o.as_str(), st), ("", 1));
+    let (_, e, st) = c(&d, "compgen -A nope x");
+    assert_eq!(st, 2);
+    assert!(e.contains("nope: invalid action name"), "{e}");
+}
+
+#[test]
+fn compgen_function() {
+    let d = scratch("compfn");
+    let (o, _, st) = c(
+        &d,
+        "f() { COMPREPLY=\"$1-x\n$2-y\"; }; compgen -F f -- w; echo $?",
+    );
+    assert_eq!(st, 0);
+    assert_eq!(o, "-x\nw-y\n0\n");
+}
+
+#[test]
+fn complete_specs() {
+    let d = scratch("complete");
+    let (o, _, _) = c(
+        &d,
+        "complete -F _git -o nospace git; complete -W 'start stop' -A directory svc; \
+         complete -D -o default; complete -p",
+    );
+    assert_eq!(
+        o,
+        "complete -o default -D\ncomplete -o nospace -F _git git\ncomplete -d -W 'start stop' svc\n"
+    );
+    let (o, e, st) = c(&d, "complete -f x; complete -r x; complete -p x");
+    assert_eq!((o.as_str(), st), ("", 1));
+    assert!(e.contains("x: no completion specification"));
+    let (o, _, _) = c(&d, "complete -d x; compopt -o nospace x; compopt x");
+    assert!(
+        o.contains("-o nospace") && o.contains("+o default") && o.ends_with(" x\n"),
+        "{o}"
+    );
+    let (_, e, st) = c(&d, "compopt -o nospace");
+    assert_eq!(st, 1);
+    assert!(e.contains("not currently executing completion function"));
+}
+
+#[test]
+fn history_builtin() {
+    let d = scratch("history");
+    let (o, _, _) = c(
+        &d,
+        "history -s echo one; history -s echo two; history; history 1",
+    );
+    assert_eq!(o, "    1  echo one\n    2  echo two\n    2  echo two\n");
+    let (o, _, _) = c(
+        &d,
+        "history -s a; history -s b; history -s c; history -d 2; history",
+    );
+    assert_eq!(o, "    1  a\n    2  c\n");
+    let (o, _, _) = c(&d, "history -s a; history -c; history");
+    assert_eq!(o, "");
+    let (o, _, _) = c(&d, "history -s 'echo x y'; history -p '!!:$' '!!:0'");
+    assert_eq!(o, "y\necho\n");
+    let f = d.join("h");
+    let (o, _, _) = c(
+        &d,
+        &format!(
+            "history -s one; history -s two; history -w {0}; history -c; history -r {0}; history",
+            f.display()
+        ),
+    );
+    assert_eq!(o, "    1  one\n    2  two\n");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\ntwo\n");
+    let (o, _, _) = c(&d, "history -s a; history -s b; fc -l; fc -ln 1 1");
+    assert_eq!(o, "1\t a\n2\t b\n\t a\n");
+}
+
+#[test]
+fn interactive_session_records_and_expands() {
+    let d = scratch("session");
+    let hist = d.join(".azsh_history");
+    std::fs::write(&hist, "old command\n").unwrap();
+    let (o, e, _) = run_in(
+        &d,
+        &["-i", "--norc"],
+        "echo one two\necho !$\n^two^three\nfor i in 1 2\ndo echo $i\ndone\nfc -s two=2 'echo one'\n!nope\nhistory\n",
+    );
+    assert!(o.starts_with("one two\ntwo\nthree\n1\n2\none 2\n"), "{o}");
+    assert!(e.contains("echo two\n"), "{e}");
+    assert!(e.contains("!nope: event not found"), "{e}");
+    let want = "    1  old command\n    2  echo one two\n    3  echo two\n    4  echo three\n    5  for i in 1 2; do echo $i; done\n    6  echo one 2\n    7  history\n";
+    assert!(o.ends_with(want), "{o}");
+    // Saved on exit.
+    let saved = std::fs::read_to_string(&hist).unwrap();
+    assert!(saved.starts_with("old command\necho one two\n"), "{saved}");
+    assert!(saved.ends_with("history\n"), "{saved}");
+    // HISTCONTROL and HISTFILESIZE.
+    let (_, _, _) = run_in(
+        &d,
+        &["-i", "--norc"],
+        "HISTCONTROL=ignoreboth; HISTFILESIZE=3\n secret\nls -d .\nls -d .\n",
+    );
+    let saved = std::fs::read_to_string(&hist).unwrap();
+    assert_eq!(saved.lines().count(), 3, "{saved}");
+    assert!(!saved.contains("secret"));
+    assert!(saved.ends_with("ls -d .\n"), "{saved}");
+}
+
+#[test]
+fn startup_files() {
+    let d = scratch("startup");
+    std::fs::write(d.join(".azshrc"), "echo rc\n").unwrap();
+    std::fs::write(d.join(".azsh_profile"), "echo profile\n").unwrap();
+    std::fs::write(d.join(".profile"), "echo dotprofile\n").unwrap();
+    std::fs::write(d.join(".azsh_logout"), "echo logout\n").unwrap();
+    std::fs::write(d.join("other"), "echo other\n").unwrap();
+    let (o, _, _) = run_in(&d, &["-i"], "echo cmd\n");
+    assert_eq!(o, "rc\ncmd\n");
+    let (o, _, _) = run_in(&d, &["-i", "--norc"], "echo cmd\n");
+    assert_eq!(o, "cmd\n");
+    let (o, _, _) = run_in(&d, &["-i", "--rcfile", "other"], "echo cmd\n");
+    assert_eq!(o, "other\ncmd\n");
+    // A login shell: profile (not .profile, not the rc), and the logout
+    // file when interactive.
+    let (o, _, _) = run_in(&d, &["-l", "-i"], "echo cmd\n");
+    assert!(o.ends_with("profile\ncmd\nlogout\n"), "{o}");
+    assert!(!o.contains("rc\n") && !o.contains("dotprofile"), "{o}");
+    let (o, _, _) = run_in(&d, &["--login", "-c", "echo cmd"], "");
+    assert!(o.ends_with("profile\ncmd\n"), "{o}");
+    let (o, _, _) = run_in(&d, &["-l", "--noprofile", "-c", "echo cmd"], "");
+    assert_eq!(o, "cmd\n");
+    std::fs::remove_file(d.join(".azsh_profile")).unwrap();
+    let (o, _, _) = run_in(&d, &["-l", "-c", "echo cmd"], "");
+    assert!(o.ends_with("dotprofile\ncmd\n"), "{o}");
+    // Non-interactive scripts read nothing.
+    let (o, _, _) = run_in(&d, &[], "echo cmd\n");
+    assert_eq!(o, "cmd\n");
+    // `exit` in the rc file ends the shell.
+    std::fs::write(d.join(".azshrc"), "exit 7\n").unwrap();
+    let (_, _, st) = run_in(&d, &["-i"], "echo cmd\n");
+    assert_eq!(st, 7);
+}
+
+#[test]
+fn prompt_expansion() {
+    let d = scratch("prompt");
+    let (_, e, _) = run_in(
+        &d,
+        &["-i", "--norc"],
+        "PS1='[\\u|$((1+2))|\\$|\\!] '\necho\n",
+    );
+    // The prompt is written to standard error.
+    assert!(e.contains("[|3|$|2] "), "{e}");
+}
+
+#[test]
+fn apkg_command_completion() {
+    // Needs the apkg daemon; CI has none.
+    if !std::path::Path::new("/pkg/main").exists() {
+        return;
+    }
+    let d = scratch("apkg");
+    let (o, _, _) = run_in(&d, &["-c", "compgen -c bas"], "");
+    if !o.lines().any(|l| l == "bash") {
+        // A mount without bash, or a daemon that is down: nothing to check.
+        return;
+    }
+    assert!(
+        o.lines().all(|l| l.starts_with("bas") && !l.contains('/')),
+        "{o}"
+    );
+}

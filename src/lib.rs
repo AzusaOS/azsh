@@ -32,6 +32,8 @@ pub mod ast;
 mod brace;
 pub mod builtins;
 pub mod builtins_jobs;
+mod builtins_interactive;
+pub mod edit;
 mod expand;
 pub mod glob;
 pub mod jobs;
@@ -64,6 +66,11 @@ options:
   -i            interactive
   -e -u -x -f -C -n, -o name
                 as for `set'
+  -l, --login   a login shell: read /etc/profile and ~/.azsh_profile or ~/.profile
+  --noprofile   read no profile files
+  --norc        do not read ~/.azshrc
+  --rcfile FILE read FILE instead of ~/.azshrc
+  --posix       interactive shells read $ENV instead of ~/.azshrc
   --system-path keep the host's /bin, /usr/bin... in PATH (no @/bin rewrite)
   --applet NAME run a built-in fallback utility
   --applets     list the built-in fallback utilities
@@ -95,6 +102,10 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     let mut force_interactive = false;
     let mut keep_path = false;
     let mut set_opts: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut startup = edit::Startup {
+        login: arg0.starts_with(b"-"),
+        ..edit::Startup::default()
+    };
     let mut i = 1;
     while i < args.len() {
         let a = &args[i];
@@ -112,7 +123,20 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                 return 0;
             }
             b"--system-path" => keep_path = true,
-            b"--login" | b"--norc" | b"--noprofile" | b"--posix" => {}
+            b"--login" => startup.login = true,
+            b"--norc" => startup.no_rc = true,
+            b"--noprofile" => startup.no_profile = true,
+            b"--posix" => startup.posix = true,
+            b"--rcfile" | b"--init-file" => {
+                i += 1;
+                match args.get(i) {
+                    Some(f) => startup.rc_file = Some(f.clone()),
+                    None => {
+                        print(2, "azsh: --rcfile: option requires an argument\n");
+                        return 2;
+                    }
+                }
+            }
             b"--applets" => {
                 let mut list = String::new();
                 for n in applets::names() {
@@ -155,6 +179,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                         b'c' if on => use_c = true,
                         b's' if on => stdin_mode = true,
                         b'i' if on => force_interactive = true,
+                        b'l' if on => startup.login = true,
                         b'l' => {}
                         b'e' | b'u' | b'x' | b'f' | b'C' | b'n' | b'm' | b'E' | b'T' => {
                             set_opts.push((vec![c], on))
@@ -199,6 +224,30 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             && set(&mut sh, &argv) != Ok(0)
         {
             return 2;
+        }
+    }
+
+    // Interactive: `-i`, or commands read from a terminal.
+    let reads_stdin = !use_c && (stdin_mode || rest.is_empty());
+    startup.interactive = force_interactive || (reads_stdin && sys::isatty(0) && sys::isatty(2));
+    sh.opts.interactive = startup.interactive;
+    sh.shopt.expand_aliases = sh.opts.interactive;
+    if sh.opts.interactive {
+        // Job control is on by default in an interactive shell (`+m` on
+        // the command line turns it off). Set up before the startup files,
+        // so that they can change it.
+        if !monitor_off {
+            sh.set_monitor(true);
+        }
+        sh.sync_signals();
+    }
+    if startup.interactive || startup.login {
+        if startup.interactive {
+            edit::start(&mut sh);
+        }
+        if let Some(n) = edit::run_startup(&mut sh, &startup) {
+            edit::on_exit(&mut sh, &startup);
+            return sh.finish(n);
         }
     }
 
@@ -251,17 +300,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         return sh.finish(status);
     }
 
-    sh.opts.interactive = force_interactive || (sys::isatty(0) && sys::isatty(2));
-    sh.shopt.expand_aliases = sh.opts.interactive;
-    if sh.opts.interactive {
-        // Job control is on by default in an interactive shell (`+m` on
-        // the command line turns it off).
-        if !monitor_off {
-            sh.set_monitor(true);
-        }
-        sh.sync_signals();
-    }
-    sh.run_interactive(0)
+    let status = sh.run_interactive(0);
+    edit::on_exit(&mut sh, &startup);
+    status
 }
 
 fn applets_base(arg0: &[u8]) -> &[u8] {
