@@ -1704,6 +1704,23 @@ impl Shell {
         // Each assignment on a line of its own, then the command.
         let ps4 = self.ps4();
         let mut line = Vec::new();
+        // A declaration builtin's array assignments (`declare a=(1)`)
+        // come first, as `a=('1')`, and the command then shows `a`.
+        let mut argv = argv.to_vec();
+        for a in argv.iter_mut().skip(1) {
+            if self.specials.compound_args.contains(a) {
+                line.extend_from_slice(&ps4);
+                line.extend_from_slice(a);
+                line.push(b'\n');
+                let eq = a.iter().position(|&c| c == b'=').unwrap_or(a.len());
+                let end = if eq > 0 && a[eq - 1] == b'+' {
+                    eq - 1
+                } else {
+                    eq
+                };
+                a.truncate(end);
+            }
+        }
         for (k, v) in assigns {
             line.extend_from_slice(&ps4);
             line.extend_from_slice(k);

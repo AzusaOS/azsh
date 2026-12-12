@@ -1,0 +1,33 @@
++ a=(['k']='v' ['k2']='x y')
++ declare -A a
++ b=('1' '2 3')
++ declare -a b
++ c=(4 5)
++ c+=(6)
++ n=('1+1')
++ declare -i n
++ g=('1')
++ typeset g
++ c2=()
++ declare -A c2
++ d=('1')
++ export d
++ r=('1')
++ declare -r r s=2
++ f
++ l=('1' '2')
++ local l m=3
++ x=('1')
++ w=('3')
++ declare x y z=2 w
++ declare 'a[1]=2'
++ q=('1' '2')
++ readonly q
+++ echo 8
++ c+=('7' '8')
++ declare c
++ v=('1')
++ X=1
++ declare v
++ declare -a 'u=(1 2)'
+[exit 0]
