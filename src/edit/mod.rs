@@ -298,8 +298,10 @@ pub fn incomplete(buf: &[u8]) -> bool {
 pub fn expand_line(sh: &mut Shell, line: &[u8], edited: bool) -> Option<Vec<u8>> {
     sync_histchars(sh);
     let (bang, quick, _) = sh.edit.hist_exp.chars();
-    // (An empty `histchars` leaves only `^old^new`.)
+    // (An empty `histchars` leaves only `^old^new`.) As bash: only
+    // while history is on.
     if !sh.edit.hist_expand
+        || !sh.edit.history_on
         || !((bang != 0 && line.contains(&bang)) || line.first() == Some(&quick))
     {
         return Some(line.to_vec());
@@ -338,6 +340,23 @@ pub fn expand_line(sh: &mut Shell, line: &[u8], edited: bool) -> Option<Vec<u8>>
             None
         }
     }
+}
+
+/// [`expand_line`] for a line read after the lines `prev` of the same
+/// command: one in a here-document body is left alone, and one that
+/// goes on with a quoted string starts in it.
+pub fn expand_next_line(sh: &mut Shell, prev: &[u8], line: &[u8], edited: bool) -> Option<Vec<u8>> {
+    let mut st = history::HeredocLines::default();
+    for l in prev.split_inclusive(|&c| c == b'\n') {
+        st.body_line(l);
+    }
+    if st.in_body() {
+        return Some(line.to_vec());
+    }
+    sh.edit.hist_exp.quote = st.quote().filter(|&q| q != b'`');
+    let r = expand_line(sh, line, edited);
+    sh.edit.hist_exp.quote = None;
+    r
 }
 
 /// Takes `$histchars` for history expansion.
@@ -420,7 +439,7 @@ pub fn read_input(sh: &mut Shell, fd: i32, buf: &mut Vec<u8>) -> Read {
         _ => {}
     }
     sh.edit.eof_count = 0;
-    let Some(line) = expand_line(sh, &line, edited) else {
+    let Some(line) = expand_next_line(sh, buf, &line, edited) else {
         return Read::Discard;
     };
     let eof = r == Read::Eof;

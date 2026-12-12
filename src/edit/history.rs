@@ -477,6 +477,9 @@ pub struct ExpandState {
     pub histchars: Option<Vec<u8>>,
     /// POSIX mode: double quotes quote the expansion character.
     pub posix: bool,
+    /// The quote the line starts in (the command's earlier lines left it
+    /// open): readline's `history_quoting_state`.
+    pub quote: Option<u8>,
 }
 
 impl ExpandState {
@@ -906,8 +909,21 @@ pub fn expand(
     let mut out = Vec::new();
     let mut changed = false;
     let (bang, quick, comment) = x.st.chars();
+    let mut squote = false;
+    // In `$'...'`, a backslash quotes the next character.
+    let mut ansi = false;
+    let mut dquote = x.st.quote == Some(b'"');
+    if x.st.quote == Some(b'\'') {
+        // The rest of a single-quoted string is left alone.
+        let end = line
+            .iter()
+            .position(|&c| c == b'\'')
+            .map_or(line.len(), |p| p + 1);
+        out.extend_from_slice(&line[..end]);
+        x.i = end;
+    }
     // `^old^new^`: `!!:s^old^new^`.
-    if line.first() == Some(&quick) {
+    if x.i == 0 && line.first() == Some(&quick) {
         let prev = hist
             .last()
             .cloned()
@@ -930,10 +946,6 @@ pub fn expand(
         out.extend_from_slice(&text);
         changed = true;
     }
-    let mut squote = false;
-    // In `$'...'`, a backslash quotes the next character.
-    let mut ansi = false;
-    let mut dquote = false;
     let posix = x.st.posix;
     while x.i < line.len() {
         let c = line[x.i];
@@ -1170,6 +1182,16 @@ pub struct HeredocLines {
 }
 
 impl HeredocLines {
+    /// The quote the lines so far leave open.
+    pub fn quote(&self) -> Option<u8> {
+        self.quote
+    }
+
+    /// Whether the next line is in a here-document body.
+    pub fn in_body(&self) -> bool {
+        !self.heredocs.is_empty()
+    }
+
     /// Takes the next line; whether it is in a here-document body.
     pub fn body_line(&mut self, line: &[u8]) -> bool {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
