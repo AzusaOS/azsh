@@ -2,7 +2,6 @@
 //! field splitting, file name generation and quote removal, in bash's
 //! order.
 
-use crate::arith;
 use crate::ast::*;
 use crate::glob;
 use crate::parser::is_name;
@@ -143,42 +142,6 @@ impl Fields {
     }
 }
 
-struct ShellArith<'a>(&'a mut Shell);
-
-impl arith::Env for ShellArith<'_> {
-    fn get(&mut self, name: &[u8]) -> Option<Vec<u8>> {
-        self.0.var_scalar(name)
-    }
-    fn set(&mut self, name: &[u8], value: i64) -> Result<(), String> {
-        self.0
-            .vars
-            .set(name, value.to_string())
-            .map_err(|_| format!("{}: readonly variable", lossy(name)))
-    }
-    fn get_elem(&mut self, name: &[u8], sub: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        if self.0.is_assoc(name) {
-            return Ok(self.0.vars.get_key(name, sub).map(<[u8]>::to_vec));
-        }
-        let i = arith::eval(sub, self)?;
-        Ok(self.0.var_index(name, i))
-    }
-    fn set_elem(&mut self, name: &[u8], sub: &[u8], value: i64) -> Result<(), String> {
-        let v = value.to_string().into_bytes();
-        let r = if self.0.is_assoc(name) {
-            self.0.vars.set_key(name, sub.to_vec(), v)
-        } else {
-            let i = arith::eval(sub, self)?;
-            self.0.vars.set_index(name, i, v)
-        };
-        r.map_err(|e| match e {
-            crate::vars::VarError::ReadOnly => format!("{}: readonly variable", lossy(name)),
-            crate::vars::VarError::BadSubscript => {
-                format!("{}[{}]: bad array subscript", lossy(name), lossy(sub))
-            }
-        })
-    }
-}
-
 /// How a word is being expanded.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ctx {
@@ -190,11 +153,6 @@ enum Ctx {
 }
 
 impl Shell {
-    /// Evaluates an arithmetic expression.
-    pub fn arith(&mut self, expr: &[u8]) -> Result<i64, String> {
-        arith::eval(expr, &mut ShellArith(self))
-    }
-
     /// Expands command words into fields.
     pub fn expand_words(&mut self, words: &[Word]) -> Result<Vec<Vec<u8>>, Flow> {
         let mut out = Vec::new();
@@ -316,8 +274,9 @@ impl Shell {
                     match self.arith(&text) {
                         Ok(v) => self.emit(f, v.to_string().as_bytes(), ctx, in_dq),
                         Err(e) => {
-                            self.error(format!("{}: {e}", lossy(text.trim_ascii_start())));
-                            return Err(self.discard_posix_fatal());
+                            return Err(self
+                                .arith_error("", &e)
+                                .unwrap_or_else(|| self.discard_posix_fatal()));
                         }
                     }
                 }
@@ -444,8 +403,7 @@ impl Shell {
         let i = match self.arith(sub) {
             Ok(i) => i,
             Err(e) => {
-                self.error(format!("{}: {e}", lossy(sub.trim_ascii_start())));
-                return Err(self.discard(true));
+                return Err(self.arith_error("", &e).unwrap_or(self.discard(true)));
             }
         };
         if i < 0 {
@@ -706,12 +664,8 @@ impl Shell {
         let num = |sh: &mut Shell, w: &Word| -> Result<i64, Flow> {
             let text = sh.expand_string(w)?;
             sh.arith(&text).map_err(|e| {
-                sh.error(format!(
-                    "{}: {}: {e}",
-                    lossy(&t.name),
-                    lossy(text.trim_ascii_start())
-                ));
-                sh.discard(false)
+                let prefix = format!("{}: ", lossy(&t.name));
+                sh.arith_error(&prefix, &e).unwrap_or(sh.discard(false))
             })
         };
         let off = num(self, off)?;

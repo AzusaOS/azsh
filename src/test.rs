@@ -420,8 +420,7 @@ impl C<'_> {
                             trace_cond(sh, &[&lhs, &op, &r]);
                             let num = |sh: &mut Shell, t: &[u8]| {
                                 sh.arith(t).map_err(|e| {
-                                    sh.error(format!("[[: {}: {e}", lossy(t)));
-                                    Flow::Error(1)
+                                    sh.arith_error("[[: ", &e).unwrap_or(Flow::Error(1))
                                 })
                             };
                             let (a, b) = (num(sh, &lhs)?, num(sh, &r)?);

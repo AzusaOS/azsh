@@ -15,7 +15,9 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
+use crate::arith::Error as ArithError;
 use crate::ast::{ArrayItem, Assign, AssignValue, Word};
 use crate::shell::{Flow, Shell, lossy};
 use crate::sys;
@@ -72,6 +74,44 @@ pub struct Specials {
     /// The file each function was defined in (`$BASH_SOURCE` while it
     /// runs).
     pub func_source: std::collections::HashMap<Vec<u8>, Vec<u8>>,
+    /// Attributes of functions (`export -f`, `readonly -f`,
+    /// `declare -ft`).
+    pub func_attrs: std::collections::HashMap<Vec<u8>, FuncAttrs>,
+    /// How deep arithmetic evaluation is (see [`crate::arith::Env::depth`]).
+    pub arith_depth: usize,
+}
+
+/// The attributes a function can have.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct FuncAttrs {
+    /// `export -f`: passed to child processes as `BASH_FUNC_name%%`.
+    pub exported: bool,
+    /// `readonly -f`: cannot be redefined or unset.
+    pub readonly: bool,
+    /// `declare -ft`: traced.
+    pub trace: bool,
+}
+
+impl FuncAttrs {
+    /// The letters `declare -F` shows after `f`, as bash orders them.
+    pub fn flags(&self) -> String {
+        let mut s = String::from("f");
+        for (on, c) in [
+            (self.readonly, 'r'),
+            (self.trace, 't'),
+            (self.exported, 'x'),
+        ] {
+            if on {
+                s.push(c);
+            }
+        }
+        s
+    }
+
+    /// No attribute set.
+    pub fn is_empty(&self) -> bool {
+        *self == FuncAttrs::default()
+    }
 }
 
 impl Default for Specials {
@@ -90,6 +130,8 @@ impl Default for Specials {
             interactive_shell: false,
             input_name: None,
             func_source: std::collections::HashMap::new(),
+            func_attrs: std::collections::HashMap::new(),
+            arith_depth: 0,
         }
     }
 }
@@ -159,6 +201,227 @@ fn login_shell(uid: u32) -> Option<Vec<u8>> {
 
 /// The version of bash azsh presents itself as.
 pub const BASH_COMPAT_VERSION: &str = "5.2.0(1)-release";
+
+/// What arithmetic reads and assigns in a shell.
+struct ShellArith<'a>(&'a mut Shell);
+
+impl crate::arith::Env for ShellArith<'_> {
+    fn get(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        self.0.var_scalar(name)
+    }
+
+    fn set(&mut self, name: &[u8], value: i64) -> Result<(), ArithError> {
+        self.0
+            .vars
+            .set(name, value.to_string())
+            .map_err(|_| ArithError::raw(format!("{}: readonly variable", lossy(name))))
+    }
+
+    fn get_elem(
+        &mut self,
+        name: &[u8],
+        sub: &[u8],
+    ) -> Result<(Option<Vec<u8>>, Option<i64>), ArithError> {
+        if self.0.is_assoc(name) {
+            return Ok((self.0.vars.get_key(name, sub).map(<[u8]>::to_vec), None));
+        }
+        if sub == b"@" || sub == b"*" {
+            self.0.error(format!(
+                "{}[{}]: bad array subscript",
+                lossy(name),
+                lossy(sub)
+            ));
+            return Ok((None, None));
+        }
+        let i = crate::arith::eval(sub, self)?;
+        if i < 0 && self.0.is_array(name) && self.0.var_index(name, i).is_none() {
+            let len = self.0.with_value(name, |v| match v {
+                Some(Value::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
+                _ => 0,
+            });
+            if len + i < 0 {
+                self.0
+                    .error(format!("{}: bad array subscript", lossy(name)));
+            }
+        }
+        Ok((self.0.var_index(name, i), Some(i)))
+    }
+
+    fn set_elem(
+        &mut self,
+        name: &[u8],
+        sub: &[u8],
+        index: Option<i64>,
+        value: i64,
+    ) -> Result<(), ArithError> {
+        let v = value.to_string().into_bytes();
+        let r = if self.0.is_assoc(name) {
+            self.0.vars.set_key(name, sub.to_vec(), v)
+        } else {
+            let i = match index {
+                Some(i) => i,
+                None => crate::arith::eval(sub, self)?,
+            };
+            self.0.vars.set_index(name, i, v)
+        };
+        match r {
+            Ok(()) => Ok(()),
+            Err(VarError::ReadOnly) => Err(ArithError::raw(format!(
+                "{}: readonly variable",
+                lossy(name)
+            ))),
+            Err(VarError::BadSubscript) => {
+                self.0.error(format!(
+                    "{}[{}]: bad array subscript",
+                    lossy(name),
+                    lossy(sub)
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    fn is_set(&mut self, name: &[u8]) -> bool {
+        let n = self.0.vars.resolve(name).to_vec();
+        let n = split_subscript(&n).map_or(n.clone(), |(b, _)| b.to_vec());
+        self.0.vars.var(&n).is_some_and(|v| {
+            v.dynamic
+                || v.value
+                    .as_ref()
+                    .is_some_and(|x| !(v.empty_decl && x.is_empty()))
+        })
+    }
+
+    fn nounset(&self) -> bool {
+        self.0.opts.nounset
+    }
+
+    fn depth(&mut self) -> &mut usize {
+        &mut self.0.specials.arith_depth
+    }
+}
+
+/// The body of `items` if it is exactly the definition of function
+/// `name`, alone.
+fn lone_funcdef(items: &[crate::ast::ListItem], name: &[u8]) -> Option<Rc<crate::ast::Command>> {
+    let [item] = items else { return None };
+    if item.background || !item.and_or.rest.is_empty() || item.and_or.first.negate {
+        return None;
+    }
+    match item.and_or.first.commands.as_slice() {
+        [crate::ast::Command::FuncDef(n, body, _)] if n == name => Some(body.clone()),
+        _ => None,
+    }
+}
+
+impl Shell {
+    /// Evaluates an arithmetic expression.
+    pub fn arith(&mut self, expr: &[u8]) -> Result<i64, ArithError> {
+        crate::arith::eval(expr, &mut ShellArith(self))
+    }
+
+    /// Reports an arithmetic error as bash: `prefix` (`((: `, `let: `...)
+    /// and the expression it is in, then the message. An unset variable
+    /// under `set -u` ends the shell: the flow to return then.
+    pub fn arith_error(&self, prefix: &str, e: &ArithError) -> Option<Flow> {
+        if e.expr.is_some() {
+            self.error(format!("{prefix}{e}"));
+        } else {
+            self.error(&e.msg);
+        }
+        e.fatal.then(|| self.fatal())
+    }
+
+    /// Defines the functions a parent shell exported, from environment
+    /// variables `BASH_FUNC_name%%=() { body }`, as bash does: not in
+    /// privileged mode, nor (in POSIX mode) when the name is not an
+    /// identifier. A variable that does not hold one function definition
+    /// is passed on as is.
+    pub fn import_functions(&mut self) {
+        if self.opts.privileged {
+            return;
+        }
+        let mut keys: Vec<Vec<u8>> = self
+            .vars
+            .iter()
+            .filter(|(k, v)| {
+                v.exported && k.len() > 12 && k.starts_with(b"BASH_FUNC_") && k.ends_with(b"%%")
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        let shell = lossy(&self.specials.shell_name).into_owned();
+        for key in keys {
+            let Some(val) = self.vars.get(&key).map(<[u8]>::to_vec) else {
+                continue;
+            };
+            if !val.starts_with(b"() {") {
+                continue;
+            }
+            let name = key[10..key.len() - 2].to_vec();
+            let allowed =
+                !name.contains(&b'/') && (!self.opts.posix || crate::parser::is_name(&name));
+            if allowed {
+                let mut text = name.clone();
+                text.push(b' ');
+                text.extend_from_slice(&val);
+                match crate::parser::Parser::new(&text).next_command() {
+                    Ok(Some(items)) => match lone_funcdef(&items, &name) {
+                        Some(body) => {
+                            self.funcs.insert(name.clone(), body);
+                            self.specials.func_attrs.entry(name).or_default().exported = true;
+                            let _ = self.vars.unset_raw(&key);
+                            continue;
+                        }
+                        None => {
+                            let msg = format!(
+                                "{shell}: warning: {}: ignoring function definition attempt\n",
+                                lossy(&name)
+                            );
+                            let _ = sys::write_all(2, msg.as_bytes());
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(e) => {
+                        let msg =
+                            format!("{shell}: {}: line {}: {}\n", lossy(&name), e.line, e.msg);
+                        let _ = sys::write_all(2, msg.as_bytes());
+                    }
+                }
+            }
+            self.status = 1;
+            let msg = format!(
+                "{shell}: error importing function definition for `{}'\n",
+                lossy(&name)
+            );
+            let _ = sys::write_all(2, msg.as_bytes());
+        }
+    }
+
+    /// The exported functions, as environment entries
+    /// (`BASH_FUNC_name%%=() { ... }\0`), added to `env`.
+    pub fn function_environ(&self, env: &mut Vec<Vec<u8>>) {
+        let mut names: Vec<&Vec<u8>> = self
+            .specials
+            .func_attrs
+            .iter()
+            .filter(|(_, a)| a.exported)
+            .map(|(k, _)| k)
+            .collect();
+        names.sort();
+        for name in names {
+            let Some(body) = self.funcs.get(name) else {
+                continue;
+            };
+            let mut e = b"BASH_FUNC_".to_vec();
+            e.extend_from_slice(name);
+            e.extend_from_slice(b"%%=");
+            e.extend_from_slice(crate::print::function_export(body).as_bytes());
+            e.push(0);
+            env.push(e);
+        }
+    }
+}
 
 impl Shell {
     /// Sets the variables a shell starts with: `BASH_VERSION`, `UID`,
@@ -486,11 +749,8 @@ impl Shell {
     fn arith_subscript(&mut self, text: &[u8]) -> Result<i64, Flow> {
         match self.arith(text) {
             Ok(v) => Ok(v),
-            Err(e) => {
-                self.error(format!("{}: {e}", lossy(text.trim_ascii_start())));
-                // As bash: this one also abandons an `eval` or `-c` text.
-                Err(self.discard(true))
-            }
+            // As bash: this one also abandons an `eval` or `-c` text.
+            Err(e) => Err(self.arith_error("", &e).unwrap_or(self.discard(true))),
         }
     }
 
@@ -530,10 +790,7 @@ impl Shell {
         let mut value = if integer {
             let mut v = match self.arith(&value) {
                 Ok(v) => v,
-                Err(e) => {
-                    self.error(format!("{}: {e}", lossy(value.trim_ascii_start())));
-                    return Err(self.discard(true));
-                }
+                Err(e) => return Err(self.arith_error("", &e).unwrap_or(self.discard(true))),
             };
             if let Some(c) = cur {
                 let c = self.arith(&c).unwrap_or(0);

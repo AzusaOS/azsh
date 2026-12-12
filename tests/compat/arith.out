@@ -1,0 +1,213 @@
+x: line 1: x: expression recursion level exceeded (error token is "x")
+[1]
+x: line 1: y: expression recursion level exceeded (error token is "y")
+[1]
+x: line 1: 1+: arithmetic syntax error: operand expected (error token is "+")
+[1]
+12 6
+[0]
+0 1 0
+[0]
+x: line 1: 08: value too great for base (error token is "08")
+[1]
+x: line 1: 2#: invalid integer constant (error token is "2#")
+[1]
+x: line 1: 37#Z: value too great for base (error token is "37#Z")
+[1]
+-9223372036854775808 -9223372036854775808
+[0]
+0
+[0]
+x: line 1: 2**-1: exponent less than 0 (error token is "1")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1%0: division by 0 (error token is "0")
+[1]
+3
+[0]
+1 8 3
+1 8 6
+[0]
+3
+3
+[0]
+2 5
+[0]
+x: line 1: 1 ? 2 : `:' expected for conditional expression (error token is "2 ")
+[1]
+7766279631452241919
+[0]
+x: line 1: 1 2: arithmetic syntax error in expression (error token is "2")
+[1]
+x: line 1: a b: arithmetic syntax error in expression (error token is "b")
+[1]
+12 7
+[0]
+5
+[0]
+x: line 1: 5++: arithmetic syntax error: operand expected (error token is "+")
+[1]
+1 1
+[0]
+x: line 1: 10#: invalid integer constant (error token is "10#")
+[1]
+1 -9223372036854775808 0
+[0]
+x: line 1: x=1=2: attempted assignment to non-variable (error token is "=2")
+[1]
+x: line 1: 4 = 4: attempted assignment to non-variable (error token is "= 4")
+[1]
+x: line 1: a[@]: bad array subscript
+x: line 1: a[*]: bad array subscript
+1 0 0
+[0]
+0 0
+[0]
+1
+[0]
+1 1 -9223372036854775808 0
+[0]
+-1
+[0]
+x: line 1: 0x1g: value too great for base (error token is "0x1g")
+[1]
+x: line 1: 1#: invalid arithmetic base (error token is "1#")
+[1]
+1 6 2
+2 6 7
+0 3 6 7 1
+[0]
+x: line 1: r: readonly variable
+[1]
+x: line 1: r: readonly variable
+after 1
+[0]
+x: line 1: r: readonly variable
+after 1
+x: line 1: r: readonly variable
+1
+[0]
+x: line 1: a + b = 3: attempted assignment to non-variable (error token is "= 3")
+[1]
+x: line 1: a[: bad array subscript (error token is "a[")
+[1]
+x: line 1: a[1: bad array subscript (error token is "a[1")
+[1]
+x: line 1: 1 @ 2: arithmetic syntax error: invalid arithmetic operator (error token is "@ 2")
+[1]
+x: line 1: 1 $ 2: arithmetic syntax error: invalid arithmetic operator (error token is "$ 2")
+[1]
+0
+[0]
+x: line 1: --x++: ++: assignment requires lvalue (error token is "++")
+[1]
+0 1
+[0]
+x: line 1: 0#1: invalid number (error token is "0#1")
+[1]
+x: line 1: 2##1: invalid integer constant (error token is "2##1")
+[1]
+x: line 1: 1?:2: expression expected (error token is ":2")
+[1]
+x: line 1: 1?2:: expression expected (error token is ":")
+[1]
+x: line 1: a=: arithmetic syntax error: operand expected (error token is "=")
+[1]
+x: line 1: x**=2: arithmetic syntax error: operand expected (error token is "=2")
+[1]
+4 -9223372036854775808 -6289078614652622815
+[0]
+8 0
+[0]
+10
+declare -A A=([a]="5" [new]="3" )
+[0]
+2
+declare -a a=([0]="5" [16]="2")
+[0]
+x: line 1: a[-1]: bad array subscript
+1
+[0]
+x: line 1: a: bad array subscript
+0
+[0]
+8 8
+[0]
+0 1
+[0]
+4
+[0]
+3 2 1 -1
+[0]
+x: line 1: x/=0: division by 0 (error token is "0")
+[1]
+x: line 1: ((: x/=0: division by 0 (error token is "0")
+1, 5
+[0]
+0 1 2
+[0]
+x: line 1: y: unbound variable
+[127]
+x: line 1: y: unbound variable
+[127]
+x: line 1: y: unbound variable
+[127]
+x: line 1: y: unbound variable
+[127]
+x: line 1: y: unbound variable
+[127]
+0 0
+after
+[0]
+0
+x: line 1: z: unbound variable
+[127]
+x: line 1: A: unbound variable
+[127]
+x: line 1: j: unbound variable
+[127]
+x: line 1: x: unbound variable
+[127]
+x: line 1: y: unbound variable
+1
+x: line 1: y: unbound variable
+ 1
+[0]
+x: line 1: y: unbound variable
+trap
+[127]
+x: line 1: x: unbound variable
+[127]
+0
+3
+after
+[0]
+x: line 1: ((: foo+: arithmetic syntax error: operand expected (error token is "+")
+1
+x: line 1: let: foo+: arithmetic syntax error: operand expected (error token is "+")
+1
+x: line 1: [[: foo+: arithmetic syntax error: operand expected (error token is "+")
+1
+x: line 1: foo+: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: 1+: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: a[x]: expression recursion level exceeded (error token is "a[x]")
+[1]
+x: line 1: 4+: arithmetic syntax error: operand expected (error token is "+")
+[1]
+5
+6
+[0]
+2
+[0]
+x: -c: line 1: unexpected EOF while looking for matching `)'
+[2]
+255 255 1295 61 63
+[0]
+x: line 1: 'a' : arithmetic syntax error: operand expected (error token is "'a' ")
+[1]
+1
+[0]
+[exit 0]

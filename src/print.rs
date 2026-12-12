@@ -125,6 +125,19 @@ pub fn function(name: &[u8], body: &Command) -> String {
     pr.finish()
 }
 
+/// A function's value as bash exports it (`BASH_FUNC_name%%`): `() { `
+/// then the body with one space of indentation at every level.
+pub fn function_export(body: &Command) -> String {
+    let mut pr = Printer::multiline();
+    pr.flat = true;
+    pr.function_body(body);
+    let s = pr.finish();
+    let s = s
+        .strip_prefix("{ \n")
+        .map_or(s.clone(), |r| format!("{{ {r}"));
+    format!("() {s}")
+}
+
 struct Printer {
     out: String,
     /// One line (`;` between commands), or bash's indented layout.
@@ -135,6 +148,8 @@ struct Printer {
     /// Here-document bodies were just written: bash puts no `;` after
     /// the next command either.
     after_heredoc: bool,
+    /// One space of indentation at any depth, as in exported functions.
+    flat: bool,
 }
 
 impl Printer {
@@ -145,6 +160,7 @@ impl Printer {
             indent: 0,
             heredocs: Vec::new(),
             after_heredoc: false,
+            flat: false,
         }
     }
 
@@ -187,6 +203,12 @@ impl Printer {
     }
 
     fn pad(&mut self) {
+        if self.flat {
+            if self.indent > 0 {
+                self.out.push(' ');
+            }
+            return;
+        }
         for _ in 0..self.indent {
             self.out.push_str("    ");
         }
@@ -206,8 +228,23 @@ impl Printer {
         }
     }
 
+    /// A function's body: bash puts one that is not a `{ ... }` group
+    /// in one.
     fn function_body(&mut self, body: &Command) {
+        if matches!(body, Command::Compound(c, _) if matches!(**c, Compound::Brace(_)))
+            || !self.multiline
+        {
+            self.command(body);
+            return;
+        }
+        self.raw("{ ");
+        self.indent += 1;
+        self.newline();
+        self.pad();
         self.command(body);
+        self.indent -= 1;
+        self.newline();
+        self.raw("}");
     }
 
     /// A list, one command per line in multiline mode, each but the last

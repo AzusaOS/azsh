@@ -258,6 +258,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             return 2;
         }
     }
+    sh.import_functions();
     if sh.opts.interactive {
         // Job control is on by default in an interactive shell (`+m` on
         // the command line turns it off). Set up before the startup files,
@@ -289,6 +290,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             return 2;
         }
         command = Some(rest.remove(0));
+        if let Some(c) = &command {
+            let _ = sh.vars.set(b"BASH_EXECUTION_STRING", c.clone());
+        }
         sh.misc.command_string = true;
         if !rest.is_empty() {
             sh.arg0 = rest.remove(0);

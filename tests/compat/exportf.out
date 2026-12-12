@@ -1,0 +1,91 @@
+ do
+ done
+ echo $i;
+ echo h;
+ fi > /dev/null
+ for i in 1 2;
+BASH_FUNC_f%%=() {  echo "hi $1";
+BASH_FUNC_g%%=() {  ( echo sub )
+BASH_FUNC_h%%=() {  if true; then
+}
+}
+}
+hi x
+1
+2
+sub
+declare -fx f
+declare -fx g
+declare -fx h
+declare -f t
+declare -fx f
+declare -fx g
+declare -fx h
+f () 
+{ 
+    echo "hi $1";
+    for i in 1 2;
+    do
+        echo $i;
+    done
+}
+declare -fx f
+g () 
+{ 
+    ( echo sub )
+}
+declare -fx g
+h () 
+{ 
+    if true; then
+        echo h;
+    fi > /dev/null
+}
+declare -fx h
+f () 
+{ 
+    echo "hi $1";
+g
+declare -fx f
+declare -f g
+declare -fx h
+declare -f t
+exportf.sh: line 16: export: nope: not a function
+1
+1
+declare -fx f
+declare -f g
+declare -frx h
+declare -f t
+exportf.sh: line 20: unset: h: cannot unset: readonly function
+1
+1
+h () 
+{ 
+    if true; then
+        echo h;
+    fi > /dev/null
+}
+declare -frx h
+0
+k
+declare -fx f
+declare -fx h
+declare -fx k
+0
+declare -fx a-b
+declare -fx f
+declare -fx h
+ab
+error importing function definition for `a-b'
+declare -fx f
+declare -fx h
+BASH_FUNC_a-b%%=() { echo ab; }
+warning: g: ignoring function definition attempt
+error importing function definition for `g'
+line 1: g: command not found
+127
+k
+line 1: k2: command not found
+a-b=1
+[exit 0]

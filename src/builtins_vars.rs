@@ -178,6 +178,9 @@ fn sorted_vars(sh: &Shell) -> Vec<(Vec<u8>, Var)> {
     let mut list: Vec<_> = sh
         .vars
         .iter()
+        // Environment entries whose names are not identifiers are passed
+        // on, never shown.
+        .filter(|(k, _)| is_name(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     list.sort_by(|a, b| a.0.cmp(&b.0));
@@ -328,7 +331,8 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
             match (mode, c) {
                 (_, b'p') => print = true,
                 (Mode::Export, b'n') => attrs.exported = Some(!on),
-                (_, b'f') => funcs = true,
+                // `+f` does not select functions.
+                (_, b'f') => funcs |= on,
                 (Mode::Declare | Mode::Local, b'F') => {
                     funcs = true;
                     func_names_only = true;
@@ -377,7 +381,15 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
     let compound = std::mem::take(&mut sh.specials.compound_args);
 
     if funcs {
-        return Ok(print_funcs(sh, args, func_names_only));
+        return Ok(funcs_impl(
+            sh,
+            args,
+            func_names_only,
+            print,
+            &attrs,
+            mode,
+            &bname,
+        ));
     }
 
     if args.is_empty() {
@@ -435,7 +447,45 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
     Ok(status)
 }
 
-fn print_funcs(sh: &Shell, args: &[Vec<u8>], names_only: bool) -> i32 {
+/// `declare -f`/`-F`, `export -f`, `readonly -f`: sets the attributes
+/// asked for on the functions named, or prints them.
+fn funcs_impl(
+    sh: &mut Shell,
+    args: &[Vec<u8>],
+    names_only: bool,
+    print: bool,
+    attrs: &Attrs,
+    mode: Mode,
+    bname: &str,
+) -> i32 {
+    let setting = attrs.exported.is_some() || attrs.readonly.is_some() || attrs.trace.is_some();
+    if setting && !print && !args.is_empty() {
+        let mut status = 0;
+        for name in args {
+            if !sh.funcs.contains_key(name) {
+                if mode != Mode::Declare && mode != Mode::Local {
+                    sh.error(format!("{bname}: {}: not a function", lossy(name)));
+                }
+                status = 1;
+                continue;
+            }
+            let fa = sh.specials.func_attrs.entry(name.clone()).or_default();
+            if let Some(on) = attrs.exported {
+                fa.exported = on;
+            }
+            if attrs.readonly == Some(true) {
+                fa.readonly = true;
+            }
+            if let Some(on) = attrs.trace {
+                fa.trace = on;
+            }
+        }
+        return status;
+    }
+    print_funcs(sh, args, names_only, attrs)
+}
+
+fn print_funcs(sh: &Shell, args: &[Vec<u8>], names_only: bool, attrs: &Attrs) -> i32 {
     let mut buf = Vec::new();
     let mut status = 0;
     let list: Vec<Vec<u8>> = if args.is_empty() {
@@ -448,12 +498,31 @@ fn print_funcs(sh: &Shell, args: &[Vec<u8>], names_only: bool) -> i32 {
             status = 1;
             continue;
         };
+        let fa = sh
+            .specials
+            .func_attrs
+            .get(&name)
+            .copied()
+            .unwrap_or_default();
+        if args.is_empty()
+            && (attrs.exported == Some(true) && !fa.exported
+                || attrs.readonly == Some(true) && !fa.readonly
+                || attrs.trace == Some(true) && !fa.trace)
+        {
+            continue;
+        }
         if !names_only {
             buf.extend_from_slice(crate::print::function(&name, body).as_bytes());
+            // A listing says which have attributes.
+            if args.is_empty() && !fa.is_empty() {
+                buf.extend_from_slice(format!("declare -{} ", fa.flags()).as_bytes());
+                buf.extend_from_slice(&name);
+                buf.push(b'\n');
+            }
             continue;
         }
         if args.is_empty() {
-            buf.extend_from_slice(b"declare -f ");
+            buf.extend_from_slice(format!("declare -{} ", fa.flags()).as_bytes());
         }
         buf.extend_from_slice(&name);
         // extdebug: where it was defined.
@@ -663,7 +732,16 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut status = 0;
     for name in &a[i..] {
         if funcs && !vars_only {
+            if sh.specials.func_attrs.get(name).is_some_and(|a| a.readonly) {
+                sh.error(format!(
+                    "unset: {}: cannot unset: readonly function",
+                    lossy(name)
+                ));
+                status = 1;
+                continue;
+            }
             sh.funcs.remove(name.as_slice());
+            sh.specials.func_attrs.remove(name.as_slice());
             continue;
         }
         let base = split_subscript(name).map_or(name.as_slice(), |(b, _)| b);
@@ -685,8 +763,18 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         if !vars_only
             && base == name.as_slice()
             && !sh.vars.exists(name)
-            && sh.funcs.remove(name.as_slice()).is_some()
+            && sh.funcs.contains_key(name.as_slice())
         {
+            if sh.specials.func_attrs.get(name).is_some_and(|a| a.readonly) {
+                sh.error(format!(
+                    "unset: {}: cannot unset: readonly function",
+                    lossy(name)
+                ));
+                status = 1;
+                continue;
+            }
+            sh.funcs.remove(name.as_slice());
+            sh.specials.func_attrs.remove(name.as_slice());
             continue;
         }
         match sh.unset_var(name) {
@@ -708,8 +796,10 @@ pub fn let_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     for e in &a[1..] {
         match sh.arith(e) {
             Ok(v) => last = v,
-            Err(msg) => {
-                sh.error(format!("let: {}: {msg}", lossy(e)));
+            Err(e) => {
+                if let Some(f) = sh.arith_error("let: ", &e) {
+                    return Err(f);
+                }
                 return Ok(1);
             }
         }

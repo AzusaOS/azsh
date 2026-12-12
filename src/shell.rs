@@ -1014,6 +1014,15 @@ impl Shell {
                     }
                     return Ok(2);
                 }
+                if self
+                    .specials
+                    .func_attrs
+                    .get(name)
+                    .is_some_and(|a| a.readonly)
+                {
+                    self.error(format!("{}: readonly function", lossy(name)));
+                    return Ok(1);
+                }
                 self.funcs.insert(name.clone(), body.clone());
                 let src = self.specials.source.clone();
                 self.specials.func_source.insert(name.clone(), src);
@@ -1216,10 +1225,10 @@ impl Shell {
                 }
                 match self.arith(&text) {
                     Ok(v) => Ok((v == 0) as i32),
-                    Err(e) => {
-                        self.error(format!("((: {}: {e}", lossy(&text)));
-                        Ok(1)
-                    }
+                    Err(e) => match self.arith_error("((: ", &e) {
+                        Some(f) => Err(f),
+                        None => Ok(1),
+                    },
                 }
             }
             Compound::ArithFor {
@@ -1297,10 +1306,8 @@ impl Shell {
             t.extend_from_slice(b" ))");
             self.trace_text(&t);
         }
-        self.arith(&text).map_err(|e| {
-            self.error(format!("((: {}: {e}", lossy(text.trim_ascii_start())));
-            Flow::Error(1)
-        })
+        self.arith(&text)
+            .map_err(|e| self.arith_error("((: ", &e).unwrap_or(Flow::Error(1)))
     }
 
     /// Runs one pass of a loop body: `Ok(None)` to go on, `Ok(Some(r))`
@@ -2022,6 +2029,7 @@ impl Shell {
     /// The environment of a command: exported variables plus `assigns`.
     pub fn environ_with(&self, assigns: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
         let mut env = self.vars.environ();
+        self.function_environ(&mut env);
         for (k, v) in assigns {
             env.retain(|e| !(e.starts_with(k) && e.get(k.len()) == Some(&b'=')));
             let mut e = k.clone();
