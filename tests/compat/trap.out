@@ -1,0 +1,12 @@
+trap -- 'echo "got INT"' SIGINT
+trap list: trap -- 'cleanup' EXIT
+in f
+RETURN from f
+g returned 3
+ERR at 19: 1
+in subshell
+subshell exit
+usr1
+after-usr1
+cleanup: status=4 tmp=file
+[exit 4]
