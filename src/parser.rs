@@ -1410,6 +1410,7 @@ impl<'a> Parser<'a> {
         };
         self.pos += digits + tok.len();
         self.skip_blanks();
+        let word_start = self.pos;
         let word = self.parse_word(Mode::Normal)?;
         if word.is_empty() {
             self.pos = self.pos.max(start);
@@ -1426,7 +1427,13 @@ impl<'a> Parser<'a> {
                 quoted,
                 body: body.clone(),
             });
-            RedirTarget::HereDoc(body)
+            let mut written = if tok == b"<<-" {
+                b"-".to_vec()
+            } else {
+                Vec::new()
+            };
+            written.extend_from_slice(&self.src[word_start..self.pos]);
+            RedirTarget::HereDoc(body, written)
         } else {
             RedirTarget::Word(word)
         };
@@ -2423,7 +2430,7 @@ mod tests {
         let s = simple(&p);
         assert_eq!(s.redirects.len(), 3);
         match &s.redirects[0].target {
-            RedirTarget::HereDoc(b) => assert_eq!(b.borrow().len(), 3),
+            RedirTarget::HereDoc(b, _) => assert_eq!(b.borrow().len(), 3),
             t => panic!("{t:?}"),
         }
         assert_eq!(s.redirects[2].fd, Some(2));

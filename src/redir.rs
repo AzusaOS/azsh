@@ -139,7 +139,7 @@ impl Shell {
         let fd = r.fd.unwrap_or(if input { 0 } else { 1 });
         let word = match &r.target {
             RedirTarget::Word(w) => Some(w),
-            RedirTarget::HereDoc(_) => None,
+            RedirTarget::HereDoc(..) => None,
         };
         match r.op {
             RedirOp::In
@@ -217,7 +217,7 @@ impl Shell {
                         s.push(b'\n');
                         s
                     }
-                    RedirTarget::HereDoc(body) => {
+                    RedirTarget::HereDoc(body, _) => {
                         let body = body.borrow().clone();
                         self.expand_string(&body)?
                     }

@@ -414,6 +414,7 @@ pub enum RedirOp {
 pub enum RedirTarget {
     /// A word: a file name or a descriptor number.
     Word(Word),
-    /// A here-document body, filled in when the parser reaches it.
-    HereDoc(Rc<RefCell<Word>>),
+    /// A here-document body, filled in when the parser reaches it, and
+    /// what followed `<<` as written (`EOF`, `'EOF'`, `-X`), for printing.
+    HereDoc(Rc<RefCell<Word>>, Vec<u8>),
 }

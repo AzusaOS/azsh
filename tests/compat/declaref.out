@@ -20,4 +20,45 @@ a\b
 $x
 "q"
 same
+layout () 
+{ 
+    if [ "$1" = a ]; then
+        echo a;
+    else
+        if [ "$1" = b ]; then
+            echo b;
+        else
+            echo c;
+        fi;
+    fi;
+    for x in 1 2;
+    do
+        echo $x;
+    done;
+    for ((i = 0 ; i < 2 ; i++ ))
+    do
+        :;
+    done;
+    select s in a b;
+    do
+        break;
+    done;
+    case $1 in 
+        a)
+
+        ;;
+        *)
+            echo other
+        ;;
+    esac;
+    cat <<-EOF
+tab-stripped $1 \$literal
+EOF
+
+    echo after-heredoc
+    cat <<'X'
+quoted $1
+X
+
+}
 [exit 0]

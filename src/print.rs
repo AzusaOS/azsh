@@ -132,6 +132,9 @@ struct Printer {
     indent: usize,
     /// Here-document bodies to write after the current line.
     heredocs: Vec<String>,
+    /// Here-document bodies were just written: bash puts no `;` after
+    /// the next command either.
+    after_heredoc: bool,
 }
 
 impl Printer {
@@ -141,6 +144,7 @@ impl Printer {
             multiline: false,
             indent: 0,
             heredocs: Vec::new(),
+            after_heredoc: false,
         }
     }
 
@@ -161,8 +165,24 @@ impl Printer {
 
     fn newline(&mut self) {
         self.out.push('\n');
-        for h in std::mem::take(&mut self.heredocs) {
-            self.out.push_str(&h);
+        let heredocs = std::mem::take(&mut self.heredocs);
+        for h in &heredocs {
+            self.out.push_str(h);
+        }
+        // bash leaves an empty line after here-document bodies.
+        if !heredocs.is_empty() {
+            self.out.push('\n');
+            self.after_heredoc = true;
+        }
+    }
+
+    /// `;` ending a command before a new line, except after a
+    /// here-document (its body follows instead).
+    fn semicolon(&mut self) {
+        // bash also leaves it out after the command that follows one.
+        let after = std::mem::take(&mut self.after_heredoc);
+        if self.heredocs.is_empty() && !after {
+            self.out.push(';');
         }
     }
 
@@ -177,7 +197,7 @@ impl Printer {
     fn separator(&mut self, semi: bool) {
         if self.multiline {
             if semi {
-                self.out.push(';');
+                self.semicolon();
             }
             self.newline();
             self.pad();
@@ -302,13 +322,52 @@ impl Printer {
             self.pad();
             self.list_lines(p);
             self.indent -= 1;
-            self.out.push(';');
+            self.semicolon();
             self.newline();
             self.pad();
         } else {
             self.raw(" ");
             self.program(p);
             self.raw("; ");
+        }
+    }
+
+    /// `if`, laid out as bash does: an `elif` becomes an `if` nested in
+    /// the `else`.
+    fn if_chain(&mut self, branches: &[(Program, Program)], otherwise: Option<&Program>) {
+        let Some(((cond, body), rest)) = branches.split_first() else {
+            return;
+        };
+        self.raw("if ");
+        self.program(cond);
+        self.raw("; then");
+        self.body(body);
+        if !rest.is_empty() {
+            self.raw("else");
+            self.indent += 1;
+            self.newline();
+            self.pad();
+            self.if_chain(rest, otherwise);
+            self.indent -= 1;
+            self.semicolon();
+            self.newline();
+            self.pad();
+        } else if let Some(e) = otherwise {
+            self.raw("else");
+            self.body(e);
+        }
+        self.raw("fi");
+    }
+
+    /// The end of a loop head: `; do`, or `;`, a new line and `do`.
+    fn loop_do(&mut self) {
+        if self.multiline {
+            self.raw(";");
+            self.newline();
+            self.pad();
+            self.raw("do");
+        } else {
+            self.raw("; do");
         }
     }
 
@@ -342,6 +401,10 @@ impl Printer {
                 branches,
                 otherwise,
             } => {
+                if self.multiline {
+                    self.if_chain(branches, otherwise.as_ref());
+                    return;
+                }
                 for (i, (cond, body)) in branches.iter().enumerate() {
                     self.raw(if i == 0 { "if " } else { "elif " });
                     self.program(cond);
@@ -373,7 +436,7 @@ impl Printer {
                         self.word(w);
                     }
                 }
-                self.raw("; do");
+                self.loop_do();
                 self.body(body);
                 self.raw("done");
             }
@@ -397,7 +460,9 @@ impl Printer {
                     if self.multiline {
                         self.indent += 1;
                         self.newline();
-                        self.pad();
+                        if !arm.body.is_empty() {
+                            self.pad();
+                        }
                         self.list_lines(&arm.body);
                         self.indent -= 1;
                         self.newline();
@@ -459,10 +524,20 @@ impl Printer {
                         // As bash shows an empty part.
                         self.raw("1");
                     } else {
-                        self.word_parts(w, true);
+                        // As written, without the blanks it starts with.
+                        let mut part = Printer::inline();
+                        part.word_parts(w, true);
+                        self.raw(part.out.trim_start());
                     }
                 }
-                self.raw(")); do");
+                if self.multiline {
+                    self.raw("))");
+                    self.newline();
+                    self.pad();
+                    self.raw("do");
+                } else {
+                    self.raw(")); do");
+                }
                 self.body(body);
                 self.raw("done");
             }
@@ -481,7 +556,7 @@ impl Printer {
                     }
                     None => self.raw(" in \"$@\""),
                 }
-                self.raw("; do");
+                self.loop_do();
                 self.body(body);
                 self.raw("done");
             }
@@ -538,20 +613,39 @@ impl Printer {
                     }
                     self.word(w);
                 }
-                RedirTarget::HereDoc(body) => {
+                RedirTarget::HereDoc(body, written) => {
                     let body = body.borrow();
-                    let expands = body
-                        .iter()
-                        .any(|p| !matches!(p, WordPart::Lit(_) | WordPart::Quoted(_)));
-                    self.raw(if expands { " EOF" } else { " 'EOF'" });
+                    let written = String::from_utf8_lossy(written);
+                    self.raw(&written);
                     if self.multiline {
+                        // The delimiter: what was written, quotes removed.
+                        let delim: String = written
+                            .trim_start_matches('-')
+                            .chars()
+                            .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+                            .collect();
+                        let quoted = delim.len() != written.trim_start_matches('-').len();
                         let mut text = Printer::inline();
-                        text.word_parts(&body, true);
+                        for p in body.iter() {
+                            match p {
+                                // `\$` in an unquoted body stays escaped.
+                                WordPart::Quoted(q) if !quoted => {
+                                    for c in String::from_utf8_lossy(q).chars() {
+                                        if matches!(c, '$' | '`' | '\\') {
+                                            text.out.push('\\');
+                                        }
+                                        text.out.push(c);
+                                    }
+                                }
+                                p => text.word_parts(std::slice::from_ref(p), true),
+                            }
+                        }
                         let mut t = text.out;
-                        if !t.ends_with('\n') {
+                        if !t.is_empty() && !t.ends_with('\n') {
                             t.push('\n');
                         }
-                        t.push_str("EOF\n");
+                        t.push_str(&delim);
+                        t.push('\n');
                         self.heredocs.push(t);
                     }
                 }
