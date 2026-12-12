@@ -1,0 +1,16 @@
+eval is a function
+eval () 
+{ 
+    echo myeval
+}
+myeval
+eval is a special shell builtin
+eval
+hi2
+mycd
+cd is a function
+cd () 
+{ 
+    echo mycd
+}
+[exit 0]

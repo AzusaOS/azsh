@@ -1838,13 +1838,15 @@ impl Shell {
             self.trace(&assigns, &argv);
         }
         let name = argv[0].as_slice();
-        let special = name == b"exec" || builtins::special_enabled(self, name).is_some();
+        // Outside POSIX mode, a function hides a special builtin.
+        let special = (name == b"exec" || builtins::special_enabled(self, name).is_some())
+            && (self.opts.posix || !self.funcs.contains_key(name));
         let assigns = self.drop_readonly_assigns(assigns, special)?;
 
-        if name == b"exec" {
+        if name == b"exec" && special {
             return self.run_exec(cmd, &assigns, &argv[1..]);
         }
-        if let Some(b) = builtins::special_enabled(self, name) {
+        if let Some(b) = builtins::special_enabled(self, name).filter(|_| special) {
             // Assignments before a special builtin stay, in POSIX mode.
             if !self.opts.posix {
                 // Outside POSIX mode, bash keeps them only for the

@@ -1241,12 +1241,17 @@ fn classify_all(
         if KEYWORDS.contains(&name) {
             found.push(Kind::Keyword);
         }
+        let special = special_enabled(sh, name).is_some() || name == b"exec";
+        // In POSIX mode, special builtins come before functions.
+        if special && sh.opts.posix {
+            found.push(Kind::Special);
+        }
         if funcs && sh.funcs.contains_key(name) {
             found.push(Kind::Function);
         }
-        if special_enabled(sh, name).is_some() || name == b"exec" {
+        if special && !sh.opts.posix {
             found.push(Kind::Special);
-        } else if regular_enabled(sh, name).is_some() {
+        } else if !special && regular_enabled(sh, name).is_some() {
             found.push(Kind::Builtin);
         }
         if !all && !found.is_empty() {
