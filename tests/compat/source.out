@@ -1,0 +1,20 @@
+top: source.sh [unset] 0
+in lib: ./lib.sh source.sh [] 8 0
+lib_f: ./lib.sh source.sh source.sh [lib_f main_f main] 9 10 0
+9 main_f source.sh
+lib_f: ./lib.sh source.sh [lib_f main] 11 0
+11 main source.sh
+./lib.sh: line 3: no_such_command_xyz: command not found
+in lib: ./lib.sh source.sh source.sh [source g main] 13 14 0
+16 outer source.sh
+17 main source.sh
+192 bytes
+source.sh: line 20: missing.txt: No such file or directory
+status 1
+fd=10
+via-fd
+F
+[/bin][/usr/bin]
+<-a><-b><~>
+/home/test/x
+[exit 0]
