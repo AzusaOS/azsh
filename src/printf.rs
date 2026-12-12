@@ -144,8 +144,6 @@ fn expand_escapes_warn(
 /// Quotes `s` as `$'...'`, with C escapes for what is not printable.
 pub fn quote_dollar(s: &[u8]) -> Vec<u8> {
     let mut o = b"$'".to_vec();
-    let text = String::from_utf8_lossy(s);
-    let valid = std::str::from_utf8(s).is_ok();
     let push = |o: &mut Vec<u8>, c: u8| match c {
         7 => o.extend_from_slice(b"\\a"),
         8 => o.extend_from_slice(b"\\b"),
@@ -160,8 +158,9 @@ pub fn quote_dollar(s: &[u8]) -> Vec<u8> {
         c if !(0x20..0x7f).contains(&c) => o.extend_from_slice(format!("\\{c:03o}").as_bytes()),
         c => o.push(c),
     };
-    if valid {
-        for ch in text.chars() {
+    // Valid characters stay (but control ones), invalid bytes in octal.
+    for chunk in s.utf8_chunks() {
+        for ch in chunk.valid().chars() {
             if ch.is_ascii() {
                 push(&mut o, ch as u8);
             } else if ch.is_control() {
@@ -172,8 +171,7 @@ pub fn quote_dollar(s: &[u8]) -> Vec<u8> {
                 o.extend_from_slice(ch.to_string().as_bytes());
             }
         }
-    } else {
-        for &c in s {
+        for &c in chunk.invalid() {
             push(&mut o, c);
         }
     }

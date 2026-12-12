@@ -147,7 +147,7 @@ fn set_quote(v: &[u8], posix: bool) -> Vec<u8> {
     if v.is_empty() {
         return Vec::new();
     }
-    if !posix && v.iter().any(|&c| c < 0x20 || c == 0x7f) {
+    if !posix && crate::params::needs_ansi_c(v) {
         return crate::params::ansi_c_quote(v);
     }
     let safe = !v.is_empty()

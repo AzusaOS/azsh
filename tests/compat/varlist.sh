@@ -37,3 +37,6 @@ BASHOPTS=nullglob:dotglob "$BASH" -c 'shopt nullglob dotglob extglob'
 declare -p | while read -r a b c; do case $c in RANDOM*|SECONDS*|LINENO*|BASHPID*|EPOCH*|DIRSTACK*|GROUPS*|FUNCNAME*|BASH_SOURCE*|BASH_LINENO*|BASH_COMMAND*|BASH_SUBSHELL*|COMP_WORDBREAKS*) echo "$a $b $c";; esac; done
 set | while IFS= read -r l; do case $l in RANDOM*|SECONDS*|LINENO*|BASHPID*|DIRSTACK*|GROUPS*|BASH_SOURCE*|BASH_LINENO*) echo "$l";; esac; done
 f() { echo "$BASH_ARGV0"; BASH_ARGV0=zz; echo "$0"; }; f
+x=$'a\xffé\x01'; declare -p x; set | while IFS= read -r l; do case $l in x=*) echo "$l";; esac; done
+printf '%q\n' "$x" $'\xff' é $'é\x80'; echo "${x@Q}"
+declare -A K=([$'\xff']=1 [é]=2); declare -p K

@@ -1401,8 +1401,28 @@ pub fn single_quote(v: &[u8]) -> Vec<u8> {
 
 /// Whether bash would show `v` in `$'...'` form: it has control
 /// characters.
-fn needs_ansi_c(v: &[u8]) -> bool {
-    v.iter().any(|&c| c < 0x20 || c == 0x7f)
+pub(crate) fn needs_ansi_c(v: &[u8]) -> bool {
+    v.iter().any(|&c| c < 0x20 || c == 0x7f) || (!v.is_ascii() && std::str::from_utf8(v).is_err())
+}
+
+/// The bytes of `v` that are not part of a valid UTF-8 character.
+fn invalid_utf8(v: &[u8]) -> Vec<bool> {
+    let mut bad = vec![false; v.len()];
+    let mut i = 0;
+    while i < v.len() {
+        match std::str::from_utf8(&v[i..]) {
+            Ok(_) => break,
+            Err(e) => {
+                let at = i + e.valid_up_to();
+                let n = e.error_len().unwrap_or(v.len() - at);
+                for b in &mut bad[at..at + n] {
+                    *b = true;
+                }
+                i = at + n;
+            }
+        }
+    }
+    bad
 }
 
 /// Decodes the backslash escapes of `$'...'` (and `${v@E}`) as bash's
@@ -1518,8 +1538,10 @@ pub(crate) fn utf8_encode(v: u32, out: &mut Vec<u8>) {
 /// `$'...'` quoting, as bash's `ansic_quote`.
 pub fn ansi_c_quote(v: &[u8]) -> Vec<u8> {
     let mut q = b"$'".to_vec();
-    for &c in v {
+    let bad = invalid_utf8(v);
+    for (&c, &bad) in v.iter().zip(&bad) {
         match c {
+            c if bad => q.extend_from_slice(format!("\\{c:03o}").as_bytes()),
             7 => q.extend_from_slice(b"\\a"),
             8 => q.extend_from_slice(b"\\b"),
             9 => q.extend_from_slice(b"\\t"),
@@ -1566,6 +1588,7 @@ pub fn quote_dq(v: &[u8]) -> Vec<u8> {
 /// An associative array key as `declare -p` shows it.
 pub fn quote_key(k: &[u8]) -> Vec<u8> {
     if !k.is_empty()
+        && !needs_ansi_c(k)
         && k.iter()
             .all(|&c| c >= 0x80 || c.is_ascii_alphanumeric() || b"_-.,:+@%/^!".contains(&c))
     {
