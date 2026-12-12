@@ -275,6 +275,11 @@ impl Shell {
                     }
                     f.at_empty = false;
                 }
+                // `"${x-~}"`: no tilde expansion in double quotes.
+                WordPart::Tilde(user) if in_dq => {
+                    f.quoted(b"~");
+                    f.quoted(user);
+                }
                 WordPart::Tilde(user) => {
                     let home = if user.is_empty() {
                         self.vars.get(b"HOME").map(<[u8]>::to_vec)
@@ -323,6 +328,28 @@ impl Shell {
 
     /// Adds the result of an expansion: split when unquoted in a command
     /// word.
+    /// The word of `${x-word}` / `${x+word}`: unquoted, its text is
+    /// split as the rest of the expansion (`${p-/bin:/usr/bin}` with
+    /// `IFS=:` is two fields).
+    fn expand_operand(
+        &mut self,
+        w: &[WordPart],
+        f: &mut Fields,
+        ctx: Ctx,
+        in_dq: bool,
+    ) -> Result<(), Flow> {
+        if in_dq || ctx != Ctx::Fields {
+            return self.expand_parts(w, f, ctx, in_dq);
+        }
+        for part in w {
+            match part {
+                WordPart::Lit(s) => self.emit(f, s, ctx, false),
+                p => self.expand_parts(std::slice::from_ref(p), f, ctx, false)?,
+            }
+        }
+        Ok(())
+    }
+
     fn emit(&self, f: &mut Fields, s: &[u8], ctx: Ctx, in_dq: bool) {
         if in_dq {
             f.quoted(s);
@@ -570,7 +597,7 @@ impl Shell {
                     val
                 } else {
                     match &p.op {
-                        ParamOp::Default(..) => return self.expand_parts(w, f, ctx, in_dq),
+                        ParamOp::Default(..) => return self.expand_operand(w, f, ctx, in_dq),
                         ParamOp::Assign(..) => {
                             let v = self.expand_string(w)?;
                             match &t.index {
@@ -605,7 +632,7 @@ impl Shell {
             ParamOp::Alternate(colon, w) => {
                 let present = set && !(*colon && empty);
                 if present {
-                    return self.expand_parts(w, f, ctx, in_dq);
+                    return self.expand_operand(w, f, ctx, in_dq);
                 }
                 if in_dq {
                     f.used = true;

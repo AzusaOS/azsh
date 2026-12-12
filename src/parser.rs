@@ -1465,18 +1465,25 @@ impl<'a> Parser<'a> {
         // Text in double quotes and here-documents is never globbed.
         let text_quoted = matches!(mode, Mode::DQuote | Mode::HereDoc);
 
-        if matches!(mode, Mode::Normal | Mode::Cond) && self.peek() == Some(b'~') {
+        // `~`, and the word of `${x-~/dir}` (`}` ends the user name).
+        let in_brace = matches!(mode, Mode::Brace | Mode::BraceSlash);
+        if (matches!(mode, Mode::Normal | Mode::Cond) || in_brace) && self.peek() == Some(b'~') {
             let rest = &self.src[self.pos + 1..];
             let end = rest
                 .iter()
                 .position(|&b| {
-                    b == b'/' || is_meta(b) || matches!(b, b'"' | b'\'' | b'\\' | b'$' | b'`')
+                    b == b'/'
+                        || is_meta(b)
+                        || matches!(b, b'"' | b'\'' | b'\\' | b'$' | b'`')
+                        || (in_brace && b == b'}')
                 })
                 .unwrap_or(rest.len());
             let user = &rest[..end];
             let next = rest.get(end).copied();
             if (is_name(user) || user.is_empty() || user == b"+" || user == b"-")
-                && (matches!(next, None | Some(b'/')) || next.is_some_and(is_meta))
+                && (matches!(next, None | Some(b'/'))
+                    || (in_brace && next == Some(b'}'))
+                    || (!in_brace && next.is_some_and(is_meta)))
             {
                 parts.push(WordPart::Tilde(user.to_vec()));
                 self.pos += 1 + end;
