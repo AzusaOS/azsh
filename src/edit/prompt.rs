@@ -257,7 +257,9 @@ pub fn render(sh: &mut Shell, which: &[u8]) -> Vec<u8> {
             let crate::ast::Command::Simple(cmd) = item.and_or.first.commands.first()? else {
                 return None;
             };
-            let (_, word) = cmd.assigns.first()?;
+            let crate::ast::AssignValue::Scalar(word) = &cmd.assigns.first()?.value else {
+                return None;
+            };
             let status = sh.status;
             let r = sh.expand_string(word).ok();
             sh.status = status;

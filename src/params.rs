@@ -1,0 +1,965 @@
+//! The shell's side of variables: the special variables it computes
+//! (`$RANDOM`, `$SECONDS`, `$LINENO`, `$FUNCNAME`, `$PIPESTATUS`...),
+//! the attributes applied on assignment (`-i`, `-l`, `-u`), subscripts,
+//! and the execution of assignments (`a=1`, `a[i]=1`, `a+=(x y)`).
+//!
+//! The storage itself is [`crate::vars`].
+//!
+//! # API
+//!
+//! - [`Shell::set_var`]: assigns a string, applying attributes.
+//! - [`Shell::set_array_var`]: makes a variable an indexed array.
+//! - [`Shell::var_scalar`], [`Shell::var_values`], [`Shell::var_keys`]:
+//!   read, with the computed specials.
+//! - [`Shell::pipestatus`] is what `$PIPESTATUS` shows.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+use crate::ast::{ArrayItem, Assign, AssignValue, Word};
+use crate::shell::{Flow, Shell, lossy};
+use crate::sys;
+use crate::vars::{Assoc, Value, Var, VarError, split_subscript};
+
+/// An element of `name=(...)`, expanded: its key or index text (if
+/// written), its value, and whether it was `[k]+=v`.
+pub type ArrayElem = (Option<Vec<u8>>, Vec<u8>, bool);
+
+/// One function call, for `$FUNCNAME`, `$BASH_SOURCE`, `$BASH_LINENO`.
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    /// The function.
+    pub func: Vec<u8>,
+    /// The file it was called from.
+    pub source: Vec<u8>,
+    /// The line it was called from.
+    pub line: usize,
+}
+
+/// State behind the special variables.
+#[derive(Debug)]
+pub struct Specials {
+    rand_seed: Cell<u32>,
+    last_random: Cell<u32>,
+    /// The process that seeded the generator: a subshell reseeds.
+    rand_pid: Cell<u32>,
+    /// `SECONDS` was assigned this...
+    seconds_base: i64,
+    /// ...at this time (seconds since the epoch).
+    seconds_at: i64,
+    /// The line of the command running, for `$LINENO`.
+    pub lineno: usize,
+    /// Function calls, innermost last.
+    pub frames: Vec<Frame>,
+    /// The file being read (script or `source`d), for `$BASH_SOURCE`.
+    pub source: Vec<u8>,
+    /// Arguments of declaration builtins that were written as array
+    /// assignments (`declare a=(...)`), as passed to the builtin.
+    pub compound_args: Vec<Vec<u8>>,
+}
+
+impl Default for Specials {
+    fn default() -> Self {
+        Specials {
+            rand_seed: Cell::new(random_u32()),
+            last_random: Cell::new(0),
+            rand_pid: Cell::new(sys::getpid()),
+            seconds_base: 0,
+            seconds_at: now().0,
+            lineno: 0,
+            frames: Vec::new(),
+            source: Vec::new(),
+            compound_args: Vec::new(),
+        }
+    }
+}
+
+/// Seconds and microseconds since the epoch.
+fn now() -> (i64, u32) {
+    match oscall::time::now().ok().and_then(|t| t.to_unix()) {
+        Some(d) => (d.as_secs() as i64, d.subsec_micros()),
+        None => (0, 0),
+    }
+}
+
+/// 32 random bits from the kernel.
+fn random_u32() -> u32 {
+    let mut b = [0u8; 4];
+    if oscall::rand::fill(&mut b).is_err() {
+        let (s, us) = now();
+        return (s as u32) ^ us.rotate_left(16) ^ sys::getpid();
+    }
+    u32::from_ne_bytes(b)
+}
+
+/// bash's generator for `$RANDOM` (Park-Miller "minimal standard").
+fn intrand32(last: u32) -> u32 {
+    let last = if last == 0 {
+        123459876
+    } else {
+        i64::from(last)
+    };
+    let h = last / 127773;
+    let l = last - 127773 * h;
+    let mut t = 16807 * l - 2836 * h;
+    if t < 0 {
+        t += 0x7fffffff;
+    }
+    t as u32
+}
+
+/// Variables the shell computes on every read.
+const DYNAMIC: &[&[u8]] = &[
+    b"RANDOM",
+    b"SRANDOM",
+    b"SECONDS",
+    b"EPOCHSECONDS",
+    b"EPOCHREALTIME",
+    b"BASHPID",
+    b"LINENO",
+    b"FUNCNAME",
+    b"BASH_SOURCE",
+    b"BASH_LINENO",
+    b"PIPESTATUS",
+];
+
+/// The version of bash azsh presents itself as.
+pub const BASH_COMPAT_VERSION: &str = "5.2.0(1)-release";
+
+impl Shell {
+    /// Sets the variables a shell starts with: `BASH_VERSION`, `UID`,
+    /// `HOSTNAME`, `SHLVL`... and the dynamic ones.
+    pub(crate) fn init_vars(&mut self) {
+        for name in DYNAMIC {
+            let v = self.vars.entry(name);
+            v.dynamic = true;
+            v.integer = matches!(
+                *name,
+                b"RANDOM" | b"SRANDOM" | b"SECONDS" | b"BASHPID" | b"EPOCHSECONDS"
+            );
+        }
+        let arch = machine();
+        let machtype = format!("{arch}-pc-linux-gnu");
+        let set = |sh: &mut Shell, k: &[u8], v: &[u8]| {
+            let _ = sh.vars.set(k, v);
+        };
+        set(self, b"BASH_VERSION", BASH_COMPAT_VERSION.as_bytes());
+        set(self, b"AZSH_VERSION", crate::VERSION.as_bytes());
+        set(self, b"HOSTTYPE", arch.as_bytes());
+        set(self, b"OSTYPE", b"linux-gnu");
+        set(self, b"MACHTYPE", machtype.as_bytes());
+        let host = oscall::process::linux::system_name()
+            .map(|n| n.host_name().to_vec())
+            .unwrap_or_default();
+        set(self, b"HOSTNAME", &host);
+        let bash = std::fs::read_link("/proc/self/exe")
+            .map(|p| {
+                use std::os::unix::ffi::OsStringExt;
+                p.into_os_string().into_vec()
+            })
+            .unwrap_or_else(|_| self.arg0.clone());
+        set(self, b"BASH", &bash);
+        let _ = self.vars.set_array(
+            b"BASH_VERSINFO",
+            ["5", "2", "0", "1", "release", machtype.as_str()]
+                .iter()
+                .map(|s| s.as_bytes().to_vec())
+                .collect(),
+        );
+        self.vars.set_readonly(b"BASH_VERSINFO");
+        let uid = oscall::process::linux::user_id();
+        let euid = oscall::process::linux::effective_user_id();
+        for (k, v) in [(&b"UID"[..], uid), (b"EUID", euid)] {
+            if self.vars.var(k).is_some_and(|v| v.readonly) {
+                continue;
+            }
+            set(self, k, v.to_string().as_bytes());
+            let var = self.vars.entry(k);
+            var.integer = true;
+            var.readonly = true;
+        }
+        let gid = oscall::process::linux::group_id();
+        let mut groups = vec![gid];
+        for g in oscall::process::linux::groups_vec().unwrap_or_default() {
+            if !groups.contains(&g) {
+                groups.push(g);
+            }
+        }
+        let _ = self.vars.set_array(
+            b"GROUPS",
+            groups.iter().map(|g| g.to_string().into_bytes()).collect(),
+        );
+        let lvl = self
+            .vars
+            .get(b"SHLVL")
+            .and_then(|v| std::str::from_utf8(v).ok()?.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        set(self, b"SHLVL", (lvl + 1).max(0).to_string().as_bytes());
+        self.vars.export(b"SHLVL", true);
+        // `$_` from the environment is not passed on as is.
+        if let Some(v) = self.vars.var_mut(b"_") {
+            v.exported = false;
+        }
+    }
+
+    /// Whether `name` is one of the computed variables (and was not
+    /// unset).
+    fn is_dynamic(&self, name: &[u8]) -> bool {
+        self.vars.var(name).is_some_and(|v| v.dynamic)
+    }
+
+    /// The value of a computed variable.
+    fn dynamic_value(&self, name: &[u8]) -> Option<Value> {
+        let s = |x: String| Some(Value::Str(x.into_bytes()));
+        let list = |v: Vec<Vec<u8>>| {
+            Some(Value::Indexed(
+                v.into_iter()
+                    .enumerate()
+                    .map(|(i, x)| (i as i64, x))
+                    .collect(),
+            ))
+        };
+        let sp = &self.specials;
+        match name {
+            b"RANDOM" => {
+                let pid = sys::getpid();
+                if sp.rand_pid.get() != pid {
+                    sp.rand_pid.set(pid);
+                    sp.rand_seed.set(random_u32());
+                }
+                let mut rv;
+                loop {
+                    let seed = intrand32(sp.rand_seed.get());
+                    sp.rand_seed.set(seed);
+                    rv = ((seed >> 16) ^ (seed & 65535)) & 0x7fff;
+                    if rv != sp.last_random.get() {
+                        break;
+                    }
+                }
+                sp.last_random.set(rv);
+                s(rv.to_string())
+            }
+            b"SRANDOM" => s(random_u32().to_string()),
+            b"SECONDS" => s((sp.seconds_base + now().0 - sp.seconds_at).to_string()),
+            b"EPOCHSECONDS" => s(now().0.to_string()),
+            b"EPOCHREALTIME" => {
+                let (sec, us) = now();
+                s(format!("{sec}.{us:06}"))
+            }
+            b"BASHPID" => s(sys::getpid().to_string()),
+            b"LINENO" => s(sp.lineno.to_string()),
+            b"PIPESTATUS" => list(
+                self.pipestatus
+                    .iter()
+                    .map(|n| n.to_string().into_bytes())
+                    .collect(),
+            ),
+            b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO" => {
+                if sp.frames.is_empty() {
+                    return None;
+                }
+                let mut v: Vec<Vec<u8>> = Vec::new();
+                for (i, f) in sp.frames.iter().enumerate().rev() {
+                    v.push(match name {
+                        b"FUNCNAME" => f.func.clone(),
+                        b"BASH_SOURCE" => sp
+                            .frames
+                            .get(i + 1)
+                            .map_or_else(|| sp.source.clone(), |n| n.source.clone()),
+                        _ => f.line.to_string().into_bytes(),
+                    });
+                }
+                if !self.opts_command_string() {
+                    v.push(match name {
+                        b"FUNCNAME" => b"main".to_vec(),
+                        b"BASH_SOURCE" => sp.frames[0].source.clone(),
+                        _ => b"0".to_vec(),
+                    });
+                }
+                list(v)
+            }
+            _ => None,
+        }
+    }
+
+    /// Running `-c`: bash then has no `main` frame.
+    fn opts_command_string(&self) -> bool {
+        self.specials.source.is_empty()
+    }
+
+    /// Enters a function call (for `$FUNCNAME`...).
+    pub(crate) fn push_frame(&mut self, func: &[u8]) {
+        let f = Frame {
+            func: func.to_vec(),
+            source: self.specials.source.clone(),
+            line: self.specials.lineno,
+        };
+        self.specials.frames.push(f);
+    }
+
+    /// Leaves a function call.
+    pub(crate) fn pop_frame(&mut self) {
+        if let Some(f) = self.specials.frames.pop() {
+            self.specials.lineno = f.line;
+        }
+    }
+
+    /// Runs `f` on the whole value of variable `name` (after namerefs),
+    /// computed for the special variables. An element reference
+    /// (`declare -n r=a[1]`) is a one-element value.
+    pub fn with_value<R>(&self, name: &[u8], f: impl FnOnce(Option<&Value>) -> R) -> R {
+        let n = self.vars.resolve(name);
+        if let Some((base, sub)) = split_subscript(n) {
+            let elem = self.elem_by_text(base, sub).map(Value::Str);
+            return f(elem.as_ref());
+        }
+        if self.is_dynamic(n) {
+            let v = self.dynamic_value(n);
+            return f(v.as_ref());
+        }
+        f(self.vars.value(n))
+    }
+
+    fn elem_by_text(&self, base: &[u8], sub: &[u8]) -> Option<Vec<u8>> {
+        let is_assoc = self.vars.var(base).is_some_and(Var::is_assoc);
+        if is_assoc {
+            return self.vars.get_key(base, sub).map(<[u8]>::to_vec);
+        }
+        let i = std::str::from_utf8(sub).ok()?.trim().parse().ok()?;
+        self.var_index(base, i)
+    }
+
+    /// The scalar value of variable `name`: a string, or element 0 of
+    /// an array.
+    pub fn var_scalar(&self, name: &[u8]) -> Option<Vec<u8>> {
+        self.with_value(name, |v| v.and_then(Value::scalar).map(<[u8]>::to_vec))
+    }
+
+    /// Every element of variable `name`, in order.
+    pub fn var_values(&self, name: &[u8]) -> Option<Vec<Vec<u8>>> {
+        self.with_value(name, |v| v.map(Value::values))
+    }
+
+    /// The keys of variable `name` (`${!a[@]}`).
+    pub fn var_keys(&self, name: &[u8]) -> Vec<Vec<u8>> {
+        self.with_value(name, |v| v.map(Value::keys).unwrap_or_default())
+    }
+
+    /// Element `i` of an indexed array (negative: from the end).
+    pub fn var_index(&self, name: &[u8], i: i64) -> Option<Vec<u8>> {
+        self.with_value(name, |v| match v? {
+            Value::Str(s) => (i == 0 || i == -1).then(|| s.clone()),
+            Value::Indexed(m) => {
+                let i = if i < 0 {
+                    m.keys().next_back()? + 1 + i
+                } else {
+                    i
+                };
+                m.get(&i).cloned()
+            }
+            Value::Assoc(a) => a.get(i.to_string().as_bytes()).map(<[u8]>::to_vec),
+        })
+    }
+
+    /// Whether `name` (after namerefs) is an associative array.
+    pub fn is_assoc(&self, name: &[u8]) -> bool {
+        let n = self.vars.resolve(name);
+        self.vars.var(n).is_some_and(Var::is_assoc)
+    }
+
+    /// Whether `name` (after namerefs) is an array.
+    pub fn is_array(&self, name: &[u8]) -> bool {
+        let n = self.vars.resolve(name);
+        self.vars
+            .var(n)
+            .is_some_and(|v| v.is_assoc() || v.is_indexed())
+            || (self.is_dynamic(n)
+                && matches!(
+                    n,
+                    b"PIPESTATUS" | b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO"
+                ))
+    }
+
+    /// The highest index of an indexed array, plus one.
+    fn array_end(&self, name: &[u8]) -> i64 {
+        self.with_value(name, |v| match v {
+            Some(Value::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
+            Some(Value::Str(_)) => 1,
+            _ => 0,
+        })
+    }
+
+    /// Evaluates a subscript of an indexed array.
+    pub fn eval_subscript(&mut self, w: &Word) -> Result<i64, Flow> {
+        let text = self.expand_string(w)?;
+        self.arith_subscript(&text)
+    }
+
+    fn arith_subscript(&mut self, text: &[u8]) -> Result<i64, Flow> {
+        match self.arith(text) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.error(format!("{}: {e}", lossy(text.trim_ascii())));
+                Err(Flow::Error(1))
+            }
+        }
+    }
+
+    fn readonly_error(&self, name: &[u8]) -> Flow {
+        self.error(format!("{}: readonly variable", lossy(name)));
+        Flow::Error(1)
+    }
+
+    fn var_error(&self, name: &[u8], e: VarError, sub: &[u8]) -> Flow {
+        match e {
+            VarError::ReadOnly => self.readonly_error(name),
+            VarError::BadSubscript => {
+                self.error(format!(
+                    "{}[{}]: bad array subscript",
+                    lossy(name),
+                    lossy(sub)
+                ));
+                Flow::Error(1)
+            }
+        }
+    }
+
+    /// Applies the attributes of `name` to a value being assigned:
+    /// integer evaluation (adding to `cur` for `+=`), case conversion.
+    /// Without `-i`, `+=` appends to `cur`.
+    fn convert_value(
+        &mut self,
+        name: &[u8],
+        value: Vec<u8>,
+        cur: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, Flow> {
+        let n = self.vars.resolve(name);
+        let n = split_subscript(n).map_or(n, |(b, _)| b);
+        let (integer, lower, upper) = match self.vars.var(n) {
+            Some(v) => (v.integer, v.lower, v.upper),
+            None => (false, false, false),
+        };
+        let mut value = if integer {
+            let mut v = match self.arith(&value) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.error(format!("{}: {e}", lossy(value.trim_ascii())));
+                    return Err(Flow::Error(1));
+                }
+            };
+            if let Some(c) = cur {
+                let c = self.arith(&c).unwrap_or(0);
+                v = c.wrapping_add(v);
+            }
+            v.to_string().into_bytes()
+        } else if let Some(mut c) = cur {
+            c.extend_from_slice(&value);
+            c
+        } else {
+            value
+        };
+        if upper {
+            value = crate::expand::case_map(&value, crate::ast::CaseOp::Upper, true, &[]);
+        } else if lower {
+            value = crate::expand::case_map(&value, crate::ast::CaseOp::Lower, true, &[]);
+        }
+        Ok(value)
+    }
+
+    /// Sets a variable, applying its attributes (`-i`, `-l`, `-u`) and
+    /// namerefs; reports a read-only one.
+    pub fn set_var(&mut self, name: &[u8], value: impl Into<Vec<u8>>) -> Result<(), Flow> {
+        self.assign_scalar(name, value.into(), false)
+    }
+
+    /// `name=value` or `name+=value`.
+    pub fn assign_scalar(&mut self, name: &[u8], value: Vec<u8>, append: bool) -> Result<(), Flow> {
+        let resolved = self.vars.resolve(name).to_vec();
+        if self.is_dynamic(&resolved) {
+            match resolved.as_slice() {
+                b"RANDOM" => {
+                    let seed = std::str::from_utf8(&value)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    self.specials.rand_seed.set(seed as u32);
+                    self.specials.last_random.set(0);
+                    self.specials.rand_pid.set(sys::getpid());
+                    return Ok(());
+                }
+                b"SECONDS" => {
+                    let v = self.arith(&value).unwrap_or(0);
+                    self.specials.seconds_base = v;
+                    self.specials.seconds_at = now().0;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let cur = if append {
+            Some(self.var_scalar(name).unwrap_or_default())
+        } else {
+            None
+        };
+        let value = self.convert_value(name, value, cur)?;
+        if self.vars.set(name, value).is_err() {
+            return Err(self.readonly_error(&resolved));
+        }
+        if resolved == b"PATH" {
+            self.resolver.clear();
+        }
+        Ok(())
+    }
+
+    /// `name[sub]=value` (`+=` with `append`): `sub` is a key for an
+    /// associative array, else an arithmetic index.
+    pub fn assign_element(
+        &mut self,
+        name: &[u8],
+        sub: &[u8],
+        value: Vec<u8>,
+        append: bool,
+    ) -> Result<(), Flow> {
+        let resolved = self.vars.resolve(name).to_vec();
+        if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
+            return Err(self.readonly_error(&resolved));
+        }
+        if self.is_assoc(name) {
+            if sub.is_empty() {
+                return Err(self.var_error(&resolved, VarError::BadSubscript, sub));
+            }
+            let cur = if append {
+                Some(self.vars.get_key(name, sub).unwrap_or_default().to_vec())
+            } else {
+                None
+            };
+            let value = self.convert_value(name, value, cur)?;
+            return self
+                .vars
+                .set_key(name, sub.to_vec(), value)
+                .map_err(|e| self.var_error(&resolved, e, sub));
+        }
+        let i = self.arith_subscript(sub)?;
+        let cur = if append {
+            Some(self.var_index(name, i).unwrap_or_default())
+        } else {
+            None
+        };
+        let value = self.convert_value(name, value, cur)?;
+        self.vars
+            .set_index(name, i, value)
+            .map_err(|e| self.var_error(&resolved, e, sub))
+    }
+
+    /// Makes `name` an indexed array of `values` (attributes applied).
+    pub fn set_array_var(&mut self, name: &[u8], values: Vec<Vec<u8>>) -> Result<(), Flow> {
+        let items = values.into_iter().map(|v| (None, v, false)).collect();
+        self.assign_array(name, items, false)
+    }
+
+    /// `name=(...)`, `name+=(...)`: each item is an optional key or index
+    /// text, a value, and whether it is `[k]+=v`.
+    pub fn assign_array(
+        &mut self,
+        name: &[u8],
+        items: Vec<ArrayElem>,
+        append: bool,
+    ) -> Result<(), Flow> {
+        let resolved = self.vars.resolve(name).to_vec();
+        if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
+            return Err(self.readonly_error(&resolved));
+        }
+        if self.is_assoc(name) {
+            if !append {
+                let _ = self.vars.set_value(name, Value::Assoc(Assoc::default()));
+            }
+            let has_keys = items.iter().any(|i| i.0.is_some());
+            let mut pending_key: Option<Vec<u8>> = None;
+            for (key, value, app) in items {
+                let (key, value) = match key {
+                    Some(k) => (k, value),
+                    None if has_keys => {
+                        self.error(format!(
+                            "{}: {}: must use subscript when assigning associative array",
+                            lossy(&resolved),
+                            lossy(&value)
+                        ));
+                        continue;
+                    }
+                    // `m=(k1 v1 k2 v2)`
+                    None => match pending_key.take() {
+                        None => {
+                            pending_key = Some(value);
+                            continue;
+                        }
+                        Some(k) => (k, value),
+                    },
+                };
+                self.assign_element(name, &key, value, app)?;
+            }
+            if let Some(k) = pending_key {
+                self.assign_element(name, &k, Vec::new(), false)?;
+            }
+            return Ok(());
+        }
+        let mut next = if append {
+            self.array_end(name)
+        } else {
+            let _ = self.vars.set_value(name, Value::Indexed(BTreeMap::new()));
+            0
+        };
+        if append && self.vars.var(&resolved).is_none_or(|v| v.value.is_none()) {
+            let _ = self.vars.set_value(name, Value::Indexed(BTreeMap::new()));
+        }
+        for (key, value, app) in items {
+            let i = match key {
+                Some(k) => self.arith_subscript(&k)?,
+                None => next,
+            };
+            let i = if i < 0 {
+                let end = self.array_end(name);
+                if end + i < 0 {
+                    self.error(format!("{}[{i}]: bad array subscript", lossy(&resolved)));
+                    continue;
+                }
+                end + i
+            } else {
+                i
+            };
+            let cur = if app { self.var_index(name, i) } else { None };
+            let value = self.convert_value(name, value, cur)?;
+            if let Err(e) = self.vars.set_index(name, i, value) {
+                return Err(self.var_error(&resolved, e, i.to_string().as_bytes()));
+            }
+            next = i + 1;
+        }
+        Ok(())
+    }
+
+    /// Expands the elements of `name=(...)`.
+    fn expand_array_items(&mut self, items: &[ArrayItem]) -> Result<Vec<ArrayElem>, Flow> {
+        let mut out = Vec::new();
+        for it in items {
+            match &it.key {
+                Some(k) => {
+                    let key = self.expand_string(k)?;
+                    let v = self.expand_assignment(&it.value)?;
+                    out.push((Some(key), v, it.append));
+                }
+                None => {
+                    for v in self.expand_words(std::slice::from_ref(&it.value))? {
+                        out.push((None, v, false));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Performs an assignment. Returns how `set -x` shows it
+    /// (`name=value`, `a[1]=x`, `a=(x y)`).
+    pub fn run_assignment(&mut self, a: &Assign) -> Result<Vec<u8>, Flow> {
+        use crate::shell::quote_for_trace as q;
+        let mut shown = a.name.clone();
+        match (&a.value, &a.index) {
+            (AssignValue::Scalar(w), None) => {
+                let v = self.expand_assignment(w)?;
+                shown.extend_from_slice(if a.append { b"+=" } else { b"=" });
+                shown.extend_from_slice(&q(&v));
+                self.assign_scalar(&a.name, v, a.append)?;
+            }
+            (AssignValue::Scalar(w), Some(idx)) => {
+                let sub = self.expand_string(idx)?;
+                let v = self.expand_assignment(w)?;
+                shown.push(b'[');
+                shown.extend_from_slice(&sub);
+                shown.extend_from_slice(if a.append { b"]+=" } else { b"]=" });
+                shown.extend_from_slice(&q(&v));
+                self.assign_element(&a.name, &sub, v, a.append)?;
+            }
+            (AssignValue::Array(items), _) => {
+                let items = self.expand_array_items(items)?;
+                shown.extend_from_slice(if a.append { b"+=(" } else { b"=(" });
+                for (i, (k, v, app)) in items.iter().enumerate() {
+                    if i > 0 {
+                        shown.push(b' ');
+                    }
+                    if let Some(k) = k {
+                        shown.push(b'[');
+                        shown.extend_from_slice(k);
+                        shown.extend_from_slice(if *app { b"]+=" } else { b"]=" });
+                    }
+                    shown.extend_from_slice(&q(v));
+                }
+                shown.push(b')');
+                self.assign_array(&a.name, items, a.append)?;
+            }
+        }
+        Ok(shown)
+    }
+
+    /// The text a declaration builtin gets for an argument written as an
+    /// assignment: `name=value`, `name[sub]+=value`, or for an array
+    /// `name=(...)` with each element quoted (and recorded in
+    /// [`Specials::compound_args`]).
+    pub(crate) fn decl_assign_text(&mut self, a: &Assign) -> Result<Vec<u8>, Flow> {
+        let mut out = a.name.clone();
+        if let Some(idx) = &a.index {
+            out.push(b'[');
+            out.extend_from_slice(&self.expand_string(idx)?);
+            out.push(b']');
+        }
+        if a.append {
+            out.push(b'+');
+        }
+        out.push(b'=');
+        match &a.value {
+            AssignValue::Scalar(w) => {
+                let v = self.expand_assignment(w)?;
+                out.extend_from_slice(&v);
+            }
+            AssignValue::Array(items) => {
+                let items = self.expand_array_items(items)?;
+                out.push(b'(');
+                for (i, (k, v, app)) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b' ');
+                    }
+                    if let Some(k) = k {
+                        out.push(b'[');
+                        out.extend_from_slice(&single_quote(k));
+                        out.push(b']');
+                        if *app {
+                            out.push(b'+');
+                        }
+                        out.push(b'=');
+                    }
+                    out.extend_from_slice(&single_quote(v));
+                }
+                out.push(b')');
+                self.specials.compound_args.push(out.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// `test -v`: whether `name`, `name[sub]` (an element) or `name[@]`
+    /// (any element) is set. An index that is not a number is read as a
+    /// variable holding one.
+    pub fn var_is_set(&self, arg: &[u8]) -> bool {
+        let Some((base, sub)) = split_subscript(arg) else {
+            if arg.iter().all(u8::is_ascii_digit) && !arg.is_empty() {
+                return self.param_value(arg).is_some();
+            }
+            return self.var_scalar(arg).is_some();
+        };
+        if sub == b"@" || sub == b"*" {
+            return self.var_values(base).is_some_and(|v| !v.is_empty());
+        }
+        if self.is_assoc(base) {
+            return self.vars.get_key(base, sub).is_some();
+        }
+        let sub = sub.trim_ascii();
+        let i = std::str::from_utf8(sub)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                let v = self.var_scalar(sub)?;
+                std::str::from_utf8(&v).ok()?.trim().parse().ok()
+            })
+            .unwrap_or(0);
+        self.var_index(base, i).is_some()
+    }
+
+    /// Unsets `name`, `name[sub]` or `name[@]` (`unset` without `-f`).
+    pub fn unset_var(&mut self, arg: &[u8]) -> Result<(), Flow> {
+        if let Some((base, sub)) = split_subscript(arg) {
+            let resolved = self.vars.resolve(base).to_vec();
+            if sub == b"@" || sub == b"*" {
+                // The elements go; the (now empty) array stays.
+                let empty = match self.vars.value(base) {
+                    Some(Value::Assoc(_)) => Value::Assoc(Assoc::default()),
+                    Some(Value::Indexed(_)) => Value::Indexed(BTreeMap::new()),
+                    _ => {
+                        return self
+                            .vars
+                            .unset(base)
+                            .map_err(|_| self.readonly_error(&resolved));
+                    }
+                };
+                return self
+                    .vars
+                    .set_value(base, empty)
+                    .map_err(|_| self.readonly_error(&resolved));
+            }
+            if self.is_assoc(base) {
+                return self
+                    .vars
+                    .unset_key(base, sub)
+                    .map_err(|e| self.var_error(&resolved, e, sub));
+            }
+            let i = self.arith_subscript(sub)?;
+            return self
+                .vars
+                .unset_index(base, i)
+                .map_err(|e| self.var_error(&resolved, e, sub));
+        }
+        let resolved = self.vars.resolve(arg).to_vec();
+        if self.vars.unset(arg).is_err() {
+            self.error(format!(
+                "unset: {}: cannot unset: readonly variable",
+                lossy(&resolved)
+            ));
+            return Err(Flow::Error(1));
+        }
+        if resolved == b"PATH" {
+            self.resolver.clear();
+        }
+        Ok(())
+    }
+}
+
+/// The machine name, as bash's `HOSTTYPE`.
+fn machine() -> String {
+    oscall::process::linux::system_name()
+        .ok()
+        .map(|n| String::from_utf8_lossy(n.machine()).into_owned())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| std::env::consts::ARCH.to_string())
+}
+
+/// `'text'`, with `'\''` for quotes.
+pub fn single_quote(v: &[u8]) -> Vec<u8> {
+    let mut q = vec![b'\''];
+    for &c in v {
+        if c == b'\'' {
+            q.extend_from_slice(b"'\\''");
+        } else {
+            q.push(c);
+        }
+    }
+    q.push(b'\'');
+    q
+}
+
+/// Whether bash would show `v` in `$'...'` form: it has control
+/// characters.
+fn needs_ansi_c(v: &[u8]) -> bool {
+    v.iter().any(|&c| c < 0x20 || c == 0x7f)
+}
+
+/// `$'...'` quoting, as bash's `ansic_quote`.
+pub fn ansi_c_quote(v: &[u8]) -> Vec<u8> {
+    let mut q = b"$'".to_vec();
+    for &c in v {
+        match c {
+            7 => q.extend_from_slice(b"\\a"),
+            8 => q.extend_from_slice(b"\\b"),
+            9 => q.extend_from_slice(b"\\t"),
+            10 => q.extend_from_slice(b"\\n"),
+            11 => q.extend_from_slice(b"\\v"),
+            12 => q.extend_from_slice(b"\\f"),
+            13 => q.extend_from_slice(b"\\r"),
+            27 => q.extend_from_slice(b"\\E"),
+            b'\\' => q.extend_from_slice(b"\\\\"),
+            b'\'' => q.extend_from_slice(b"\\'"),
+            c if c < 0x20 || c == 0x7f => q.extend_from_slice(format!("\\{c:03o}").as_bytes()),
+            c => q.push(c),
+        }
+    }
+    q.push(b'\'');
+    q
+}
+
+/// A value as `${v@Q}` shows it.
+pub fn quote_q(v: &[u8]) -> Vec<u8> {
+    if needs_ansi_c(v) {
+        ansi_c_quote(v)
+    } else {
+        single_quote(v)
+    }
+}
+
+/// A value as `declare -p` shows it: `"..."`, or `$'...'`.
+pub fn quote_dq(v: &[u8]) -> Vec<u8> {
+    if needs_ansi_c(v) {
+        return ansi_c_quote(v);
+    }
+    let mut q = vec![b'"'];
+    for &c in v {
+        if matches!(c, b'"' | b'\\' | b'$' | b'`') {
+            q.push(b'\\');
+        }
+        q.push(c);
+    }
+    q.push(b'"');
+    q
+}
+
+/// An associative array key as `declare -p` shows it.
+pub fn quote_key(k: &[u8]) -> Vec<u8> {
+    if !k.is_empty()
+        && k.iter()
+            .all(|&c| c >= 0x80 || c.is_ascii_alphanumeric() || b"_-.,:+@%/^!".contains(&c))
+    {
+        k.to_vec()
+    } else {
+        quote_dq(k)
+    }
+}
+
+/// The `([k]="v" ...)` text of an array, as `declare -p` shows it.
+pub fn array_literal(v: &Value) -> Vec<u8> {
+    let mut out = b"(".to_vec();
+    match v {
+        Value::Indexed(m) => {
+            for (i, (k, val)) in m.iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(format!("[{k}]=").as_bytes());
+                out.extend_from_slice(&quote_dq(val));
+            }
+        }
+        Value::Assoc(a) => {
+            for (k, val) in a.iter() {
+                out.push(b'[');
+                out.extend_from_slice(&quote_key(k));
+                out.extend_from_slice(b"]=");
+                out.extend_from_slice(&quote_dq(val));
+                out.push(b' ');
+            }
+        }
+        Value::Str(s) => {
+            out.extend_from_slice(b"[0]=");
+            out.extend_from_slice(&quote_dq(s));
+        }
+    }
+    out.push(b')');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_random_sequence() {
+        // RANDOM=42; echo $RANDOM $RANDOM $RANDOM (bash 5.1+)
+        let mut seed = 42;
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            seed = intrand32(seed);
+            got.push(((seed >> 16) ^ (seed & 65535)) & 0x7fff);
+        }
+        assert_eq!(got, [17772, 26794, 1435]);
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote_q(b"it's"), b"'it'\\''s'");
+        assert_eq!(quote_q(b"a\nb"), b"$'a\\nb'");
+        assert_eq!(quote_dq(b"a\"$`\\"), b"\"a\\\"\\$\\`\\\\\"");
+        assert_eq!(quote_key(b"x y"), b"\"x y\"");
+    }
+}

@@ -1,0 +1,855 @@
+//! Builtins about variables: `declare`/`typeset`, `local`, `export`,
+//! `readonly`, `unset`, `let`, `mapfile`/`readarray`.
+
+use crate::params::{array_literal, quote_dq, single_quote};
+use crate::parser::is_name;
+use crate::shell::{Exec, Flow, Shell, lossy};
+use crate::sys;
+use crate::vars::{Assoc, Value, Var, split_subscript};
+
+fn out(s: &[u8]) -> i32 {
+    match sys::write_all(1, s) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// Which builtin `declare_impl` runs as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Declare,
+    Local,
+    Export,
+    Readonly,
+}
+
+impl Mode {
+    fn name(self, argv0: &[u8]) -> String {
+        match self {
+            Mode::Declare => lossy(argv0).into_owned(),
+            Mode::Local => "local".into(),
+            Mode::Export => "export".into(),
+            Mode::Readonly => "readonly".into(),
+        }
+    }
+}
+
+/// Attribute changes asked for with `-x`/`+x`...
+#[derive(Default, Clone, Copy)]
+struct Attrs {
+    indexed: bool,
+    assoc: bool,
+    integer: Option<bool>,
+    lower: Option<bool>,
+    upper: Option<bool>,
+    nameref: Option<bool>,
+    readonly: Option<bool>,
+    exported: Option<bool>,
+    trace: Option<bool>,
+}
+
+impl Attrs {
+    /// Whether `v` has every attribute asked for (`declare -p -x`).
+    fn filter(&self, v: &Var) -> bool {
+        (!self.indexed || v.is_indexed())
+            && (!self.assoc || v.is_assoc())
+            && (self.integer != Some(true) || v.integer)
+            && (self.lower != Some(true) || v.lower)
+            && (self.upper != Some(true) || v.upper)
+            && (self.nameref != Some(true) || v.nameref)
+            && (self.readonly != Some(true) || v.readonly)
+            && (self.exported != Some(true) || v.exported)
+            && (self.trace != Some(true) || v.trace)
+    }
+
+    fn any(&self) -> bool {
+        self.indexed
+            || self.assoc
+            || self.integer.is_some()
+            || self.lower.is_some()
+            || self.upper.is_some()
+            || self.nameref.is_some()
+            || self.readonly.is_some()
+            || self.exported.is_some()
+            || self.trace.is_some()
+    }
+}
+
+/// `declare` / `typeset`.
+pub fn declare(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    declare_impl(sh, a, Mode::Declare)
+}
+
+/// `local`.
+pub fn local(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    if sh.func_depth == 0 {
+        sh.error("local: can only be used in a function");
+        return Ok(1);
+    }
+    declare_impl(sh, a, Mode::Local)
+}
+
+/// `export`.
+pub fn export(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    declare_impl(sh, a, Mode::Export)
+}
+
+/// `readonly`.
+pub fn readonly(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    declare_impl(sh, a, Mode::Readonly)
+}
+
+/// The `declare -p` line of a variable (without the newline).
+pub fn declare_line(sh: &Shell, name: &[u8], var: &Var) -> Vec<u8> {
+    let mut flags = var.flags();
+    let value = if var.dynamic {
+        sh.with_value(name, |v| v.cloned())
+    } else {
+        var.value.clone()
+    };
+    if var.dynamic {
+        let arr = matches!(value, Some(Value::Indexed(_)))
+            || matches!(
+                name,
+                b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO" | b"PIPESTATUS"
+            );
+        if arr && !flags.contains('a') {
+            flags.insert(0, 'a');
+        }
+    }
+    if flags.is_empty() {
+        flags.push('-');
+    }
+    let mut line = format!("declare -{flags} ").into_bytes();
+    line.extend_from_slice(name);
+    match &value {
+        None => {}
+        Some(Value::Str(s)) => {
+            line.push(b'=');
+            line.extend_from_slice(&quote_dq(s));
+        }
+        Some(v) => {
+            line.push(b'=');
+            line.extend_from_slice(&array_literal(v));
+        }
+    }
+    line
+}
+
+/// A value as `set` shows it: bare when safe, else quoted.
+fn set_quote(v: &[u8]) -> Vec<u8> {
+    if v.iter().any(|&c| c < 0x20 || c == 0x7f) {
+        return crate::params::ansi_c_quote(v);
+    }
+    let safe = !v.is_empty()
+        && v.iter()
+            .all(|&c| c >= 0x80 || c.is_ascii_alphanumeric() || b"_-./:,+@%=".contains(&c));
+    if safe { v.to_vec() } else { single_quote(v) }
+}
+
+/// The `name=value` line `set` and `declare` (no arguments) print, if the
+/// variable has a value.
+pub fn set_line(sh: &Shell, name: &[u8], var: &Var) -> Option<Vec<u8>> {
+    let value = if var.dynamic {
+        sh.with_value(name, |v| v.cloned())
+    } else {
+        var.value.clone()
+    }?;
+    let mut line = name.to_vec();
+    line.push(b'=');
+    match &value {
+        Value::Str(s) => line.extend_from_slice(&set_quote(s)),
+        v => line.extend_from_slice(&array_literal(v)),
+    }
+    Some(line)
+}
+
+/// Every variable, sorted by name.
+fn sorted_vars(sh: &Shell) -> Vec<(Vec<u8>, Var)> {
+    let mut list: Vec<_> = sh
+        .vars
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    list
+}
+
+/// `set` with no arguments: every variable.
+pub fn print_set(sh: &Shell) -> i32 {
+    let mut buf = Vec::new();
+    for (k, v) in sorted_vars(sh) {
+        if let Some(l) = set_line(sh, &k, &v) {
+            buf.extend_from_slice(&l);
+            buf.push(b'\n');
+        }
+    }
+    out(&buf)
+}
+
+/// Function names, sorted.
+fn func_names(sh: &Shell) -> Vec<Vec<u8>> {
+    let mut names: Vec<_> = sh.funcs.keys().cloned().collect();
+    names.sort();
+    names
+}
+
+/// Splits the text of `name=(...)` into its elements: quote removal,
+/// no expansion. Each element: key, value, `[k]+=`.
+fn parse_compound(text: &[u8]) -> Vec<crate::params::ArrayElem> {
+    let inner = &text[1..text.len().saturating_sub(1).max(1)];
+    let mut items = Vec::new();
+    let mut i = 0;
+    while i < inner.len() {
+        while i < inner.len() && inner[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= inner.len() {
+            break;
+        }
+        // One word, with its quotes removed, remembering where an
+        // unquoted `]=` is.
+        let mut word = Vec::new();
+        let mut key_end: Option<(usize, bool)> = None;
+        let starts_bracket = inner[i] == b'[';
+        let mut depth = 0;
+        while i < inner.len() && !inner[i].is_ascii_whitespace() {
+            match inner[i] {
+                b'\'' => {
+                    i += 1;
+                    while i < inner.len() && inner[i] != b'\'' {
+                        word.push(inner[i]);
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                b'"' => {
+                    i += 1;
+                    while i < inner.len() && inner[i] != b'"' {
+                        if inner[i] == b'\\'
+                            && i + 1 < inner.len()
+                            && matches!(inner[i + 1], b'"' | b'\\' | b'$' | b'`')
+                        {
+                            i += 1;
+                        }
+                        word.push(inner[i]);
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                b'\\' if i + 1 < inner.len() => {
+                    word.push(inner[i + 1]);
+                    i += 2;
+                }
+                c => {
+                    if starts_bracket && key_end.is_none() {
+                        if c == b'[' {
+                            depth += 1;
+                        } else if c == b']' {
+                            depth -= 1;
+                            if depth == 0 {
+                                if inner.get(i + 1) == Some(&b'=') {
+                                    key_end = Some((word.len(), false));
+                                } else if inner[i + 1..].starts_with(b"+=") {
+                                    key_end = Some((word.len(), true));
+                                }
+                            }
+                        }
+                    }
+                    word.push(c);
+                    i += 1;
+                }
+            }
+        }
+        match key_end {
+            Some((end, append)) => {
+                let key = word[1..end].to_vec();
+                let skip = end + if append { 3 } else { 2 };
+                items.push((Some(key), word[skip.min(word.len())..].to_vec(), append));
+            }
+            None => items.push((None, word, false)),
+        }
+    }
+    items
+}
+
+fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
+    let bname = mode.name(&a[0]);
+    let mut attrs = Attrs::default();
+    match mode {
+        Mode::Export => attrs.exported = Some(true),
+        Mode::Readonly => attrs.readonly = Some(true),
+        _ => {}
+    }
+    let mut print = false;
+    let mut funcs = false;
+    let mut func_names_only = false;
+    let mut global = false;
+    let mut i = 1;
+    while let Some(arg) = a.get(i) {
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if mode == Mode::Local && arg == b"-" {
+            // `local -`: saving the shell options is not supported; the
+            // options stay as they are.
+            i += 1;
+            continue;
+        }
+        if arg.len() < 2 || !(arg[0] == b'-' || arg[0] == b'+') {
+            break;
+        }
+        let on = arg[0] == b'-';
+        for &c in &arg[1..] {
+            match (mode, c) {
+                (_, b'p') => print = true,
+                (Mode::Export, b'n') => attrs.exported = Some(!on),
+                (_, b'f') => funcs = true,
+                (Mode::Declare | Mode::Local, b'F') => {
+                    funcs = true;
+                    func_names_only = true;
+                }
+                (Mode::Declare, b'g') => global = true,
+                (_, b'a') => attrs.indexed = true,
+                (_, b'A') => attrs.assoc = true,
+                (Mode::Declare | Mode::Local, b'i') => attrs.integer = Some(on),
+                (Mode::Declare | Mode::Local, b'l') => {
+                    attrs.lower = Some(on);
+                    if on {
+                        attrs.upper = Some(false);
+                    }
+                }
+                (Mode::Declare | Mode::Local, b'u') => {
+                    attrs.upper = Some(on);
+                    if on {
+                        attrs.lower = Some(false);
+                    }
+                }
+                (Mode::Declare | Mode::Local, b'n') => attrs.nameref = Some(on),
+                (Mode::Declare | Mode::Local, b'r') => attrs.readonly = Some(on),
+                (Mode::Declare | Mode::Local, b'x') => attrs.exported = Some(on),
+                (Mode::Declare | Mode::Local, b't') => attrs.trace = Some(on),
+                (Mode::Declare | Mode::Local, b'I') => {}
+                _ => {
+                    sh.error(format!("{bname}: -{}: invalid option", c as char));
+                    return Ok(2);
+                }
+            }
+        }
+        i += 1;
+    }
+    let args = &a[i..];
+    let compound = std::mem::take(&mut sh.specials.compound_args);
+
+    if funcs {
+        return Ok(print_funcs(sh, args, func_names_only));
+    }
+
+    if args.is_empty() {
+        let mut buf = Vec::new();
+        let listing = print || attrs.any();
+        if mode == Mode::Local {
+            return Ok(0);
+        }
+        for (k, v) in sorted_vars(sh) {
+            if listing {
+                if !attrs.filter(&v) {
+                    continue;
+                }
+                buf.extend_from_slice(&declare_line(sh, &k, &v));
+                buf.push(b'\n');
+            } else if let Some(l) = set_line(sh, &k, &v) {
+                buf.extend_from_slice(&l);
+                buf.push(b'\n');
+            }
+        }
+        if !listing {
+            for f in func_names(sh) {
+                buf.extend_from_slice(&f);
+                buf.extend_from_slice(b" ()\n");
+            }
+        }
+        return Ok(out(&buf));
+    }
+
+    if print {
+        let mut status = 0;
+        let mut buf = Vec::new();
+        for name in args {
+            match sh.vars.var(name) {
+                Some(v) => {
+                    let v = v.clone();
+                    buf.extend_from_slice(&declare_line(sh, name, &v));
+                    buf.push(b'\n');
+                }
+                None => {
+                    sh.error(format!("{bname}: {}: not found", lossy(name)));
+                    status = 1;
+                }
+            }
+        }
+        out(&buf);
+        return Ok(status);
+    }
+
+    let mut status = 0;
+    for arg in args {
+        match declare_one(sh, arg, &attrs, mode, global, &compound, &bname) {
+            Ok(()) => {}
+            Err(Flow::Error(n)) => status = n,
+            Err(f) => return Err(f),
+        }
+    }
+    Ok(status)
+}
+
+fn print_funcs(sh: &Shell, args: &[Vec<u8>], names_only: bool) -> i32 {
+    let mut buf = Vec::new();
+    let mut status = 0;
+    let list: Vec<Vec<u8>> = if args.is_empty() {
+        func_names(sh)
+    } else {
+        args.to_vec()
+    };
+    for name in list {
+        let Some(body) = sh.funcs.get(&name) else {
+            status = 1;
+            continue;
+        };
+        if !names_only {
+            buf.extend_from_slice(crate::print::function(&name, body).as_bytes());
+            continue;
+        }
+        if args.is_empty() {
+            buf.extend_from_slice(b"declare -f ");
+        }
+        buf.extend_from_slice(&name);
+        buf.push(b'\n');
+    }
+    out(&buf);
+    status
+}
+
+/// One argument of `declare`: `name`, `name=value`, `name[sub]=value`,
+/// `name+=value`, `name=(...)`.
+fn declare_one(
+    sh: &mut Shell,
+    arg: &[u8],
+    attrs: &Attrs,
+    mode: Mode,
+    global: bool,
+    compound: &[Vec<u8>],
+    bname: &str,
+) -> Result<(), Flow> {
+    let (lhs, value) = match arg.iter().position(|&b| b == b'=') {
+        Some(i) => (&arg[..i], Some(&arg[i + 1..])),
+        None => (arg, None),
+    };
+    let (lhs, append) = match lhs.strip_suffix(b"+") {
+        Some(l) if value.is_some() => (l, true),
+        _ => (lhs, false),
+    };
+    let (name, sub) = match split_subscript(lhs) {
+        Some((n, s)) => (n, Some(s)),
+        None => (lhs, None),
+    };
+    if !is_name(name) {
+        sh.error(format!("{bname}: `{}': not a valid identifier", lossy(arg)));
+        return Err(Flow::Error(1));
+    }
+    let in_func = sh.func_depth > 0;
+    let make_local = match mode {
+        Mode::Local => true,
+        Mode::Declare => in_func && !global,
+        _ => false,
+    };
+    if make_local && !sh.vars.is_local(name) {
+        sh.vars.make_local(name);
+    }
+    if global && in_func && sh.vars.is_shadowed(name) {
+        // `declare -g` under a local of the same name: set the global
+        // directly (as a string; attributes beyond -x/-r apply later).
+        sh.vars.with_global(name, |slot| {
+            let v = slot.get_or_insert_default();
+            if let Some(val) = value {
+                v.value = Some(Value::Str(val.to_vec()));
+            }
+            if attrs.exported == Some(true) {
+                v.exported = true;
+            }
+            if attrs.readonly == Some(true) {
+                v.readonly = true;
+            }
+        });
+        return Ok(());
+    }
+
+    // The variable the attributes apply to: a nameref's own variable
+    // with -n, its target otherwise.
+    let target = if attrs.nameref.is_some() {
+        name.to_vec()
+    } else {
+        sh.vars.resolve(name).to_vec()
+    };
+    let target = split_subscript(&target).map_or(target.clone(), |(b, _)| b.to_vec());
+    {
+        let readonly = sh.vars.var(&target).is_some_and(|v| v.readonly);
+        if readonly && (value.is_some() || attrs.readonly == Some(false)) {
+            sh.error(format!("{bname}: {}: readonly variable", lossy(&target)));
+            return Err(Flow::Error(1));
+        }
+    }
+
+    // Attributes that shape the value go first, so that `declare -i
+    // x=1+1` stores 2.
+    {
+        let v = sh.vars.entry(&target);
+        if attrs.assoc && !v.is_assoc() {
+            if v.is_indexed() && v.value.as_ref().is_some_and(|x| !x.is_empty()) {
+                sh.error(format!(
+                    "{bname}: {}: cannot convert indexed to associative array",
+                    lossy(&target)
+                ));
+                return Err(Flow::Error(1));
+            }
+            v.value = Some(Value::Assoc(Assoc::default()));
+        } else if attrs.indexed && !v.is_indexed() {
+            if v.is_assoc() {
+                sh.error(format!(
+                    "{bname}: {}: cannot convert associative to indexed array",
+                    lossy(&target)
+                ));
+                return Err(Flow::Error(1));
+            }
+            let mut m = std::collections::BTreeMap::new();
+            if let Some(Value::Str(s)) = v.value.take() {
+                m.insert(0, s);
+            }
+            v.value = Some(Value::Indexed(m));
+        }
+        if let Some(on) = attrs.integer {
+            v.integer = on;
+        }
+        if let Some(on) = attrs.lower {
+            v.lower = on;
+        }
+        if let Some(on) = attrs.upper {
+            v.upper = on;
+        }
+        if let Some(on) = attrs.trace {
+            v.trace = on;
+        }
+        if let Some(on) = attrs.exported {
+            v.exported = on;
+        }
+    }
+
+    if let Some(on) = attrs.nameref {
+        if on {
+            if let Some(val) = value
+                && !(is_name(val) || split_subscript(val).is_some_and(|(b, _)| is_name(b)))
+            {
+                sh.error(format!(
+                    "{bname}: `{}': invalid variable name for name reference",
+                    lossy(val)
+                ));
+                return Err(Flow::Error(1));
+            }
+            let v = sh.vars.entry(name);
+            v.nameref = true;
+            if let Some(val) = value {
+                v.value = Some(Value::Str(val.to_vec()));
+            }
+        } else {
+            sh.vars.entry(name).nameref = false;
+        }
+    } else if let Some(val) = value {
+        let is_compound = val.first() == Some(&b'(')
+            && val.last() == Some(&b')')
+            && sub.is_none()
+            && (attrs.indexed || attrs.assoc || compound.iter().any(|c| c == arg));
+        if is_compound {
+            sh.assign_array(name, parse_compound(val), append)?;
+        } else if let Some(sub) = sub {
+            sh.assign_element(name, sub, val.to_vec(), append)?;
+        } else {
+            sh.assign_scalar(name, val.to_vec(), append)?;
+        }
+    }
+
+    if attrs.readonly == Some(true) {
+        sh.vars.entry(&target).readonly = true;
+    }
+    if target == b"PATH" {
+        sh.resolver.clear();
+    }
+    Ok(())
+}
+
+/// `unset [-fvn] name...`
+pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let mut funcs = false;
+    let mut vars_only = false;
+    let mut nameref = false;
+    let mut i = 1;
+    while let Some(arg) = a.get(i) {
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        for &c in &arg[1..] {
+            match c {
+                b'f' => funcs = true,
+                b'v' => vars_only = true,
+                b'n' => nameref = true,
+                _ => {
+                    sh.error(format!("unset: -{}: invalid option", c as char));
+                    return Ok(2);
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut status = 0;
+    for name in &a[i..] {
+        if funcs && !vars_only {
+            sh.funcs.remove(name.as_slice());
+            continue;
+        }
+        let base = split_subscript(name).map_or(name.as_slice(), |(b, _)| b);
+        if !is_name(base) {
+            sh.error(format!("unset: `{}': not a valid identifier", lossy(name)));
+            status = 1;
+            continue;
+        }
+        if nameref && sh.vars.var(name).is_some_and(|v| v.nameref) {
+            if sh.vars.unset_raw(name).is_err() {
+                sh.error(format!(
+                    "unset: {}: cannot unset: readonly variable",
+                    lossy(name)
+                ));
+                status = 1;
+            }
+            continue;
+        }
+        if !vars_only
+            && base == name.as_slice()
+            && !sh.vars.exists(name)
+            && sh.funcs.remove(name.as_slice()).is_some()
+        {
+            continue;
+        }
+        match sh.unset_var(name) {
+            Ok(()) => {}
+            Err(Flow::Error(n)) => status = n,
+            Err(f) => return Err(f),
+        }
+    }
+    Ok(status)
+}
+
+/// `let expr...`
+pub fn let_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    if a.len() < 2 {
+        sh.error("let: expression expected");
+        return Ok(1);
+    }
+    let mut last = 0;
+    for e in &a[1..] {
+        match sh.arith(e) {
+            Ok(v) => last = v,
+            Err(msg) => {
+                sh.error(format!("let: {}: {msg}", lossy(e)));
+                return Ok(1);
+            }
+        }
+    }
+    Ok((last == 0) as i32)
+}
+
+/// `mapfile` / `readarray`.
+pub fn mapfile(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let bname = lossy(&a[0]).into_owned();
+    let mut delim = b'\n';
+    let mut count: Option<usize> = None;
+    let mut origin: Option<i64> = None;
+    let mut skip = 0usize;
+    let mut strip = false;
+    let mut fd = 0;
+    let mut callback: Option<Vec<u8>> = None;
+    let mut quantum = 5000usize;
+    let mut i = 1;
+    let num = |sh: &Shell, s: Option<&Vec<u8>>, what: &str| -> Result<i64, i32> {
+        s.and_then(|s| std::str::from_utf8(s).ok()?.trim().parse().ok())
+            .ok_or_else(|| {
+                sh.error(format!(
+                    "{bname}: {}: invalid {what}",
+                    s.map_or("".into(), |s| lossy(s))
+                ));
+                1
+            })
+    };
+    while let Some(arg) = a.get(i) {
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        let opt = arg[1];
+        // The option's argument: the rest of this word, or the next one.
+        let val = if arg.len() > 2 {
+            Some(arg[2..].to_vec())
+        } else if matches!(opt, b'd' | b'n' | b'O' | b's' | b'u' | b'C' | b'c') {
+            i += 1;
+            a.get(i).cloned()
+        } else {
+            None
+        };
+        match opt {
+            b't' => strip = true,
+            b'd' => delim = val.as_ref().and_then(|v| v.first().copied()).unwrap_or(0),
+            b'n' => match num(sh, val.as_ref(), "line count") {
+                Ok(n) if n >= 0 => count = (n > 0).then_some(n as usize),
+                Ok(_) | Err(_) => return Ok(1),
+            },
+            b'O' => match num(sh, val.as_ref(), "array origin") {
+                Ok(n) if n >= 0 => origin = Some(n),
+                Ok(_) | Err(_) => return Ok(1),
+            },
+            b's' => match num(sh, val.as_ref(), "line count") {
+                Ok(n) if n >= 0 => skip = n as usize,
+                Ok(_) | Err(_) => return Ok(1),
+            },
+            b'u' => match num(sh, val.as_ref(), "file descriptor specification") {
+                Ok(n) if n >= 0 => fd = n as i32,
+                Ok(_) | Err(_) => return Ok(1),
+            },
+            b'C' => callback = val,
+            b'c' => match num(sh, val.as_ref(), "callback quantum") {
+                Ok(n) if n > 0 => quantum = n as usize,
+                Ok(_) | Err(_) => return Ok(1),
+            },
+            _ => {
+                sh.error(format!("{bname}: -{}: invalid option", opt as char));
+                return Ok(2);
+            }
+        }
+        i += 1;
+    }
+    let name = a.get(i).cloned().unwrap_or_else(|| b"MAPFILE".to_vec());
+    if !is_name(&name) {
+        sh.error(format!(
+            "{bname}: `{}': not a valid identifier",
+            lossy(&name)
+        ));
+        return Ok(1);
+    }
+    if !sys::is_open(fd) {
+        sh.error(format!(
+            "{bname}: {fd}: invalid file descriptor: Bad file descriptor"
+        ));
+        return Ok(1);
+    }
+    if sh.vars.var(&name).is_some_and(|v| v.readonly) {
+        sh.error(format!("{bname}: {}: readonly variable", lossy(&name)));
+        return Ok(1);
+    }
+    let mut index = match origin {
+        Some(o) => o,
+        None => {
+            if sh.is_assoc(&name) {
+                sh.error(format!("{bname}: {}: not an indexed array", lossy(&name)));
+                return Ok(1);
+            }
+            sh.set_array_var(&name, Vec::new())?;
+            0
+        }
+    };
+    if origin.is_some() && !sh.is_array(&name) {
+        let cur = sh.var_scalar(&name);
+        sh.set_array_var(&name, cur.into_iter().collect())?;
+    }
+    // Byte at a time when a count is given, so that what follows stays
+    // in the input; in blocks otherwise.
+    let mut pending: Vec<u8> = Vec::new();
+    let mut eof = false;
+    let mut taken = 0usize;
+    let mut seen = 0usize;
+    loop {
+        if count.is_some_and(|c| taken >= c) {
+            break;
+        }
+        // Find a whole line in what was read.
+        let line = match pending.iter().position(|&b| b == delim) {
+            Some(p) => {
+                let rest = pending.split_off(p + 1);
+                std::mem::replace(&mut pending, rest)
+            }
+            None if eof => {
+                if pending.is_empty() {
+                    break;
+                }
+                std::mem::take(&mut pending)
+            }
+            None => {
+                let mut buf = [0u8; 4096];
+                let want = if count.is_some() { 1 } else { buf.len() };
+                match sys::read(fd, &mut buf[..want]) {
+                    Ok(0) | Err(_) => eof = true,
+                    Ok(n) => pending.extend_from_slice(&buf[..n]),
+                }
+                continue;
+            }
+        };
+        seen += 1;
+        if seen <= skip {
+            continue;
+        }
+        let mut line = line;
+        if strip && line.last() == Some(&delim) {
+            line.pop();
+        }
+        if let Some(cb) = &callback
+            && taken % quantum == quantum - 1
+        {
+            let mut cmd = cb.clone();
+            cmd.push(b' ');
+            cmd.extend_from_slice(index.to_string().as_bytes());
+            cmd.push(b' ');
+            cmd.extend_from_slice(&single_quote(&line));
+            sh.run_source(&cmd)?;
+        }
+        if let Err(f) = sh.assign_element(&name, index.to_string().as_bytes(), line, false) {
+            return crate::shell::flow_status(f);
+        }
+        index += 1;
+        taken += 1;
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compound_text() {
+        let items = parse_compound(b"(a 'b c' [k]=\"v w\" [x]+=y \\])");
+        assert_eq!(
+            items,
+            vec![
+                (None, b"a".to_vec(), false),
+                (None, b"b c".to_vec(), false),
+                (Some(b"k".to_vec()), b"v w".to_vec(), false),
+                (Some(b"x".to_vec()), b"y".to_vec(), true),
+                (None, b"]".to_vec(), false),
+            ]
+        );
+    }
+}

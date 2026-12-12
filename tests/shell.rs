@@ -206,7 +206,7 @@ fn builtins() {
     );
     assert_eq!(
         out("export E=1; sh_env() { :; }; type sh_env cd :"),
-        "sh_env is a function\ncd is a shell builtin\n: is a special shell builtin\n"
+        "sh_env is a function\nsh_env () \n{ \n    :\n}\ncd is a shell builtin\n: is a special shell builtin\n"
     );
     assert_eq!(out("set -- a b c; shift 2; echo $@"), "c\n");
     assert_eq!(out("eval 'x=5; echo $x'"), "5\n");

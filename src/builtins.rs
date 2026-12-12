@@ -22,13 +22,13 @@ pub fn special(name: &[u8]) -> Option<Builtin> {
         b"continue" => continue_,
         b"eval" => eval,
         b"exit" => exit,
-        b"export" => export,
-        b"readonly" => readonly,
+        b"export" => crate::builtins_vars::export,
+        b"readonly" => crate::builtins_vars::readonly,
         b"return" => return_,
         b"set" => set,
         b"shift" => shift,
         b"trap" => crate::trap::trap,
-        b"unset" => unset,
+        b"unset" => crate::builtins_vars::unset,
         _ => return None,
     })
 }
@@ -47,7 +47,10 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
         b"type" => type_,
         b"hash" => hash,
         b"read" => read,
-        b"local" => local,
+        b"local" => crate::builtins_vars::local,
+        b"declare" | b"typeset" => crate::builtins_vars::declare,
+        b"let" => crate::builtins_vars::let_,
+        b"mapfile" | b"readarray" => crate::builtins_vars::mapfile,
         b"wait" => crate::builtins_jobs::wait,
         b"jobs" => crate::builtins_jobs::jobs,
         b"fg" => crate::builtins_jobs::fg,
@@ -73,12 +76,58 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
 
 /// Names of every builtin, for `type` and completion.
 pub const NAMES: &[&str] = &[
-    ":", ".", "[", "break", "builtin", "cd", "command", "continue", "echo", "eval", "exec", "exit",
-    "export", "false", "hash", "local", "printf", "pwd", "read", "readonly", "return", "set",
-    "shift", "shopt", "source", "test", "trap", "true", "type", "umask", "unset", "wait", "jobs",
-    "fg", "bg", "disown", "suspend", "kill", "ulimit", "times",
+    ":",
+    ".",
+    "[",
+    "break",
+    "builtin",
+    "cd",
+    "command",
+    "continue",
+    "echo",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "false",
+    "hash",
+    "local",
+    "printf",
+    "pwd",
+    "read",
+    "readonly",
+    "return",
+    "set",
+    "shift",
+    "shopt",
+    "source",
+    "test",
+    "trap",
+    "true",
+    "type",
+    "umask",
+    "unset",
+    "wait",
+    "jobs",
+    "fg",
+    "bg",
+    "disown",
+    "suspend",
+    "kill",
+    "ulimit",
+    "times",
     // Interactive use (builtins_interactive.rs).
-    "compgen", "complete", "compopt", "fc", "history",
+    "compgen",
+    "complete",
+    "compopt",
+    "fc",
+    "history",
+    // Variables (builtins_vars.rs).
+    "declare",
+    "let",
+    "mapfile",
+    "readarray",
+    "typeset",
 ];
 
 fn out(s: &[u8]) -> i32 {
@@ -193,155 +242,6 @@ fn shift(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     Ok(0)
 }
 
-/// Splits `NAME=value` into its parts.
-fn split_assign(arg: &[u8]) -> (&[u8], Option<&[u8]>) {
-    match arg.iter().position(|&b| b == b'=') {
-        Some(i) => (&arg[..i], Some(&arg[i + 1..])),
-        None => (arg, None),
-    }
-}
-
-fn shell_quote(v: &[u8]) -> Vec<u8> {
-    let mut q = vec![b'\''];
-    for &c in v {
-        if c == b'\'' {
-            q.extend_from_slice(b"'\\''");
-        } else {
-            q.push(c);
-        }
-    }
-    q.push(b'\'');
-    q
-}
-
-fn print_vars(sh: &Shell, prefix: &str, filter: impl Fn(&crate::vars::Var) -> bool) -> i32 {
-    let mut list: Vec<_> = sh.vars.iter().filter(|(_, v)| filter(v)).collect();
-    list.sort_by(|a, b| a.0.cmp(b.0));
-    let mut buf = Vec::new();
-    for (k, v) in list {
-        buf.extend_from_slice(prefix.as_bytes());
-        buf.extend_from_slice(k);
-        if let Some(val) = &v.value {
-            buf.push(b'=');
-            buf.extend_from_slice(&shell_quote(val));
-        }
-        buf.push(b'\n');
-    }
-    out(&buf)
-}
-
-fn export(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let mut unexport = false;
-    let mut args = &a[1..];
-    while let Some(o) = args.first() {
-        match o.as_slice() {
-            b"-n" => unexport = true,
-            b"-p" => {}
-            b"--" => {
-                args = &args[1..];
-                break;
-            }
-            _ => break,
-        }
-        args = &args[1..];
-    }
-    if args.is_empty() {
-        return Ok(print_vars(sh, "export ", |v| v.exported));
-    }
-    let mut status = 0;
-    for arg in args {
-        let (name, value) = split_assign(arg);
-        if !is_name(name) {
-            sh.error(format!("export: `{}': not a valid identifier", lossy(arg)));
-            status = 1;
-            continue;
-        }
-        if let Some(v) = value
-            && sh.set_var(name, v).is_err()
-        {
-            status = 1;
-            continue;
-        }
-        sh.vars.export(name, !unexport);
-    }
-    Ok(status)
-}
-
-fn readonly(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let args: Vec<_> = a[1..].iter().filter(|x| x.as_slice() != b"-p").collect();
-    if args.is_empty() {
-        return Ok(print_vars(sh, "readonly ", |v| v.readonly));
-    }
-    let mut status = 0;
-    for arg in args {
-        let (name, value) = split_assign(arg);
-        if !is_name(name) {
-            sh.error(format!(
-                "readonly: `{}': not a valid identifier",
-                lossy(arg)
-            ));
-            status = 1;
-            continue;
-        }
-        if let Some(v) = value
-            && sh.set_var(name, v).is_err()
-        {
-            status = 1;
-            continue;
-        }
-        sh.vars.set_readonly(name);
-    }
-    Ok(status)
-}
-
-fn local(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    if sh.func_depth == 0 {
-        sh.error("local: can only be used in a function");
-        return Ok(1);
-    }
-    let mut status = 0;
-    for arg in &a[1..] {
-        let (name, value) = split_assign(arg);
-        if !is_name(name) {
-            sh.error(format!("local: `{}': not a valid identifier", lossy(arg)));
-            status = 1;
-            continue;
-        }
-        sh.vars.make_local(name);
-        if let Some(v) = value
-            && sh.set_var(name, v).is_err()
-        {
-            status = 1;
-        }
-    }
-    Ok(status)
-}
-
-fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let mut funcs = false;
-    let mut status = 0;
-    for arg in &a[1..] {
-        match arg.as_slice() {
-            b"-f" => funcs = true,
-            b"-v" => funcs = false,
-            name => {
-                if funcs {
-                    sh.funcs.remove(name);
-                } else if sh.vars.unset(name).is_err() {
-                    sh.error(format!(
-                        "unset: {}: cannot unset: readonly variable",
-                        lossy(name)
-                    ));
-                    status = 1;
-                } else if name == b"PATH" {
-                    sh.resolver.clear();
-                }
-            }
-        }
-    }
-    Ok(status)
-}
-
 fn set_option(sh: &mut Shell, c: u8, on: bool) -> bool {
     let o = &mut sh.opts;
     match c {
@@ -383,16 +283,7 @@ fn set_long_option(sh: &mut Shell, name: &[u8], on: bool) -> bool {
 
 fn set(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if a.len() == 1 {
-        let mut list: Vec<_> = sh.vars.iter().filter(|(_, v)| v.value.is_some()).collect();
-        list.sort_by(|x, y| x.0.cmp(y.0));
-        let mut buf = Vec::new();
-        for (k, v) in list {
-            buf.extend_from_slice(k);
-            buf.push(b'=');
-            buf.extend_from_slice(&shell_quote(v.value.as_deref().unwrap_or_default()));
-            buf.push(b'\n');
-        }
-        return Ok(out(&buf));
+        return Ok(crate::builtins_vars::print_set(sh));
     }
     let mut i = 1;
     while i < a.len() {
@@ -839,7 +730,14 @@ fn type_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         let line = match classify(sh, name) {
             Some(Kind::Keyword) => format!("{n} is a shell keyword\n"),
             Some(Kind::Special) => format!("{n} is a special shell builtin\n"),
-            Some(Kind::Function) => format!("{n} is a function\n"),
+            Some(Kind::Function) => {
+                let body = sh.funcs.get(name.as_slice()).cloned();
+                let mut t = format!("{n} is a function\n");
+                if let Some(b) = body {
+                    t.push_str(&crate::print::function(name, &b));
+                }
+                t
+            }
             Some(Kind::Builtin) => format!("{n} is a shell builtin\n"),
             Some(Kind::File(f)) => format!("{n} is {}\n", lossy(&f)),
             Some(Kind::Applet) => format!("{n} is an azsh applet\n"),
@@ -893,10 +791,15 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut raw = false;
+    let mut array: Option<Vec<u8>> = None;
     let mut i = 1;
     while let Some(arg) = a.get(i) {
         match arg.as_slice() {
             b"-r" => raw = true,
+            b"-a" => {
+                i += 1;
+                array = a.get(i).cloned();
+            }
             b"-p" => {
                 i += 1;
                 if let Some(p) = a.get(i) {
@@ -961,6 +864,32 @@ fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     };
     let mut pos = 0;
     let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\n') && ifs.contains(&c);
+    if let Some(name) = array {
+        // `read -a`: every field is an element.
+        let mut fields = Vec::new();
+        loop {
+            while pos < line.len() && ws(line[pos]) {
+                pos += 1;
+            }
+            if pos >= line.len() {
+                break;
+            }
+            let start = pos;
+            while pos < line.len() && !is_sep(&line, pos) {
+                pos += 1;
+            }
+            fields.push(unmark(&line[start..pos]));
+            if pos < line.len() {
+                pos += 1;
+            }
+        }
+        if !is_name(&name) {
+            sh.error(format!("read: `{}': not a valid identifier", lossy(&name)));
+            return Ok(2);
+        }
+        sh.set_array_var(&name, fields)?;
+        return Ok(if got_eof { 1 } else { 0 });
+    }
     for (n, name) in names.iter().enumerate() {
         while pos < line.len() && ws(line[pos]) {
             pos += 1;
@@ -1061,6 +990,7 @@ fn run_external(sh: &mut Shell, argv: &[Vec<u8>]) -> Exec {
         assigns: Vec::new(),
         words,
         redirects: Vec::new(),
+        line: 0,
     });
     let funcs = std::mem::take(&mut sh.funcs);
     let r = sh.run_command(&cmd);

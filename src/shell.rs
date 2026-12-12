@@ -120,6 +120,8 @@ pub struct Shell {
     pub procsubs: Vec<(i32, u32)>,
     /// History, line editing and completion.
     pub edit: crate::edit::EditState,
+    /// State of the special variables (`$RANDOM`, `$LINENO`...).
+    pub specials: crate::params::Specials,
 }
 
 /// Bytes of a value, for messages.
@@ -162,7 +164,7 @@ impl Shell {
         let pid = sys::getpid();
         let _ = vars.set(b"PPID", oscall::process::parent_id().to_string());
         let resolver = Resolver::new(vars.get(b"HOME").map(<[u8]>::to_vec));
-        Shell {
+        let mut sh = Shell {
             vars,
             funcs: HashMap::new(),
             positional: Vec::new(),
@@ -190,7 +192,10 @@ impl Shell {
             rematch: Vec::new(),
             procsubs: Vec::new(),
             edit: crate::edit::EditState::default(),
-        }
+            specials: Default::default(),
+        };
+        sh.init_vars();
+        sh
     }
 
     /// Writes `azsh: msg` to standard error.
@@ -207,18 +212,6 @@ impl Shell {
         self.vars
             .get(b"IFS")
             .map_or_else(|| b" \t\n".to_vec(), <[u8]>::to_vec)
-    }
-
-    /// Sets a variable, reporting a read-only one.
-    pub fn set_var(&mut self, name: &[u8], value: impl Into<Vec<u8>>) -> Result<(), Flow> {
-        if self.vars.set(name, value).is_err() {
-            self.error(format!("{}: readonly variable", lossy(name)));
-            return Err(Flow::Error(1));
-        }
-        if name == b"PATH" {
-            self.resolver.clear();
-        }
-        Ok(())
     }
 
     // ---- running source text -------------------------------------------------
@@ -261,6 +254,8 @@ impl Shell {
     pub fn run_interactive(&mut self, fd: i32) -> i32 {
         let mut buf: Vec<u8> = Vec::new();
         let mut eof = false;
+        // The line `buf` starts on, for `$LINENO`.
+        let mut first_line = 1;
         loop {
             self.reap_jobs();
             if self.opts.interactive {
@@ -282,7 +277,7 @@ impl Shell {
                 }
                 break;
             }
-            let mut parser = Parser::new(&buf);
+            let mut parser = Parser::new(&buf).starting_at_line(first_line);
             let mut need_more = false;
             let consumed = loop {
                 let start = parser.offset();
@@ -313,10 +308,13 @@ impl Shell {
                     }
                 }
             };
-            buf.drain(..consumed.min(buf.len()));
-            if !need_more {
-                buf.clear();
-            }
+            let done = if need_more {
+                consumed.min(buf.len())
+            } else {
+                buf.len()
+            };
+            first_line += buf[..done].iter().filter(|&&b| b == b'\n').count();
+            buf.drain(..done);
             if eof {
                 break;
             }
@@ -849,6 +847,9 @@ impl Shell {
     /// Runs a simple command. `last`: in a subshell that ends after it,
     /// so an external command may replace the process.
     fn run_simple(&mut self, cmd: &SimpleCommand, last: bool) -> Exec {
+        if cmd.line > 0 {
+            self.specials.lineno = cmd.line;
+        }
         if self.traps.debug.is_some() {
             self.run_debug_trap(|| {
                 crate::print::command(&Command::Simple(cmd.clone())).into_bytes()
@@ -861,11 +862,33 @@ impl Shell {
         if argv.is_empty() {
             return self.run_assignments_only(cmd);
         }
+        // `$_`: the last argument of the previous command.
+        let underscore = argv.last().cloned();
+        let r = self.run_argv(cmd, argv, last);
+        if let Some(u) = underscore {
+            let _ = self.vars.set(b"_", u);
+        }
+        r
+    }
+
+    fn run_argv(&mut self, cmd: &SimpleCommand, argv: Vec<Vec<u8>>, last: bool) -> Exec {
         let mut assigns = Vec::with_capacity(cmd.assigns.len());
-        for (name, w) in &cmd.assigns {
-            match self.expand_assignment(w) {
-                Ok(v) => assigns.push((name.clone(), v)),
-                Err(f) => return flow_status(f),
+        for a in &cmd.assigns {
+            // Only `NAME=value` and `NAME+=value` are temporary.
+            if let (AssignValue::Scalar(w), None) = (&a.value, &a.index) {
+                match self.expand_assignment(w) {
+                    Ok(mut v) => {
+                        if a.append {
+                            let mut cur = self.var_scalar(&a.name).unwrap_or_default();
+                            cur.append(&mut v);
+                            v = cur;
+                        }
+                        assigns.push((a.name.clone(), v))
+                    }
+                    Err(f) => return flow_status(f),
+                }
+            } else if let Err(f) = self.run_assignment(a) {
+                return flow_status(f);
             }
         }
         if self.opts.xtrace {
@@ -966,16 +989,16 @@ impl Shell {
     fn run_assignments_only(&mut self, cmd: &SimpleCommand) -> Exec {
         // The status is that of the last command substitution, if any.
         self.status = 0;
-        for (name, w) in &cmd.assigns {
-            let v = match self.expand_assignment(w) {
+        for a in &cmd.assigns {
+            let shown = match self.run_assignment(a) {
                 Ok(v) => v,
                 Err(f) => return flow_status(f),
             };
             if self.opts.xtrace {
-                self.trace(&[(name.clone(), v.clone())], &[]);
-            }
-            if let Err(f) = self.set_var(name, v) {
-                return flow_status(f);
+                let mut line = self.vars.get(b"PS4").unwrap_or(b"+ ").to_vec();
+                line.extend_from_slice(&shown);
+                line.push(b'\n');
+                let _ = sys::write_all(2, &line);
             }
         }
         let status = self.status;
@@ -1159,14 +1182,10 @@ impl Shell {
 
     fn pop_temp_assigns(&mut self, saved: Vec<(Vec<u8>, Option<crate::vars::Var>)>) {
         for (k, old) in saved.into_iter().rev() {
-            let _ = self.vars.unset(&k);
-            if let Some(var) = old {
-                if let Some(v) = var.value {
-                    let _ = self.vars.set(&k, v);
-                }
-                self.vars.export(&k, var.exported);
-                if var.readonly {
-                    self.vars.set_readonly(&k);
+            match old {
+                Some(var) => *self.vars.entry(&k) = var,
+                None => {
+                    let _ = self.vars.unset_raw(&k);
                 }
             }
         }
@@ -1194,6 +1213,7 @@ impl Shell {
         let old_pos = std::mem::replace(&mut self.positional, argv[1..].to_vec());
         let old_loop = std::mem::take(&mut self.loop_depth);
         self.vars.push_scope();
+        self.push_frame(&argv[0]);
         self.func_depth += 1;
         let saved_traps = self.enter_function_traps();
         let r = match self.run_command(body) {
@@ -1209,6 +1229,7 @@ impl Shell {
         };
         self.restore_function_traps(saved_traps);
         self.func_depth -= 1;
+        self.pop_frame();
         self.vars.pop_scope();
         self.loop_depth = old_loop;
         self.positional = old_pos;
@@ -1228,6 +1249,8 @@ impl Shell {
             }
         };
         let old_pos = args.map(|a| std::mem::replace(&mut self.positional, a));
+        let old_source = std::mem::replace(&mut self.specials.source, path.to_vec());
+        let old_line = self.specials.lineno;
         self.source_depth += 1;
         let r = match self.run_source(&src) {
             Err(Flow::Return(n)) => Ok(n),
@@ -1241,6 +1264,8 @@ impl Shell {
             (r, _) => r,
         };
         self.source_depth -= 1;
+        self.specials.source = old_source;
+        self.specials.lineno = old_line;
         if let Some(p) = old_pos {
             self.positional = p;
         }
@@ -1277,7 +1302,7 @@ fn read_line(fd: i32, buf: &mut Vec<u8>) -> bool {
     }
 }
 
-fn quote_for_trace(s: &[u8]) -> Vec<u8> {
+pub(crate) fn quote_for_trace(s: &[u8]) -> Vec<u8> {
     if !s.is_empty()
         && s.iter()
             .all(|&c| c.is_ascii_alphanumeric() || b"-_./=:,+@%".contains(&c))

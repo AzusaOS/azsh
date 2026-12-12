@@ -7,6 +7,24 @@ pub trait Env {
     fn get(&mut self, name: &[u8]) -> Option<Vec<u8>>;
     /// Assigns a variable.
     fn set(&mut self, name: &[u8], value: i64) -> Result<(), String>;
+    /// The value of `name[sub]` (`sub` as written: an expression, or the
+    /// key of an associative array).
+    fn get_elem(&mut self, name: &[u8], sub: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let _ = (name, sub);
+        Ok(None)
+    }
+    /// Assigns `name[sub]`.
+    fn set_elem(&mut self, name: &[u8], sub: &[u8], value: i64) -> Result<(), String> {
+        let _ = (name, sub, value);
+        Err("arrays are not supported here".into())
+    }
+}
+
+/// What can be assigned: a variable, or an array element.
+#[derive(Clone, Debug)]
+enum LValue {
+    Var(Vec<u8>),
+    Elem(Vec<u8>, Vec<u8>),
 }
 
 /// Evaluates `expr`.
@@ -24,6 +42,7 @@ fn eval_depth(expr: &[u8], env: &mut dyn Env, depth: usize) -> Result<i64, Strin
         env,
         skip: 0,
         depth,
+        last_op: 0,
     };
     p.ws();
     if p.i >= p.s.len() {
@@ -48,10 +67,12 @@ struct P<'a, 'e> {
     /// for division by zero.
     skip: u32,
     depth: usize,
+    /// Where the last operator read starts: bash's "error token".
+    last_op: usize,
 }
 
 /// A value, and the variable it came from (for assignments).
-type Val = (i64, Option<Vec<u8>>);
+type Val = (i64, Option<LValue>);
 
 impl P<'_, '_> {
     fn ws(&mut self) {
@@ -67,6 +88,7 @@ impl P<'_, '_> {
 
     fn eat(&mut self, op: &[u8]) -> bool {
         if self.peek_op(op) {
+            self.last_op = self.i;
             self.i += op.len();
             true
         } else {
@@ -103,6 +125,10 @@ impl P<'_, '_> {
         }
         let name = self.s[start..self.i].to_vec();
         if crate::parser::is_name(&name) {
+            let lv = match self.subscript()? {
+                Some(sub) => LValue::Elem(name, sub),
+                None => LValue::Var(name),
+            };
             self.ws();
             let ops: [&[u8]; 11] = [
                 b"<<=", b">>=", b"+=", b"-=", b"*=", b"/=", b"%=", b"&=", b"^=", b"|=", b"=",
@@ -116,11 +142,11 @@ impl P<'_, '_> {
                     let v = if op == b"=" {
                         rhs
                     } else {
-                        let cur = self.var(&name)?;
+                        let cur = self.var(&lv)?;
                         binop(&op[..op.len() - 1], cur, rhs, self.skip > 0)?
                     };
                     if self.skip == 0 {
-                        self.env.set(&name, v)?;
+                        self.store(&lv, v)?;
                     }
                     return Ok(v);
                 }
@@ -219,7 +245,7 @@ impl P<'_, '_> {
             };
             let v = self.var(&name)?.wrapping_add(inc);
             if self.skip == 0 {
-                self.env.set(&name, v)?;
+                self.store(&name, v)?;
             }
             return Ok(v);
         }
@@ -244,7 +270,7 @@ impl P<'_, '_> {
             for (op, d) in [(&b"++"[..], 1i64), (b"--", -1)] {
                 if self.eat(op) {
                     if self.skip == 0 {
-                        self.env.set(n, v.wrapping_add(d))?;
+                        self.store(n, v.wrapping_add(d))?;
                     }
                     return Ok((v, None));
                 }
@@ -253,8 +279,48 @@ impl P<'_, '_> {
         Ok((v, name))
     }
 
-    fn var(&mut self, name: &[u8]) -> Result<i64, String> {
-        match self.env.get(name) {
+    /// After a name: `[sub]`, the subscript text.
+    fn subscript(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.s.get(self.i) != Some(&b'[') {
+            return Ok(None);
+        }
+        let start = self.i + 1;
+        let mut depth = 0;
+        let mut j = start;
+        while j < self.s.len() {
+            match self.s[j] {
+                b'[' => depth += 1,
+                b']' if depth == 0 => {
+                    self.i = j + 1;
+                    return Ok(Some(self.s[start..j].to_vec()));
+                }
+                b']' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        Err("missing `]'".into())
+    }
+
+    fn store(&mut self, lv: &LValue, v: i64) -> Result<(), String> {
+        match lv {
+            LValue::Var(n) => self.env.set(n, v),
+            LValue::Elem(n, sub) => self.env.set_elem(n, sub, v),
+        }
+    }
+
+    fn var(&mut self, lv: &LValue) -> Result<i64, String> {
+        let value = match lv {
+            LValue::Var(n) => self.env.get(n),
+            LValue::Elem(n, sub) => {
+                if self.skip > 0 {
+                    None
+                } else {
+                    self.env.get_elem(n, sub)?
+                }
+            }
+        };
+        match value {
             None => Ok(0),
             Some(v) if v.iter().all(u8::is_ascii_whitespace) => Ok(0),
             Some(v) => {
@@ -269,7 +335,10 @@ impl P<'_, '_> {
     fn primary(&mut self) -> Result<Val, String> {
         self.ws();
         let Some(&c) = self.s.get(self.i) else {
-            return Err("syntax error: operand expected".into());
+            return Err(format!(
+                "syntax error: operand expected (error token is \"{}\")",
+                String::from_utf8_lossy(&self.s[self.last_op.min(self.s.len())..])
+            ));
         };
         if c == b'(' {
             self.i += 1;
@@ -295,7 +364,10 @@ impl P<'_, '_> {
         }
         if tok[0].is_ascii_digit() {
             return parse_number(tok).map(|n| (n, None)).ok_or_else(|| {
-                format!("{}: value too great for base", String::from_utf8_lossy(tok))
+                format!(
+                    "value too great for base (error token is \"{}\")",
+                    String::from_utf8_lossy(tok)
+                )
             });
         }
         if !crate::parser::is_name(tok) {
@@ -305,8 +377,12 @@ impl P<'_, '_> {
             ));
         }
         let name = tok.to_vec();
-        let v = self.var(&name)?;
-        Ok((v, Some(name)))
+        let lv = match self.subscript()? {
+            Some(sub) => LValue::Elem(name, sub),
+            None => LValue::Var(name),
+        };
+        let v = self.var(&lv)?;
+        Ok((v, Some(lv)))
     }
 }
 

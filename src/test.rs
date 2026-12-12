@@ -37,10 +37,22 @@ fn unary(op: &[u8], arg: &[u8]) -> Option<bool> {
     })
 }
 
+/// A unary test, with the variable tests (`-v`, `-R`) that need the
+/// shell.
+fn unary_sh(sh: &Shell, op: &[u8], arg: &[u8]) -> Option<bool> {
+    match op {
+        b"-v" => Some(sh.var_is_set(arg)),
+        b"-R" => Some(sh.vars.var(arg).is_some_and(|v| v.nameref)),
+        _ => unary(op, arg),
+    }
+}
+
 fn is_unary(op: &[u8]) -> bool {
     matches!(
         op,
-        b"-n"
+        b"-v"
+            | b"-R"
+            | b"-n"
             | b"-z"
             | b"-e"
             | b"-a"
@@ -206,8 +218,8 @@ pub fn test(sh: &Shell, args: &[Vec<u8>]) -> i32 {
         [] => Ok(false),
         [a] => Ok(!a.is_empty()),
         [n, a] if n == b"!" => Ok(a.is_empty()),
-        [op, a] if is_unary(op) => Ok(unary(op, a).unwrap_or(false)),
-        [n, op, b] if n == b"!" && is_unary(op) => Ok(!unary(op, b).unwrap_or(false)),
+        [op, a] if is_unary(op) => Ok(unary_sh(sh, op, a).unwrap_or(false)),
+        [n, op, b] if n == b"!" && is_unary(op) => Ok(!unary_sh(sh, op, b).unwrap_or(false)),
         [a, op, b] if is_binary(op) => binary(a, op, b),
         _ => {
             let mut t = T { args, i: 0 };
@@ -313,7 +325,7 @@ impl C<'_> {
                         return Ok(false);
                     }
                     let a = sh.expand_string(arg)?;
-                    return Ok(unary(&op, &a).unwrap_or(false));
+                    return Ok(unary_sh(sh, &op, &a).unwrap_or(false));
                 }
                 // Binary operator?
                 if let Some(opw) = self.toks.get(self.i).and_then(word_of)
@@ -378,9 +390,9 @@ fn regex_text(sh: &mut Shell, w: &Word) -> Result<Vec<u8>, Flow> {
     Ok(re)
 }
 
-/// `lhs =~ rhs`: sets `BASH_REMATCH` (for now the whole match as a
-/// scalar; every group is in [`Shell::rematch`]). An invalid regular
-/// expression makes the whole `[[ ]]` give 2.
+/// `lhs =~ rhs`: sets the array `BASH_REMATCH` (and [`Shell::rematch`])
+/// to the whole match and the groups. An invalid regular expression
+/// makes the whole `[[ ]]` give 2.
 fn regex_match(sh: &mut Shell, lhs: &[u8], rhs: &Word) -> Result<bool, Flow> {
     let re = regex_text(sh, rhs)?;
     let rx = match regex::Regex::new(&re, sh.shopt.nocasematch) {
@@ -399,13 +411,12 @@ fn regex_match(sh: &mut Shell, lhs: &[u8], rhs: &Word) -> Result<bool, Flow> {
                 .iter()
                 .map(|g| g.map_or_else(Vec::new, |(a, b)| lhs[a..b].to_vec()))
                 .collect();
-            let whole = sh.rematch[0].clone();
-            let _ = sh.vars.set(b"BASH_REMATCH", whole);
+            let _ = sh.vars.set_array(b"BASH_REMATCH", sh.rematch.clone());
             Ok(true)
         }
         None => {
             sh.rematch.clear();
-            let _ = sh.vars.unset(b"BASH_REMATCH");
+            let _ = sh.vars.set_array(b"BASH_REMATCH", Vec::new());
             Ok(false)
         }
     }

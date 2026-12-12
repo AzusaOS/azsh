@@ -212,11 +212,9 @@ impl Printer {
             }
             first = false;
         };
-        for (name, w) in &s.assigns {
+        for a in &s.assigns {
             space(self);
-            self.raw(&String::from_utf8_lossy(name));
-            self.raw("=");
-            self.word(w);
+            self.assign(a);
         }
         for w in &s.words {
             space(self);
@@ -489,6 +487,7 @@ impl Printer {
                     self.word_parts(e, true);
                     self.raw("))");
                 }
+                WordPart::Assign(a) => self.assign(a),
                 WordPart::ProcSub(write, p) => {
                     self.raw(if *write { ">(" } else { "<(" });
                     let mut inner = Printer::inline();
@@ -540,30 +539,129 @@ impl Printer {
         self.raw(&t);
     }
 
+    /// `name=value`, `name[sub]+=value`, `name=(a [k]=v)`.
+    fn assign(&mut self, a: &Assign) {
+        self.raw(&String::from_utf8_lossy(&a.name));
+        if let Some(idx) = &a.index {
+            self.raw("[");
+            self.word(idx);
+            self.raw("]");
+        }
+        self.raw(if a.append { "+=" } else { "=" });
+        match &a.value {
+            AssignValue::Scalar(w) => self.word(w),
+            AssignValue::Array(items) => {
+                self.raw("(");
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.raw(" ");
+                    }
+                    if let Some(k) = &it.key {
+                        self.raw("[");
+                        self.word(k);
+                        self.raw(if it.append { "]+=" } else { "]=" });
+                    }
+                    self.word(&it.value);
+                }
+                self.raw(")");
+            }
+        }
+    }
+
     fn param(&mut self, p: &Param) {
         let name = String::from_utf8_lossy(&p.name).into_owned();
-        let (op, w): (&str, Option<&Word>) = match &p.op {
-            ParamOp::Plain => {
-                self.raw("$");
-                self.raw(&name);
-                return;
+        let sub = |pr: &mut Printer| match &p.index {
+            None => {}
+            Some(Subscript::At) => pr.raw("[@]"),
+            Some(Subscript::Star) => pr.raw("[*]"),
+            Some(Subscript::Expr(w)) => {
+                pr.raw("[");
+                pr.word(w);
+                pr.raw("]");
             }
+        };
+        if p.op == ParamOp::Plain && p.index.is_none() && !p.indirect {
+            self.raw("$");
+            self.raw(&name);
+            return;
+        }
+        let bang = if p.indirect { "!" } else { "" };
+        let (op, w): (String, Option<&Word>) = match &p.op {
+            ParamOp::Plain => (String::new(), None),
             ParamOp::Length => {
                 self.raw("${#");
                 self.raw(&name);
+                sub(self);
                 self.raw("}");
                 return;
             }
-            ParamOp::Default(c, w) => (if *c { ":-" } else { "-" }, Some(w)),
-            ParamOp::Assign(c, w) => (if *c { ":=" } else { "=" }, Some(w)),
-            ParamOp::Error(c, w) => (if *c { ":?" } else { "?" }, Some(w)),
-            ParamOp::Alternate(c, w) => (if *c { ":+" } else { "+" }, Some(w)),
-            ParamOp::TrimPrefix(l, w) => (if *l { "##" } else { "#" }, Some(w)),
-            ParamOp::TrimSuffix(l, w) => (if *l { "%%" } else { "%" }, Some(w)),
+            ParamOp::Names(at) => {
+                self.raw("${!");
+                self.raw(&name);
+                self.raw(if *at { "@}" } else { "*}" });
+                return;
+            }
+            ParamOp::Keys => {
+                self.raw("${!");
+                self.raw(&name);
+                sub(self);
+                self.raw("}");
+                return;
+            }
+            ParamOp::Substring(off, len) => {
+                self.raw("${");
+                self.raw(bang);
+                self.raw(&name);
+                sub(self);
+                self.raw(":");
+                self.word_parts(off, true);
+                if let Some(l) = len {
+                    self.raw(":");
+                    self.word_parts(l, true);
+                }
+                self.raw("}");
+                return;
+            }
+            ParamOp::Replace(mode, pat, rep) => {
+                self.raw("${");
+                self.raw(bang);
+                self.raw(&name);
+                sub(self);
+                self.raw(match mode {
+                    ReplaceMode::First => "/",
+                    ReplaceMode::All => "//",
+                    ReplaceMode::Prefix => "/#",
+                    ReplaceMode::Suffix => "/%",
+                });
+                self.word(pat);
+                if let Some(r) = rep {
+                    self.raw("/");
+                    self.word(r);
+                }
+                self.raw("}");
+                return;
+            }
+            ParamOp::Case(op, all, w) => {
+                let c = match op {
+                    CaseOp::Upper => "^",
+                    CaseOp::Lower => ",",
+                    CaseOp::Toggle => "~",
+                };
+                (if *all { c.repeat(2) } else { c.to_string() }, Some(w))
+            }
+            ParamOp::Transform(c) => (format!("@{}", *c as char), None),
+            ParamOp::Default(c, w) => ((if *c { ":-" } else { "-" }).into(), Some(w)),
+            ParamOp::Assign(c, w) => ((if *c { ":=" } else { "=" }).into(), Some(w)),
+            ParamOp::Error(c, w) => ((if *c { ":?" } else { "?" }).into(), Some(w)),
+            ParamOp::Alternate(c, w) => ((if *c { ":+" } else { "+" }).into(), Some(w)),
+            ParamOp::TrimPrefix(l, w) => ((if *l { "##" } else { "#" }).into(), Some(w)),
+            ParamOp::TrimSuffix(l, w) => ((if *l { "%%" } else { "%" }).into(), Some(w)),
         };
         self.raw("${");
+        self.raw(bang);
         self.raw(&name);
-        self.raw(op);
+        sub(self);
+        self.raw(&op);
         if let Some(w) = w {
             self.word(w);
         }

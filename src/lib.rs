@@ -33,10 +33,12 @@ mod brace;
 pub mod builtins;
 mod builtins_interactive;
 pub mod builtins_jobs;
+mod builtins_vars;
 pub mod edit;
 mod expand;
 pub mod glob;
 pub mod jobs;
+pub mod params;
 pub mod parser;
 pub mod path;
 pub mod print;
@@ -282,6 +284,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                 };
             }
         };
+        sh.specials.source = script.clone();
         sh.arg0 = script;
         let status = match sh.run_source(&src) {
             Ok(s) => s,

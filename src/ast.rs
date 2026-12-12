@@ -28,6 +28,11 @@ pub enum WordPart {
     /// replaced by a `/dev/fd/N` path to read the command's output from
     /// or write its input to.
     ProcSub(bool, Program),
+    /// An argument of a declaration builtin (`declare`, `local`,
+    /// `export`, `readonly`, `typeset`) written as an assignment:
+    /// expanded as one (no splitting, tilde after `:`), and an array
+    /// value is passed as `name=(...)` with its elements quoted.
+    Assign(Box<Assign>),
 }
 
 /// A parameter expansion.
@@ -37,6 +42,57 @@ pub struct Param {
     pub name: Vec<u8>,
     /// What to do with it.
     pub op: ParamOp,
+    /// `${name[sub]}`: the subscript.
+    pub index: Option<Subscript>,
+    /// `${!name}`: the value names the parameter to expand.
+    pub indirect: bool,
+}
+
+impl Param {
+    /// `$name` / `${name op}`: no subscript, no indirection.
+    pub fn new(name: Vec<u8>, op: ParamOp) -> Param {
+        Param {
+            name,
+            op,
+            index: None,
+            indirect: false,
+        }
+    }
+}
+
+/// The subscript of `${name[...]}`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Subscript {
+    /// `[@]`: every element, as separate words in `"..."`.
+    At,
+    /// `[*]`: every element, joined in `"..."`.
+    Star,
+    /// An index (arithmetic) or key (associative array).
+    Expr(Word),
+}
+
+/// Where `${name/pat/rep}` replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceMode {
+    /// `/`: the first match.
+    First,
+    /// `//`: every match.
+    All,
+    /// `/#`: a match at the start.
+    Prefix,
+    /// `/%`: a match at the end.
+    Suffix,
+}
+
+/// The case change of `${name^}`, `${name,}`, `${name~}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseOp {
+    /// `^`
+    Upper,
+    /// `,`
+    Lower,
+    /// `~`
+    Toggle,
 }
 
 /// The operator of a `${...}` expansion.
@@ -58,6 +114,54 @@ pub enum ParamOp {
     TrimPrefix(bool, Word),
     /// `${name%pat}`, `${name%%pat}`
     TrimSuffix(bool, Word),
+    /// `${name:offset}`, `${name:offset:length}` (arithmetic words)
+    Substring(Word, Option<Word>),
+    /// `${name/pat/rep}` and its `//`, `/#`, `/%` forms; `None`: no `/rep`
+    Replace(ReplaceMode, Word, Option<Word>),
+    /// `${name^pat}`, `${name^^pat}`... (the bool: every match, not just
+    /// the first character)
+    Case(CaseOp, bool, Word),
+    /// `${name@X}`: `Q`, `E`, `P`, `A`, `a`, `U`, `u`, `L`, `K`, `k`
+    Transform(u8),
+    /// `${!prefix*}`, `${!prefix@}` (the bool: `@`)
+    Names(bool),
+    /// `${!name[@]}`, `${!name[*]}`: the keys of an array
+    Keys,
+}
+
+/// An assignment: `name=value`, `name[sub]=value`, `name+=value`,
+/// `name=(...)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Assign {
+    /// The variable.
+    pub name: Vec<u8>,
+    /// `name[sub]=`: the subscript.
+    pub index: Option<Word>,
+    /// `+=`
+    pub append: bool,
+    /// The value.
+    pub value: AssignValue,
+}
+
+/// The value of an assignment.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssignValue {
+    /// `name=word`
+    Scalar(Word),
+    /// `name=(...)`
+    Array(Vec<ArrayItem>),
+}
+
+/// An element of `name=(...)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArrayItem {
+    /// `[key]=value`: the key.
+    pub key: Option<Word>,
+    /// `[key]+=value`
+    pub append: bool,
+    /// The value: a word that may expand to several elements when it has
+    /// no key.
+    pub value: Word,
 }
 
 /// A list of commands, run in order.
@@ -114,11 +218,13 @@ pub enum Command {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SimpleCommand {
     /// `NAME=value` before the command name.
-    pub assigns: Vec<(Vec<u8>, Word)>,
+    pub assigns: Vec<Assign>,
     /// The command name and its arguments.
     pub words: Vec<Word>,
     /// Redirections, in order.
     pub redirects: Vec<Redirect>,
+    /// The line it starts on (1-based; 0 when unknown), for `$LINENO`.
+    pub line: usize,
 }
 
 /// A compound command.

@@ -9,7 +9,7 @@
 //! finished, is marked [`ParseError::incomplete`]: the interactive loop
 //! then reads another line (with `PS2`) and tries again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -73,6 +73,11 @@ enum Mode {
     /// A `[[ ]]` operand: as `Normal`, but `(`, `)`, `<` and `>` end it
     /// only as whole tokens, which the caller sees first.
     Cond,
+    /// The pattern of `${name/pat/rep}`: as `Brace`, but `/` ends it too.
+    BraceSlash,
+    /// A subscript, `name[...]`: ends at the `]` that closes it; blanks
+    /// are text.
+    Index,
 }
 
 struct PendingHereDoc {
@@ -89,6 +94,9 @@ pub struct Parser<'a> {
     pending: Vec<PendingHereDoc>,
     /// Reading the right side of `[[ =~ ]]`: `(`, `)` and `|` are text.
     regex: bool,
+    /// The last line number computed, and where: lines are counted from
+    /// there.
+    line_cache: Cell<(usize, usize)>,
 }
 
 fn is_meta(b: u8) -> bool {
@@ -116,7 +124,16 @@ impl<'a> Parser<'a> {
             pos: 0,
             pending: Vec::new(),
             regex: false,
+            line_cache: Cell::new((0, 1)),
         }
+    }
+
+    /// Counts lines from `line` (1-based) instead of 1: for input read
+    /// in pieces, so that `$LINENO` and messages give the line in the
+    /// whole input.
+    pub fn starting_at_line(self, line: usize) -> Self {
+        self.line_cache.set((0, line.max(1)));
+        self
     }
 
     /// How far the parser has read.
@@ -135,10 +152,16 @@ impl<'a> Parser<'a> {
     }
 
     fn line(&self) -> usize {
-        1 + self.src[..self.pos.min(self.src.len())]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
+        let pos = self.pos.min(self.src.len());
+        let (mut from, mut line) = self.line_cache.get();
+        if pos < from {
+            // Count back to the start.
+            line -= self.src[pos..from].iter().filter(|&&b| b == b'\n').count();
+            from = pos;
+        }
+        line += self.src[from..pos].iter().filter(|&&b| b == b'\n').count();
+        self.line_cache.set((pos, line));
+        line
     }
 
     fn err<T>(&self, msg: impl Into<String>) -> R<T> {
@@ -780,7 +803,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_simple(&mut self) -> R<Command> {
-        let mut cmd = SimpleCommand::default();
+        let mut cmd = SimpleCommand {
+            line: self.line(),
+            ..SimpleCommand::default()
+        };
         loop {
             self.skip_blanks();
             if let Some(r) = self.try_redirect()? {
@@ -810,9 +836,18 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
             if cmd.words.is_empty()
-                && let Some((name, value)) = self.try_assignment()?
+                && let Some(a) = self.try_assignment()?
             {
-                cmd.assigns.push((name, value));
+                cmd.assigns.push(a);
+                continue;
+            }
+            // `declare a=(1 2)`, `local x=$y`: arguments of declaration
+            // builtins written as assignments are parsed as assignments.
+            if let Some([WordPart::Lit(first)]) = cmd.words.first().map(Vec::as_slice)
+                && is_declaration(first)
+                && let Some(a) = self.try_assignment()?
+            {
+                cmd.words.push(vec![WordPart::Assign(Box::new(a))]);
                 continue;
             }
             let w = self.parse_word(Mode::Normal)?;
@@ -827,28 +862,100 @@ impl<'a> Parser<'a> {
         Ok(Command::Simple(cmd))
     }
 
-    fn try_assignment(&mut self) -> R<Option<(Vec<u8>, Word)>> {
+    /// `name=value`, `name[sub]=value`, `name+=value`, `name=(...)` at
+    /// the current position.
+    fn try_assignment(&mut self) -> R<Option<Assign>> {
         let rest = &self.src[self.pos..];
-        let Some(eq) = rest.iter().position(|&b| b == b'=') else {
-            return Ok(None);
+        let n = match rest.first() {
+            Some(c) if c.is_ascii_alphabetic() || *c == b'_' => rest
+                .iter()
+                .position(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+                .unwrap_or(rest.len()),
+            _ => return Ok(None),
         };
-        let mut name_end = eq;
-        if eq > 0 && rest[eq - 1] == b'+' {
-            name_end = eq - 1;
+        let mut i = n;
+        if rest.get(i) == Some(&b'[') {
+            match close_bracket(rest, i) {
+                Some(end) => i = end + 1,
+                None => return Ok(None),
+            }
         }
-        if !is_name(&rest[..name_end]) {
+        let append = rest.get(i) == Some(&b'+');
+        if append {
+            i += 1;
+        }
+        if rest.get(i) != Some(&b'=') {
             return Ok(None);
         }
-        if name_end != eq {
-            return self.err("+= assignments are not supported yet");
+        let name = rest[..n].to_vec();
+        self.pos += n;
+        let index = if self.eat(b"[") {
+            let w = self.parse_word(Mode::Index)?;
+            if !self.eat(b"]") {
+                return self.eof_err("matching `]'");
+            }
+            Some(w)
+        } else {
+            None
+        };
+        self.pos += usize::from(append) + 1;
+        if self.peek() == Some(b'(') && index.is_none() {
+            self.pos += 1;
+            let items = self.parse_array_items()?;
+            return Ok(Some(Assign {
+                name,
+                index,
+                append,
+                value: AssignValue::Array(items),
+            }));
         }
-        let name = rest[..name_end].to_vec();
-        self.pos += eq + 1;
-        if self.peek() == Some(b'(') {
-            return self.err("array assignments are not supported yet");
+        let value = colon_tildes(self.parse_word(Mode::Normal)?);
+        Ok(Some(Assign {
+            name,
+            index,
+            append,
+            value: AssignValue::Scalar(value),
+        }))
+    }
+
+    /// The elements of `name=(...)`, after the `(`; consumes the `)`.
+    fn parse_array_items(&mut self) -> R<Vec<ArrayItem>> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_linebreaks()?;
+            match self.peek() {
+                None => return self.eof_err("matching `)'"),
+                Some(b')') => {
+                    self.pos += 1;
+                    return Ok(items);
+                }
+                _ => {}
+            }
+            let rest = &self.src[self.pos..];
+            let mut key = None;
+            let mut append = false;
+            if rest.first() == Some(&b'[')
+                && let Some(end) = close_bracket(rest, 0)
+                && (rest.get(end + 1) == Some(&b'=') || rest[end + 1..].starts_with(b"+="))
+            {
+                self.pos += 1;
+                let k = self.parse_word(Mode::Index)?;
+                self.pos += 1; // `]`
+                append = self.eat(b"+");
+                self.pos += 1; // `=`
+                key = Some(k);
+            }
+            let value = self.parse_word(Mode::Normal)?;
+            if value.is_empty() && key.is_none() {
+                return self.unexpected();
+            }
+            let value = if key.is_some() {
+                colon_tildes(value)
+            } else {
+                value
+            };
+            items.push(ArrayItem { key, append, value });
         }
-        let value = self.parse_word(Mode::Normal)?;
-        Ok(Some((name, value)))
     }
 
     fn try_redirect(&mut self) -> R<Option<Redirect>> {
@@ -954,7 +1061,7 @@ impl<'a> Parser<'a> {
                 .unwrap_or(rest.len());
             let user = &rest[..end];
             let next = rest.get(end).copied();
-            if (is_name(user) || user.is_empty())
+            if (is_name(user) || user.is_empty() || user == b"+" || user == b"-")
                 && (matches!(next, None | Some(b'/')) || next.is_some_and(is_meta))
             {
                 parts.push(WordPart::Tilde(user.to_vec()));
@@ -966,7 +1073,8 @@ impl<'a> Parser<'a> {
             let Some(b) = self.peek() else {
                 match mode {
                     Mode::DQuote => return self.eof_err("matching `\"'"),
-                    Mode::Brace => return self.eof_err("matching `}'"),
+                    Mode::Brace | Mode::BraceSlash => return self.eof_err("matching `}'"),
+                    Mode::Index => return self.eof_err("matching `]'"),
                     Mode::Arith => return self.eof_err("matching `))'"),
                     _ => break,
                 }
@@ -1004,6 +1112,17 @@ impl<'a> Parser<'a> {
                 Mode::Normal | Mode::Cond if is_meta(b) => break,
                 Mode::DQuote if b == b'"' => break,
                 Mode::Brace if b == b'}' => break,
+                Mode::BraceSlash if b == b'}' || b == b'/' => break,
+                Mode::Index => {
+                    if b == b'[' {
+                        arith_depth += 1;
+                    } else if b == b']' {
+                        if arith_depth == 0 {
+                            break;
+                        }
+                        arith_depth -= 1;
+                    }
+                }
                 Mode::Arith => {
                     if b == b'(' {
                         arith_depth += 1;
@@ -1043,7 +1162,12 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                b'\'' if matches!(mode, Mode::Normal | Mode::Brace | Mode::Cond) => {
+                b'\''
+                    if matches!(
+                        mode,
+                        Mode::Normal | Mode::Brace | Mode::BraceSlash | Mode::Cond | Mode::Index
+                    ) =>
+                {
                     flush(&mut parts, &mut lit, text_quoted);
                     self.pos += 1;
                     let rest = &self.src[self.pos..];
@@ -1053,7 +1177,16 @@ impl<'a> Parser<'a> {
                     parts.push(WordPart::Quoted(rest[..end].to_vec()));
                     self.pos += end + 1;
                 }
-                b'"' if matches!(mode, Mode::Normal | Mode::Brace | Mode::Cond | Mode::Arith) => {
+                b'"' if matches!(
+                    mode,
+                    Mode::Normal
+                        | Mode::Brace
+                        | Mode::BraceSlash
+                        | Mode::Cond
+                        | Mode::Arith
+                        | Mode::Index
+                ) =>
+                {
                     flush(&mut parts, &mut lit, text_quoted);
                     self.pos += 1;
                     let inner = self.parse_word(Mode::DQuote)?;
@@ -1154,10 +1287,10 @@ impl<'a> Parser<'a> {
             }
             b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'0'..=b'9' => {
                 self.pos += 1;
-                Ok(Some(WordPart::Param(Box::new(Param {
-                    name: vec![b],
-                    op: ParamOp::Plain,
-                }))))
+                Ok(Some(WordPart::Param(Box::new(Param::new(
+                    vec![b],
+                    ParamOp::Plain,
+                )))))
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let rest = &self.src[self.pos..];
@@ -1167,10 +1300,10 @@ impl<'a> Parser<'a> {
                     .unwrap_or(rest.len());
                 let name = rest[..end].to_vec();
                 self.pos += end;
-                Ok(Some(WordPart::Param(Box::new(Param {
+                Ok(Some(WordPart::Param(Box::new(Param::new(
                     name,
-                    op: ParamOp::Plain,
-                }))))
+                    ParamOp::Plain,
+                )))))
             }
             _ => Ok(None),
         }
@@ -1178,9 +1311,21 @@ impl<'a> Parser<'a> {
 
     fn parse_braced_param(&mut self) -> R<WordPart> {
         let mut length = false;
-        if self.peek() == Some(b'#') && !matches!(self.peek_at(1), Some(b'}')) {
-            length = true;
-            self.pos += 1;
+        let mut indirect = false;
+        match (self.peek(), self.peek_at(1)) {
+            // `${#}`, `${!}`: the parameters `#` and `!`.
+            (Some(b'#' | b'!'), Some(b'}')) => {}
+            (Some(b'#'), Some(b':' | b'-' | b'=' | b'+' | b'?' | b'%' | b'/'))
+                if self.peek_at(2) != Some(b'}') => {}
+            (Some(b'#'), _) => {
+                length = true;
+                self.pos += 1;
+            }
+            (Some(b'!'), _) => {
+                indirect = true;
+                self.pos += 1;
+            }
+            _ => {}
         }
         let rest = &self.src[self.pos..];
         let name_len = match rest.first() {
@@ -1198,55 +1343,181 @@ impl<'a> Parser<'a> {
         };
         let name = rest[..name_len].to_vec();
         self.pos += name_len;
+        let mut param = Param::new(name, ParamOp::Plain);
+        param.indirect = indirect;
+
+        // `${!prefix*}`, `${!prefix@}`
+        if indirect
+            && is_name(&param.name)
+            && matches!(self.peek(), Some(b'*' | b'@'))
+            && self.peek_at(1) == Some(b'}')
+        {
+            param.op = ParamOp::Names(self.peek() == Some(b'@'));
+            param.indirect = false;
+            self.pos += 2;
+            return Ok(WordPart::Param(Box::new(param)));
+        }
+
+        if self.peek() == Some(b'[') && is_name(&param.name) {
+            self.pos += 1;
+            param.index = Some(match (self.peek(), self.peek_at(1)) {
+                (Some(b'@'), Some(b']')) => {
+                    self.pos += 2;
+                    Subscript::At
+                }
+                (Some(b'*'), Some(b']')) => {
+                    self.pos += 2;
+                    Subscript::Star
+                }
+                _ => {
+                    let w = self.parse_word(Mode::Index)?;
+                    if !self.eat(b"]") {
+                        return self.eof_err("matching `]'");
+                    }
+                    Subscript::Expr(w)
+                }
+            });
+            // `${!a[@]}`: the keys.
+            if indirect
+                && matches!(param.index, Some(Subscript::At | Subscript::Star))
+                && self.peek() == Some(b'}')
+            {
+                param.indirect = false;
+                param.op = ParamOp::Keys;
+                self.pos += 1;
+                return Ok(WordPart::Param(Box::new(param)));
+            }
+        }
+
         if length {
             if !self.eat(b"}") {
                 return self.err("bad substitution");
             }
-            return Ok(WordPart::Param(Box::new(Param {
-                name,
-                op: ParamOp::Length,
-            })));
+            param.op = ParamOp::Length;
+            return Ok(WordPart::Param(Box::new(param)));
         }
         if self.eat(b"}") {
-            return Ok(WordPart::Param(Box::new(Param {
-                name,
-                op: ParamOp::Plain,
-            })));
+            return Ok(WordPart::Param(Box::new(param)));
         }
         let colon = self.eat(b":");
-        let kind = match self.peek() {
+        param.op = match self.peek() {
             Some(c @ (b'-' | b'=' | b'?' | b'+')) => {
                 self.pos += 1;
-                c
+                let word = self.parse_word(Mode::Brace)?;
+                match c {
+                    b'-' => ParamOp::Default(colon, word),
+                    b'=' => ParamOp::Assign(colon, word),
+                    b'?' => ParamOp::Error(colon, word),
+                    _ => ParamOp::Alternate(colon, word),
+                }
             }
-            Some(c @ (b'#' | b'%')) if !colon => {
+            None => return self.eof_err("matching `}'"),
+            _ if colon => {
+                let off = self.parse_arith_part(true)?;
+                let len = if self.eat(b":") {
+                    Some(self.parse_arith_part(false)?)
+                } else {
+                    None
+                };
+                ParamOp::Substring(off, len)
+            }
+            Some(c @ (b'#' | b'%')) => {
                 self.pos += 1;
                 let longest = self.eat(&[c]);
                 let pat = self.parse_word(Mode::Brace)?;
-                if !self.eat(b"}") {
-                    return self.eof_err("matching `}'");
-                }
-                let op = if c == b'#' {
+                if c == b'#' {
                     ParamOp::TrimPrefix(longest, pat)
                 } else {
                     ParamOp::TrimSuffix(longest, pat)
-                };
-                return Ok(WordPart::Param(Box::new(Param { name, op })));
+                }
             }
-            None => return self.eof_err("matching `}'"),
-            _ => return self.err("bad substitution (this form is not supported yet)"),
+            Some(b'/') => {
+                self.pos += 1;
+                let mode = match self.peek() {
+                    Some(b'/') => ReplaceMode::All,
+                    Some(b'#') => ReplaceMode::Prefix,
+                    Some(b'%') => ReplaceMode::Suffix,
+                    _ => ReplaceMode::First,
+                };
+                if mode != ReplaceMode::First {
+                    self.pos += 1;
+                }
+                let pat = self.parse_word(Mode::BraceSlash)?;
+                let rep = if self.eat(b"/") {
+                    Some(self.parse_word(Mode::Brace)?)
+                } else {
+                    None
+                };
+                ParamOp::Replace(mode, pat, rep)
+            }
+            Some(c @ (b'^' | b',' | b'~')) => {
+                self.pos += 1;
+                let all = self.eat(&[c]);
+                let op = match c {
+                    b'^' => CaseOp::Upper,
+                    b',' => CaseOp::Lower,
+                    _ => CaseOp::Toggle,
+                };
+                ParamOp::Case(op, all, self.parse_word(Mode::Brace)?)
+            }
+            Some(b'@') => {
+                self.pos += 1;
+                match self.peek() {
+                    Some(
+                        c @ (b'Q' | b'E' | b'P' | b'A' | b'a' | b'U' | b'u' | b'L' | b'K' | b'k'),
+                    ) => {
+                        self.pos += 1;
+                        ParamOp::Transform(c)
+                    }
+                    _ => return self.err("bad substitution"),
+                }
+            }
+            _ => return self.err("bad substitution"),
         };
-        let word = self.parse_word(Mode::Brace)?;
         if !self.eat(b"}") {
-            return self.eof_err("matching `}'");
+            if self.at_eof() {
+                return self.eof_err("matching `}'");
+            }
+            return self.err("bad substitution");
         }
-        let op = match kind {
-            b'-' => ParamOp::Default(colon, word),
-            b'=' => ParamOp::Assign(colon, word),
-            b'?' => ParamOp::Error(colon, word),
-            _ => ParamOp::Alternate(colon, word),
-        };
-        Ok(WordPart::Param(Box::new(Param { name, op })))
+        Ok(WordPart::Param(Box::new(param)))
+    }
+
+    /// The offset (`stop_colon`) or length of `${name:off:len}`: text up
+    /// to a `:` or the closing `}`, parsed as an arithmetic word.
+    fn parse_arith_part(&mut self, stop_colon: bool) -> R<Word> {
+        let start = self.pos;
+        let mut depth = 0usize;
+        // `a ? b : c`: that `:` is part of the expression.
+        let mut ternary = 0usize;
+        loop {
+            let Some(b) = self.peek() else {
+                return self.eof_err("matching `}'");
+            };
+            match b {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'}' if depth == 0 => break,
+                b'?' if depth == 0 => ternary += 1,
+                b':' if depth == 0 && ternary > 0 => ternary -= 1,
+                b':' if depth == 0 && stop_colon => break,
+                b'$' if matches!(self.peek_at(1), Some(b'{' | b'(')) => {
+                    // A nested expansion: skip it whole.
+                    self.pos += 1;
+                    let mut p = Parser::new(self.src);
+                    p.pos = self.pos;
+                    p.parse_dollar(Mode::HereDoc)?;
+                    self.pos = p.pos;
+                    continue;
+                }
+                b'\\' => self.pos += 1,
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        let text = &self.src[start..self.pos];
+        let mut p = Parser::new(text);
+        p.parse_word(Mode::HereDoc)
     }
 
     fn parse_ansi_c(&mut self) -> R<WordPart> {
@@ -1328,6 +1599,83 @@ fn cond_after_match_op(toks: &[CondToken]) -> bool {
         if op_is(w, b"==") || op_is(w, b"=") || op_is(w, b"!="))
 }
 
+/// Builtins whose arguments may be assignments (`declare a=(1 2)`).
+fn is_declaration(w: &[u8]) -> bool {
+    matches!(
+        w,
+        b"declare" | b"typeset" | b"local" | b"export" | b"readonly"
+    )
+}
+
+/// The index of the `]` that closes the `[` at `open` in `s`, if it
+/// comes before the end of the word.
+fn close_bracket(s: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open + 1;
+    while i < s.len() {
+        match s[i] {
+            b'[' => depth += 1,
+            b']' if depth == 0 => return Some(i),
+            b']' => depth -= 1,
+            b'\\' => i += 1,
+            q @ (b'\'' | b'"') => {
+                i += 1;
+                while i < s.len() && s[i] != q {
+                    if q == b'"' && s[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'\n' | b';' | b'|' | b'&' | b'<' | b'>' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Tilde expansion after the `:`s of an assignment value
+/// (`PATH=~/bin:~x/bin`): splits the unquoted text into `Tilde` parts.
+fn colon_tildes(word: Word) -> Word {
+    let n = word.len();
+    let mut out = Vec::with_capacity(n);
+    for (pi, part) in word.into_iter().enumerate() {
+        let WordPart::Lit(text) = part else {
+            out.push(part);
+            continue;
+        };
+        let last = pi + 1 == n;
+        let mut lit = Vec::new();
+        let mut i = 0;
+        while i < text.len() {
+            if text[i] == b':' && text.get(i + 1) == Some(&b'~') {
+                let start = i + 2;
+                let end = text[start..]
+                    .iter()
+                    .position(|&b| b == b'/' || b == b':')
+                    .map_or(text.len(), |e| start + e);
+                let user = &text[start..end];
+                if (end < text.len() || last)
+                    && (user.is_empty() || is_name(user) || user == b"+" || user == b"-")
+                {
+                    lit.push(b':');
+                    out.push(WordPart::Lit(std::mem::take(&mut lit)));
+                    out.push(WordPart::Tilde(user.to_vec()));
+                    i = end;
+                    continue;
+                }
+            }
+            lit.push(text[i]);
+            i += 1;
+        }
+        if !lit.is_empty() {
+            out.push(WordPart::Lit(lit));
+        }
+    }
+    out
+}
+
 /// The text of a word with quotes removed and no expansion: for
 /// here-document delimiters.
 fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
@@ -1343,7 +1691,10 @@ fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
                 out.push(b'$');
                 out.extend_from_slice(&p.name);
             }
-            WordPart::CmdSub(_) | WordPart::Arith(_) | WordPart::ProcSub(..) => {}
+            WordPart::CmdSub(_)
+            | WordPart::Arith(_)
+            | WordPart::ProcSub(..)
+            | WordPart::Assign(_) => {}
         }
     }
 }
@@ -1438,6 +1789,42 @@ mod tests {
         let s = simple(&p);
         assert_eq!(s.assigns.len(), 2);
         assert_eq!(s.words.len(), 2);
+    }
+
+    #[test]
+    fn array_assignments_and_operators() {
+        let p = Parser::parse_all(b"a[i+1]=x b+=(1 [k]=v) c=~/x:~/y declare d=(2)").unwrap();
+        let s = simple(&p);
+        assert_eq!(s.assigns.len(), 3);
+        assert!(s.assigns[0].index.is_some());
+        let AssignValue::Array(items) = &s.assigns[1].value else {
+            panic!("not an array");
+        };
+        assert!(s.assigns[1].append && items.len() == 2 && items[1].key.is_some());
+        let AssignValue::Scalar(w) = &s.assigns[2].value else {
+            panic!("not a scalar");
+        };
+        assert_eq!(
+            w.iter().filter(|p| matches!(p, WordPart::Tilde(_))).count(),
+            2
+        );
+        assert!(matches!(s.words[1][0], WordPart::Assign(_)));
+
+        let p =
+            Parser::parse_all(b"echo ${a[@]:1:2} ${x//a/b} ${!p*} ${!a[@]} ${y@Q} ${z^^}").unwrap();
+        let ops: Vec<_> = simple(&p).words[1..]
+            .iter()
+            .map(|w| match &w[0] {
+                WordPart::Param(p) => p.op.clone(),
+                w => panic!("{w:?}"),
+            })
+            .collect();
+        assert!(matches!(ops[0], ParamOp::Substring(_, Some(_))));
+        assert!(matches!(ops[1], ParamOp::Replace(ReplaceMode::All, ..)));
+        assert_eq!(ops[2], ParamOp::Names(false));
+        assert_eq!(ops[3], ParamOp::Keys);
+        assert_eq!(ops[4], ParamOp::Transform(b'Q'));
+        assert!(matches!(ops[5], ParamOp::Case(CaseOp::Upper, true, _)));
     }
 
     #[test]

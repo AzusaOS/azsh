@@ -951,38 +951,6 @@ fn action(sh: &mut Shell, a: Action, word: &[u8]) -> Vec<Vec<u8>> {
     v
 }
 
-// ---- arrays (TODO: real arrays) -------------------------------------------
-
-/// Sets `name` to a list of words.
-///
-/// TODO: azsh has no arrays yet. Until it does, the words are stored
-/// joined by spaces, and `COMP_WORDS` is also kept whole in
-/// [`CompState`]-independent form by the caller.
-pub fn set_array(sh: &mut Shell, name: &[u8], items: &[Vec<u8>]) {
-    let _ = sh.vars.set(name, items.join(&b' '));
-}
-
-/// Reads a list of words from `name` (`COMPREPLY`).
-///
-/// TODO: arrays. Until then the scalar value is split at newlines when it
-/// has any, else at blanks.
-pub fn get_array(sh: &Shell, name: &[u8]) -> Vec<Vec<u8>> {
-    let Some(v) = sh.vars.get(name) else {
-        return Vec::new();
-    };
-    if v.contains(&b'\n') {
-        v.split(|&c| c == b'\n')
-            .filter(|l| !l.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect()
-    } else {
-        v.split(|c| c.is_ascii_whitespace())
-            .filter(|l| !l.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect()
-    }
-}
-
 /// Expands a `-W` word list as the shell would expand command arguments
 /// (parameters, command substitution, splitting, quote removal).
 fn expand_wordlist(sh: &mut Shell, list: &[u8]) -> Vec<Vec<u8>> {
@@ -1037,7 +1005,7 @@ fn set_comp_vars(sh: &mut Shell, cx: &Context) {
     let _ = sh.vars.set(b"COMP_CWORD", cx.cword.to_string());
     let _ = sh.vars.set(b"COMP_KEY", b"9".to_vec());
     let _ = sh.vars.set(b"COMP_TYPE", cx.kind.to_string());
-    set_array(sh, b"COMP_WORDS", &cx.words);
+    let _ = sh.vars.set_array(b"COMP_WORDS", cx.words.clone());
 }
 
 fn unset_comp_vars(sh: &mut Shell) {
@@ -1065,7 +1033,7 @@ fn run_function(sh: &mut Shell, f: &[u8], cx: &Context) -> Option<(Vec<Vec<u8>>,
         Err(crate::shell::Flow::Exit(n) | crate::shell::Flow::Error(n)) => n,
         Err(_) => 0,
     };
-    let reply = get_array(sh, b"COMPREPLY");
+    let reply = sh.var_values(b"COMPREPLY").unwrap_or_default();
     unset_comp_vars(sh);
     sh.status = saved;
     Some((reply, status))

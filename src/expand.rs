@@ -5,8 +5,62 @@
 use crate::arith;
 use crate::ast::*;
 use crate::glob;
+use crate::parser::is_name;
 use crate::shell::{Flow, Shell, lossy};
 use crate::sys;
+
+/// What a parameter names, after `${!x}` indirection.
+struct Target {
+    name: Vec<u8>,
+    index: Option<Sel>,
+}
+
+/// A subscript, expanded.
+enum Sel {
+    At,
+    Star,
+    /// An index or key, not evaluated yet.
+    Text(Vec<u8>),
+}
+
+/// The value of a parameter, before its operator.
+enum PVal {
+    /// One value; `None` when unset.
+    One(Option<Vec<u8>>),
+    /// `$@`, `$*`, `${a[@]}`, `${a[*]}` (the bool: `*`).
+    List(Vec<Vec<u8>>, bool),
+}
+
+/// Applies `f` to every value that is set.
+fn map_pval(v: PVal, f: impl Fn(&[u8]) -> Vec<u8>) -> PVal {
+    match v {
+        PVal::One(v) => PVal::One(v.map(|v| f(&v))),
+        PVal::List(items, star) => PVal::List(items.iter().map(|v| f(v)).collect(), star),
+    }
+}
+
+/// `name` or `name[sub]`, for messages.
+fn target_text(t: &Target) -> Vec<u8> {
+    let mut s = t.name.clone();
+    match &t.index {
+        None => return s,
+        Some(Sel::At) => s.extend_from_slice(b"[@]"),
+        Some(Sel::Star) => s.extend_from_slice(b"[*]"),
+        Some(Sel::Text(x)) => {
+            s.push(b'[');
+            s.extend_from_slice(x);
+            s.push(b']');
+        }
+    }
+    s
+}
+
+/// A piece of the replacement of `${v/pat/rep}`.
+enum RepPiece {
+    Text(Vec<u8>),
+    /// `&`: the matched text.
+    Match,
+}
 
 /// Fields being built from one or more words.
 #[derive(Default)]
@@ -19,6 +73,8 @@ struct Fields {
     /// The current field exists, even if empty (something quoted, or
     /// some text, went into it).
     used: bool,
+    /// A `"${a[@]}"` with no elements was just expanded.
+    at_empty: bool,
 }
 
 impl Fields {
@@ -91,13 +147,35 @@ struct ShellArith<'a>(&'a mut Shell);
 
 impl arith::Env for ShellArith<'_> {
     fn get(&mut self, name: &[u8]) -> Option<Vec<u8>> {
-        self.0.vars.get(name).map(<[u8]>::to_vec)
+        self.0.var_scalar(name)
     }
     fn set(&mut self, name: &[u8], value: i64) -> Result<(), String> {
         self.0
             .vars
             .set(name, value.to_string())
             .map_err(|_| format!("{}: readonly variable", lossy(name)))
+    }
+    fn get_elem(&mut self, name: &[u8], sub: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        if self.0.is_assoc(name) {
+            return Ok(self.0.vars.get_key(name, sub).map(<[u8]>::to_vec));
+        }
+        let i = arith::eval(sub, self)?;
+        Ok(self.0.var_index(name, i))
+    }
+    fn set_elem(&mut self, name: &[u8], sub: &[u8], value: i64) -> Result<(), String> {
+        let v = value.to_string().into_bytes();
+        let r = if self.0.is_assoc(name) {
+            self.0.vars.set_key(name, sub.to_vec(), v)
+        } else {
+            let i = arith::eval(sub, self)?;
+            self.0.vars.set_index(name, i, v)
+        };
+        r.map_err(|e| match e {
+            crate::vars::VarError::ReadOnly => format!("{}: readonly variable", lossy(name)),
+            crate::vars::VarError::BadSubscript => {
+                format!("{}[{}]: bad array subscript", lossy(name), lossy(sub))
+            }
+        })
     }
 }
 
@@ -179,18 +257,23 @@ impl Shell {
                 }
                 WordPart::Quoted(s) => f.quoted(s),
                 WordPart::DQuote(inner) => {
+                    let was_used = f.used;
                     f.used = true;
-                    let only_at = matches!(inner.as_slice(), [WordPart::Param(p)] if p.name == b"@" && p.op == ParamOp::Plain);
-                    if only_at && self.positional.is_empty() {
-                        // "$@" with no parameters: no field at all.
-                        f.used = !f.text.is_empty();
-                        continue;
-                    }
+                    f.at_empty = false;
                     self.expand_parts(inner, f, ctx, true)?;
+                    if f.at_empty && matches!(inner.as_slice(), [WordPart::Param(_)]) {
+                        // "$@", "${a[@]}" with no elements: no field at all.
+                        f.used = was_used || !f.text.is_empty();
+                    }
+                    f.at_empty = false;
                 }
                 WordPart::Tilde(user) => {
                     let home = if user.is_empty() {
                         self.vars.get(b"HOME").map(<[u8]>::to_vec)
+                    } else if user == b"+" {
+                        self.vars.get(b"PWD").map(<[u8]>::to_vec)
+                    } else if user == b"-" {
+                        self.vars.get(b"OLDPWD").map(<[u8]>::to_vec)
                     } else {
                         home_of(user)
                     };
@@ -203,6 +286,10 @@ impl Shell {
                     }
                 }
                 WordPart::Param(p) => self.expand_param(p, f, ctx, in_dq)?,
+                WordPart::Assign(a) => {
+                    let text = self.decl_assign_text(a)?;
+                    f.quoted(&text);
+                }
                 WordPart::CmdSub(prog) => {
                     let out = self.command_substitution(prog);
                     self.emit(f, &out, ctx, in_dq);
@@ -250,7 +337,8 @@ impl Shell {
         }
     }
 
-    /// The value of a parameter, `None` when unset.
+    /// The value of a parameter, `None` when unset: a special parameter,
+    /// a positional one, or a variable (element 0 of an array).
     pub fn param_value(&self, name: &[u8]) -> Option<Vec<u8>> {
         match name {
             b"?" => Some(self.status.to_string().into_bytes()),
@@ -284,16 +372,142 @@ impl Shell {
                 let i: usize = std::str::from_utf8(n).ok()?.parse().ok()?;
                 self.positional.get(i.checked_sub(1)?).cloned()
             }
-            // An array in bash; its first element until arrays exist.
-            b"PIPESTATUS" => Some(
-                self.pipestatus
-                    .first()
-                    .copied()
-                    .unwrap_or(0)
-                    .to_string()
-                    .into_bytes(),
-            ),
-            n => self.vars.get(n).map(<[u8]>::to_vec),
+            n => self.var_scalar(n),
+        }
+    }
+
+    /// The name and subscript a parameter expansion reads, after `${!x}`
+    /// indirection.
+    fn param_target(&mut self, p: &Param) -> Result<Target, Flow> {
+        let index = match &p.index {
+            None => None,
+            Some(Subscript::At) => Some(Sel::At),
+            Some(Subscript::Star) => Some(Sel::Star),
+            Some(Subscript::Expr(w)) => Some(Sel::Text(self.expand_string(w)?)),
+        };
+        let t = Target {
+            name: p.name.clone(),
+            index,
+        };
+        if !p.indirect {
+            return Ok(t);
+        }
+        let r = match self.lookup(&t)? {
+            PVal::One(v) => v,
+            PVal::List(items, _) => (!items.is_empty()).then(|| items.join(&b' ')),
+        };
+        let Some(r) = r.filter(|r| !r.is_empty()) else {
+            self.error(format!("{}: invalid indirect expansion", lossy(&p.name)));
+            return Err(self.expansion_failure());
+        };
+        if let Some((base, sub)) = crate::vars::split_subscript(&r)
+            && is_name(base)
+        {
+            return Ok(Target {
+                name: base.to_vec(),
+                index: Some(match sub {
+                    b"@" => Sel::At,
+                    b"*" => Sel::Star,
+                    s => Sel::Text(s.to_vec()),
+                }),
+            });
+        }
+        let special = r.len() == 1 && b"@*#?-$!0".contains(&r[0]);
+        if is_name(&r) || special || r.iter().all(u8::is_ascii_digit) {
+            return Ok(Target {
+                name: r,
+                index: None,
+            });
+        }
+        self.error(format!("{}: invalid variable name", lossy(&r)));
+        Err(self.expansion_failure())
+    }
+
+    /// One element of an array: by key, or by arithmetic index.
+    fn element(&mut self, name: &[u8], sub: &[u8]) -> Result<Option<Vec<u8>>, Flow> {
+        if self.is_assoc(name) {
+            return Ok(self.with_value(name, |v| match v {
+                Some(crate::vars::Value::Assoc(a)) => a.get(sub).map(<[u8]>::to_vec),
+                _ => None,
+            }));
+        }
+        let i = match self.arith(sub) {
+            Ok(i) => i,
+            Err(e) => {
+                self.error(format!("{}: {e}", lossy(sub.trim_ascii())));
+                return Err(self.expansion_failure());
+            }
+        };
+        if i < 0 {
+            let end = self.with_value(name, |v| match v {
+                Some(crate::vars::Value::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
+                Some(_) => 1,
+                None => 0,
+            });
+            if end + i < 0 {
+                if end > 0 {
+                    self.error(format!("{}: bad array subscript", lossy(name)));
+                }
+                return Ok(None);
+            }
+        }
+        Ok(self.var_index(name, i))
+    }
+
+    /// The value(s) of a target.
+    fn lookup(&mut self, t: &Target) -> Result<PVal, Flow> {
+        let name = t.name.as_slice();
+        Ok(match &t.index {
+            None if name == b"@" || name == b"*" => {
+                PVal::List(self.positional.clone(), name == b"*")
+            }
+            None => PVal::One(self.param_value(name)),
+            Some(Sel::At) => PVal::List(self.var_values(name).unwrap_or_default(), false),
+            Some(Sel::Star) => PVal::List(self.var_values(name).unwrap_or_default(), true),
+            Some(Sel::Text(sub)) => PVal::One(self.element(name, sub)?),
+        })
+    }
+
+    /// Adds a list of values: separate fields in `"${a[@]}"`, joined in
+    /// `"${a[*]}"`, each split when unquoted.
+    fn emit_list(&self, f: &mut Fields, items: &[Vec<u8>], star: bool, ctx: Ctx, in_dq: bool) {
+        if in_dq && ctx == Ctx::Fields && !star {
+            if items.is_empty() {
+                f.at_empty = true;
+            }
+            for (i, a) in items.iter().enumerate() {
+                if i > 0 {
+                    f.finish(true);
+                }
+                f.quoted(a);
+            }
+            return;
+        }
+        if !in_dq && ctx == Ctx::Fields {
+            let ifs = self.ifs();
+            for (i, a) in items.iter().enumerate() {
+                if i > 0 {
+                    f.finish(false);
+                }
+                f.split(a, &ifs);
+            }
+            return;
+        }
+        let sep = if star {
+            match self.vars.get(b"IFS") {
+                Some(ifs) => ifs.first().map_or(Vec::new(), |c| vec![*c]),
+                None => b" ".to_vec(),
+            }
+        } else {
+            b" ".to_vec()
+        };
+        self.emit(f, &items.join(&sep[..]), ctx, in_dq);
+    }
+
+    fn emit_pval(&self, f: &mut Fields, v: PVal, ctx: Ctx, in_dq: bool) {
+        match v {
+            PVal::One(v) => self.emit(f, &v.unwrap_or_default(), ctx, in_dq),
+            PVal::List(items, star) => self.emit_list(f, &items, star, ctx, in_dq),
         }
     }
 
@@ -304,41 +518,79 @@ impl Shell {
         ctx: Ctx,
         in_dq: bool,
     ) -> Result<(), Flow> {
-        let name = p.name.as_slice();
-        let is_list = name == b"@" || name == b"*";
-        let value = self.param_value(name);
-        let set = value.is_some() && !(is_list && self.positional.is_empty());
-        let empty = value.as_ref().is_none_or(|v| v.is_empty());
-
         match &p.op {
-            ParamOp::Plain => {}
+            ParamOp::Names(at) => {
+                let mut names: Vec<Vec<u8>> = self
+                    .vars
+                    .iter()
+                    .filter(|(k, v)| k.starts_with(&p.name) && (v.value.is_some() || v.dynamic))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                names.sort();
+                self.emit_list(f, &names, !at, ctx, in_dq);
+                return Ok(());
+            }
+            ParamOp::Keys => {
+                let keys = self.var_keys(&p.name);
+                let star = p.index == Some(Subscript::Star);
+                self.emit_list(f, &keys, star, ctx, in_dq);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let t = self.param_target(p)?;
+        if let ParamOp::Substring(off, len) = &p.op {
+            let v = self.substring(&t, off, len.as_ref())?;
+            self.emit_pval(f, v, ctx, in_dq);
+            return Ok(());
+        }
+        let val = self.lookup(&t)?;
+        let name = t.name.as_slice();
+        let is_list = matches!(val, PVal::List(..));
+        let (set, empty) = match &val {
+            PVal::One(v) => (v.is_some(), v.as_ref().is_none_or(|v| v.is_empty())),
+            PVal::List(items, _) => (
+                !items.is_empty(),
+                items.len() <= 1 && items.iter().all(|i| i.is_empty()),
+            ),
+        };
+
+        let val = match &p.op {
+            ParamOp::Plain | ParamOp::Names(_) | ParamOp::Keys | ParamOp::Substring(..) => val,
             ParamOp::Length => {
-                if value.is_none() && self.opts.nounset && !is_list {
-                    return Err(self.unset_error(name));
-                }
-                let n = if is_list {
-                    self.positional.len()
-                } else {
-                    value
+                let n = match &val {
+                    PVal::One(None) if self.opts.nounset => return Err(self.unset_error(name)),
+                    PVal::One(v) => v
                         .as_ref()
-                        .map_or(0, |v| String::from_utf8_lossy(v).chars().count())
+                        .map_or(0, |v| String::from_utf8_lossy(v).chars().count()),
+                    PVal::List(items, _) => items.len(),
                 };
                 self.emit(f, n.to_string().as_bytes(), ctx, in_dq);
                 return Ok(());
             }
             ParamOp::Default(colon, w) | ParamOp::Assign(colon, w) | ParamOp::Error(colon, w) => {
                 let missing = !set || (*colon && empty);
-                if missing {
+                if !missing {
+                    val
+                } else {
                     match &p.op {
                         ParamOp::Default(..) => return self.expand_parts(w, f, ctx, in_dq),
                         ParamOp::Assign(..) => {
-                            if !crate::parser::is_name(name) {
-                                self.error(format!("${}: cannot assign in this way", lossy(name)));
-                                return Err(self.expansion_failure());
-                            }
                             let v = self.expand_string(w)?;
-                            self.set_var(name, v.clone())?;
-                            self.emit(f, &v, ctx, in_dq);
+                            match &t.index {
+                                None if is_name(name) => self.assign_scalar(name, v, false)?,
+                                Some(Sel::Text(sub)) => self.assign_element(name, sub, v, false)?,
+                                _ => {
+                                    self.error(format!(
+                                        "${}: cannot assign in this way",
+                                        lossy(name)
+                                    ));
+                                    return Err(self.expansion_failure());
+                                }
+                            }
+                            // The value as stored (attributes applied).
+                            let v = self.lookup(&t)?;
+                            self.emit_pval(f, v, ctx, in_dq);
                             return Ok(());
                         }
                         _ => {
@@ -348,7 +600,7 @@ impl Shell {
                             } else {
                                 lossy(&msg).into_owned()
                             };
-                            self.error(format!("{}: {msg}", lossy(name)));
+                            self.error(format!("{}: {msg}", lossy(&target_text(&t))));
                             return Err(self.expansion_failure());
                         }
                     }
@@ -365,48 +617,330 @@ impl Shell {
                 return Ok(());
             }
             ParamOp::TrimPrefix(longest, w) | ParamOp::TrimSuffix(longest, w) => {
-                let Some(v) = value else {
-                    if self.opts.nounset {
-                        return Err(self.unset_error(name));
-                    }
-                    return Ok(());
-                };
+                if matches!(val, PVal::One(None)) && self.opts.nounset {
+                    return Err(self.unset_error(name));
+                }
                 let pat = self.expand_pattern(w)?;
                 let prefix = matches!(p.op, ParamOp::TrimPrefix(..));
-                let out = trim(&v, &pat, prefix, *longest);
-                self.emit(f, out, ctx, in_dq);
-                return Ok(());
+                map_pval(val, |v| trim(v, &pat, prefix, *longest).to_vec())
             }
-        }
+            ParamOp::Replace(mode, pw, rw) => {
+                if matches!(val, PVal::One(None)) && self.opts.nounset {
+                    return Err(self.unset_error(name));
+                }
+                let pat = self.expand_pattern(pw)?;
+                let rep = match rw {
+                    Some(w) => self.replacement(w)?,
+                    None => Vec::new(),
+                };
+                map_pval(val, |v| replace(v, &pat, &rep, *mode))
+            }
+            ParamOp::Case(op, all, w) => {
+                if matches!(val, PVal::One(None)) && self.opts.nounset {
+                    return Err(self.unset_error(name));
+                }
+                let pat = self.expand_pattern(w)?;
+                map_pval(val, |v| case_map(v, *op, *all, &pat))
+            }
+            ParamOp::Transform(c) => match self.transform(&t, val, *c)? {
+                Some(v) => v,
+                None => return Ok(()),
+            },
+        };
 
         if !set && self.opts.nounset && !is_list {
             return Err(self.unset_error(name));
         }
-
-        // "$@": one field per parameter.
-        if name == b"@" && in_dq && ctx == Ctx::Fields {
-            for (i, a) in self.positional.iter().enumerate() {
-                if i > 0 {
-                    f.finish(true);
-                }
-                f.quoted(a);
-            }
-            return Ok(());
-        }
-        // Unquoted $@ and $*: each parameter split on its own.
-        if is_list && !in_dq && ctx == Ctx::Fields {
-            let ifs = self.ifs();
-            for (i, a) in self.positional.iter().enumerate() {
-                if i > 0 {
-                    f.finish(false);
-                }
-                f.split(a, &ifs);
-            }
-            return Ok(());
-        }
-        let v = value.unwrap_or_default();
-        self.emit(f, &v, ctx, in_dq);
+        self.emit_pval(f, val, ctx, in_dq);
         Ok(())
+    }
+
+    /// The replacement of `${v/pat/rep}`: text, and where an unquoted
+    /// `&` puts the matched text (bash 5.2's `patsub_replacement`).
+    fn replacement(&mut self, w: &Word) -> Result<Vec<RepPiece>, Flow> {
+        let mut out = Vec::new();
+        for part in w {
+            let unquoted = !matches!(part, WordPart::Quoted(_) | WordPart::DQuote(_));
+            let text = self.expand_string(&vec![part.clone()])?;
+            if !unquoted {
+                out.push(RepPiece::Text(text));
+                continue;
+            }
+            for (i, piece) in text.split(|&b| b == b'&').enumerate() {
+                if i > 0 {
+                    out.push(RepPiece::Match);
+                }
+                out.push(RepPiece::Text(piece.to_vec()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `${name:off:len}`.
+    fn substring(&mut self, t: &Target, off: &Word, len: Option<&Word>) -> Result<PVal, Flow> {
+        let num = |sh: &mut Shell, w: &Word| -> Result<i64, Flow> {
+            let text = sh.expand_string(w)?;
+            sh.arith(&text).map_err(|e| {
+                sh.error(format!("{}: {e}", lossy(text.trim_ascii())));
+                sh.expansion_failure()
+            })
+        };
+        let off = num(self, off)?;
+        let len = match len {
+            Some(w) => Some(num(self, w)?),
+            None => None,
+        };
+        let name = t.name.as_slice();
+        let neg_len = |sh: &Shell, l: i64| {
+            sh.error(format!("{l}: substring expression < 0"));
+            sh.expansion_failure()
+        };
+        let list = |items: Vec<Vec<u8>>, start: i64| -> Result<Vec<Vec<u8>>, i64> {
+            let n = items.len() as i64;
+            let start = if start < 0 { n + start } else { start };
+            if start < 0 || start >= n {
+                return Ok(Vec::new());
+            }
+            let end = match len {
+                None => n,
+                Some(l) if l < 0 => return Err(l),
+                Some(l) => n.min(start.saturating_add(l)),
+            };
+            Ok(items[start as usize..end as usize].to_vec())
+        };
+        match &t.index {
+            None if name == b"@" || name == b"*" => {
+                let mut items = vec![self.arg0.clone()];
+                items.extend(self.positional.iter().cloned());
+                match list(items, off) {
+                    Ok(v) => Ok(PVal::List(v, name == b"*")),
+                    Err(l) => Err(neg_len(self, l)),
+                }
+            }
+            Some(sel @ (Sel::At | Sel::Star)) => {
+                let star = matches!(sel, Sel::Star);
+                let r = self.with_value(name, |v| match v {
+                    None => Ok(Vec::new()),
+                    Some(crate::vars::Value::Indexed(m)) => {
+                        let top = m.keys().next_back().map_or(0, |k| k + 1);
+                        let start = if off < 0 { top + off } else { off };
+                        if start < 0 {
+                            return Ok(Vec::new());
+                        }
+                        let it = m.range(start..).map(|(_, v)| v.clone());
+                        match len {
+                            None => Ok(it.collect()),
+                            Some(l) if l < 0 => Err(l),
+                            Some(l) => Ok(it.take(l as usize).collect()),
+                        }
+                    }
+                    Some(v) => list(v.values(), off),
+                });
+                match r {
+                    Ok(v) => Ok(PVal::List(v, star)),
+                    Err(l) => Err(neg_len(self, l)),
+                }
+            }
+            _ => {
+                let PVal::One(v) = self.lookup(t)? else {
+                    return Ok(PVal::One(None));
+                };
+                let Some(v) = v else {
+                    if self.opts.nounset {
+                        return Err(self.unset_error(name));
+                    }
+                    return Ok(PVal::One(None));
+                };
+                let bounds = char_bounds(&v);
+                let n = bounds.len() as i64 - 1;
+                let start = if off < 0 { n + off } else { off };
+                if start < 0 || start > n {
+                    return Ok(PVal::One(Some(Vec::new())));
+                }
+                let end = match len {
+                    None => n,
+                    Some(l) if l < 0 => {
+                        let e = n + l;
+                        if e < start {
+                            return Err(neg_len(self, e - start));
+                        }
+                        e
+                    }
+                    Some(l) => n.min(start.saturating_add(l)),
+                };
+                Ok(PVal::One(Some(
+                    v[bounds[start as usize]..bounds[end as usize]].to_vec(),
+                )))
+            }
+        }
+    }
+
+    /// `${name@X}`. `None`: nothing to add.
+    fn transform(&mut self, t: &Target, val: PVal, c: u8) -> Result<Option<PVal>, Flow> {
+        let name = t.name.as_slice();
+        Ok(Some(match c {
+            b'Q' => map_pval(val, crate::params::quote_q),
+            b'E' => map_pval(val, ansi_c_unescape),
+            b'P' => {
+                let items = match val {
+                    PVal::One(v) => return Ok(Some(PVal::One(v.map(|v| self.prompt_expand(&v))))),
+                    PVal::List(items, star) => (items, star),
+                };
+                PVal::List(
+                    items.0.iter().map(|v| self.prompt_expand(v)).collect(),
+                    items.1,
+                )
+            }
+            b'U' => map_pval(val, |v| case_map(v, CaseOp::Upper, true, b"")),
+            b'L' => map_pval(val, |v| case_map(v, CaseOp::Lower, true, b"")),
+            b'u' => map_pval(val, |v| case_map(v, CaseOp::Upper, false, b"")),
+            b'a' => {
+                let resolved = self.vars.resolve(name).to_vec();
+                let flags = self
+                    .vars
+                    .var(&resolved)
+                    .map(|v| v.flags())
+                    .unwrap_or_default()
+                    .into_bytes();
+                match val {
+                    PVal::One(None) if !self.vars.exists(name) => PVal::One(None),
+                    PVal::One(_) => PVal::One(Some(flags)),
+                    PVal::List(items, star) => PVal::List(vec![flags; items.len()], star),
+                }
+            }
+            b'A' => {
+                if matches!(val, PVal::One(None)) || !is_name(name) {
+                    return Ok(None);
+                }
+                let resolved = self.vars.resolve(name).to_vec();
+                let var = self.vars.var(&resolved).cloned().unwrap_or_default();
+                let flags = var.flags();
+                let mut out = Vec::new();
+                match val {
+                    PVal::List(..) => {
+                        out.extend_from_slice(format!("declare -{flags} ").as_bytes());
+                        out.extend_from_slice(&resolved);
+                        if let Some(v) = &var.value {
+                            out.push(b'=');
+                            out.extend_from_slice(&crate::params::array_literal(v));
+                        }
+                    }
+                    PVal::One(v) => {
+                        if !flags.is_empty() {
+                            out.extend_from_slice(format!("declare -{flags} ").as_bytes());
+                        }
+                        out.extend_from_slice(&resolved);
+                        out.push(b'=');
+                        out.extend_from_slice(&crate::params::quote_q(&v.unwrap_or_default()));
+                    }
+                }
+                PVal::One(Some(out))
+            }
+            b'K' | b'k' => {
+                let PVal::List(..) = val else {
+                    return Ok(Some(map_pval(val, crate::params::quote_q)));
+                };
+                let pairs: Vec<(Vec<u8>, Vec<u8>)> = self.with_value(name, |v| match v {
+                    Some(v) => v.keys().into_iter().zip(v.values()).collect(),
+                    None => Vec::new(),
+                });
+                if c == b'k' {
+                    let mut items = Vec::new();
+                    for (k, v) in pairs {
+                        items.push(k);
+                        items.push(v);
+                    }
+                    PVal::List(items, false)
+                } else {
+                    let assoc = self.is_assoc(name);
+                    let mut out = Vec::new();
+                    for (i, (k, v)) in pairs.iter().enumerate() {
+                        if i > 0 && !assoc {
+                            out.push(b' ');
+                        }
+                        if assoc {
+                            out.extend_from_slice(&crate::params::quote_key(k));
+                        } else {
+                            out.extend_from_slice(k);
+                        }
+                        out.push(b' ');
+                        out.extend_from_slice(&crate::params::quote_dq(v));
+                        if assoc {
+                            out.push(b' ');
+                        }
+                    }
+                    PVal::One(Some(out))
+                }
+            }
+            _ => val,
+        }))
+    }
+
+    /// Prompt expansion for `${v@P}`: the common backslash escapes of
+    /// `PS1`.
+    pub fn prompt_expand(&self, raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] != b'\\' || i + 1 >= raw.len() {
+                out.push(raw[i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            match raw[i] {
+                b'u' => out.extend_from_slice(self.vars.get(b"USER").unwrap_or_default()),
+                b'h' | b'H' => {
+                    let host = self.vars.get(b"HOSTNAME").unwrap_or_default();
+                    if raw[i] == b'h' {
+                        out.extend_from_slice(host.split(|&b| b == b'.').next().unwrap_or(host));
+                    } else {
+                        out.extend_from_slice(host);
+                    }
+                }
+                b'w' | b'W' => {
+                    let pwd = self.vars.get(b"PWD").unwrap_or_default().to_vec();
+                    let home = self.vars.get(b"HOME").unwrap_or_default();
+                    let shown = if !home.is_empty()
+                        && pwd.starts_with(home)
+                        && (pwd.len() == home.len() || pwd[home.len()] == b'/')
+                    {
+                        let mut s = b"~".to_vec();
+                        s.extend_from_slice(&pwd[home.len()..]);
+                        s
+                    } else {
+                        pwd
+                    };
+                    if raw[i] == b'W' && shown != b"/" {
+                        out.extend_from_slice(
+                            shown.rsplit(|&b| b == b'/').next().unwrap_or(&shown),
+                        );
+                    } else {
+                        out.extend_from_slice(&shown);
+                    }
+                }
+                b'$' => out.push(if oscall::process::linux::effective_user_id() == 0 {
+                    b'#'
+                } else {
+                    b'$'
+                }),
+                b's' => out.extend_from_slice(b"azsh"),
+                b'v' => out.extend_from_slice(b"5.2"),
+                b'V' => out.extend_from_slice(b"5.2.0"),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b'a' => out.push(7),
+                b'e' => out.push(27),
+                b'\\' => out.push(b'\\'),
+                b'[' | b']' => {}
+                c => {
+                    out.push(b'\\');
+                    out.push(c);
+                }
+            }
+            i += 1;
+        }
+        out
     }
 
     fn unset_error(&self, name: &[u8]) -> Flow {
@@ -532,6 +1066,203 @@ fn trim<'a>(v: &'a [u8], pat: &[u8], prefix: bool, longest: bool) -> &'a [u8] {
         };
         cut.map_or(v, |i| &v[..offs[i]])
     }
+}
+
+/// A pattern of a `${...}` operator, compiled.
+fn op_pattern(pat: &[u8]) -> glob::Pattern {
+    glob::Pattern::new(
+        pat,
+        glob::MatchOpts {
+            extglob: true,
+            ..glob::MatchOpts::default()
+        },
+    )
+}
+
+/// `${v/pat/rep}` on one value.
+fn replace(v: &[u8], pat: &[u8], rep: &[RepPiece], mode: ReplaceMode) -> Vec<u8> {
+    let render = |out: &mut Vec<u8>, m: &[u8]| {
+        for p in rep {
+            match p {
+                RepPiece::Text(t) => out.extend_from_slice(t),
+                RepPiece::Match => out.extend_from_slice(m),
+            }
+        }
+    };
+    if pat.is_empty() && matches!(mode, ReplaceMode::First | ReplaceMode::All) {
+        return v.to_vec();
+    }
+    let p = op_pattern(pat);
+    let mut out = Vec::new();
+    match mode {
+        ReplaceMode::Prefix | ReplaceMode::Suffix => {
+            let prefix = mode == ReplaceMode::Prefix;
+            let Some((s, e)) = p.find(v, true, prefix, !prefix) else {
+                return v.to_vec();
+            };
+            out.extend_from_slice(&v[..s]);
+            render(&mut out, &v[s..e]);
+            out.extend_from_slice(&v[e..]);
+        }
+        ReplaceMode::First | ReplaceMode::All => {
+            let mut pos = 0;
+            while pos < v.len() {
+                let Some((s, e)) = p.find(&v[pos..], true, false, false) else {
+                    break;
+                };
+                if e > s {
+                    out.extend_from_slice(&v[pos..pos + s]);
+                    render(&mut out, &v[pos + s..pos + e]);
+                    pos += e;
+                    if mode == ReplaceMode::First {
+                        break;
+                    }
+                } else {
+                    // An empty match: replaced too, then one character
+                    // is stepped over.
+                    out.extend_from_slice(&v[pos..pos + s]);
+                    render(&mut out, b"");
+                    if mode == ReplaceMode::First {
+                        pos += s;
+                        break;
+                    }
+                    let step = char_bounds(&v[pos + s..]).get(1).copied().unwrap_or(1);
+                    let end = (pos + s + step).min(v.len());
+                    out.extend_from_slice(&v[pos + s..end]);
+                    pos = end;
+                }
+            }
+            out.extend_from_slice(&v[pos.min(v.len())..]);
+        }
+    }
+    out
+}
+
+/// The byte offsets of the characters of `v` (UTF-8; a byte that is not
+/// valid UTF-8 is one character), and its length at the end.
+fn char_bounds(v: &[u8]) -> Vec<usize> {
+    let mut b = Vec::with_capacity(v.len() + 1);
+    let mut i = 0;
+    while i < v.len() {
+        b.push(i);
+        let len = match v[i] {
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => 1,
+        };
+        let ok = i + len <= v.len() && v[i + 1..i + len].iter().all(|&c| c & 0xc0 == 0x80);
+        i += if ok { len } else { 1 };
+    }
+    b.push(v.len());
+    b
+}
+
+/// `${v^pat}`, `${v^^pat}`, `${v,pat}`, `${v~pat}`... on one value: the
+/// characters matching `pat` (any, when empty) change case; only the
+/// first character unless `all`.
+pub(crate) fn case_map(v: &[u8], op: CaseOp, all: bool, pat: &[u8]) -> Vec<u8> {
+    let bounds = char_bounds(v);
+    let p = (!pat.is_empty()).then(|| op_pattern(pat));
+    let mut out = Vec::with_capacity(v.len());
+    for (k, w) in bounds.windows(2).enumerate() {
+        let ch = &v[w[0]..w[1]];
+        if (k > 0 && !all) || !p.as_ref().is_none_or(|p| p.matches(ch)) {
+            out.extend_from_slice(ch);
+            continue;
+        }
+        let Some(c) = std::str::from_utf8(ch).ok().and_then(|s| s.chars().next()) else {
+            out.extend_from_slice(ch);
+            continue;
+        };
+        let upper = match op {
+            CaseOp::Upper => true,
+            CaseOp::Lower => false,
+            CaseOp::Toggle => !c.is_uppercase(),
+        };
+        let mut conv: Vec<char> = if upper {
+            c.to_uppercase().collect()
+        } else {
+            c.to_lowercase().collect()
+        };
+        if conv.len() != 1 {
+            conv = vec![c];
+        }
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(conv[0].encode_utf8(&mut buf).as_bytes());
+    }
+    out
+}
+
+/// The backslash escapes of `$'...'` (for `${v@E}`).
+pub(crate) fn ansi_c_unescape(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        i += 1;
+        if c != b'\\' || i >= s.len() {
+            out.push(c);
+            continue;
+        }
+        let e = s[i];
+        i += 1;
+        let digits = |i: &mut usize, max: usize, radix: u32| -> Option<u32> {
+            let mut v = 0u32;
+            let mut n = 0;
+            while n < max
+                && *i < s.len()
+                && let Some(d) = (s[*i] as char).to_digit(radix)
+            {
+                v = v * radix + d;
+                *i += 1;
+                n += 1;
+            }
+            (n > 0).then_some(v)
+        };
+        match e {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'a' => out.push(7),
+            b'b' => out.push(8),
+            b'e' | b'E' => out.push(27),
+            b'f' => out.push(12),
+            b'v' => out.push(11),
+            b'\\' | b'\'' | b'"' | b'?' => out.push(e),
+            b'0'..=b'7' => {
+                i -= 1;
+                let v = digits(&mut i, 3, 8).unwrap_or(0);
+                out.push(v as u8);
+            }
+            b'x' => match digits(&mut i, 2, 16) {
+                Some(v) => out.push(v as u8),
+                None => out.extend_from_slice(b"\\x"),
+            },
+            b'u' | b'U' => {
+                let max = if e == b'u' { 4 } else { 8 };
+                match digits(&mut i, max, 16).and_then(char::from_u32) {
+                    Some(ch) => {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => {
+                        out.push(b'\\');
+                        out.push(e);
+                    }
+                }
+            }
+            b'c' if i < s.len() => {
+                out.push(s[i] & 0x1f);
+                i += 1;
+            }
+            _ => {
+                out.push(b'\\');
+                out.push(e);
+            }
+        }
+    }
+    out
 }
 
 /// The home directory of `user`, from `/etc/passwd`.
