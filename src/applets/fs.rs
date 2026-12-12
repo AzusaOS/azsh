@@ -2365,6 +2365,22 @@ fn mount_of(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     best
 }
 
+/// The type of the filesystem holding `path` (`find -fstype`, `%F`).
+pub(super) fn mount_type(path: &[u8]) -> Option<Vec<u8>> {
+    mount_of(path).map(|m| m.1)
+}
+
+/// [`pad_field`] for `find -printf`.
+pub(super) fn pad_text(
+    text: &[u8],
+    flags: &[u8],
+    width: Option<usize>,
+    prec: Option<usize>,
+    numeric: bool,
+) -> Vec<u8> {
+    pad_field(text, flags, width, prec, numeric)
+}
+
 /// Pads `text` as printf would with `flags`, `width` and `prec`
 /// (`numeric`: precision is a minimum of digits, `0` pads with zeros).
 fn pad_field(
@@ -2864,77 +2880,127 @@ pub fn stat(argv: &[Vec<u8>]) -> i32 {
 
 // ---- mktemp -----------------------------------------------------------------------
 
-/// `mktemp [-d] [-u] [-q] [-p DIR | -t] [TEMPLATE]`
+/// `mktemp [-d] [-u] [-q] [-p DIR | -t] [--suffix=SUFF] [TEMPLATE]`
 pub fn mktemp(argv: &[Vec<u8>]) -> i32 {
-    let mut dir_mode = false;
-    let mut dry = false;
-    let mut quiet = false;
-    let mut tmpdir: Option<Vec<u8>> = None;
-    let mut use_tmpdir = false;
-    let mut template: Option<Vec<u8>> = None;
-    let mut i = 1;
-    while let Some(a) = argv.get(i) {
-        match a.as_slice() {
-            b"-p" | b"--tmpdir" => {
-                i += 1;
-                tmpdir = argv.get(i).cloned();
-                use_tmpdir = true;
-            }
-            _ if a.starts_with(b"--tmpdir=") => {
-                tmpdir = Some(a[9..].to_vec());
-                use_tmpdir = true;
-            }
-            _ if a.starts_with(b"-") && a.len() > 1 => {
-                for &c in &a[1..] {
-                    match c {
-                        b'd' => dir_mode = true,
-                        b'u' => dry = true,
-                        b'q' => quiet = true,
-                        b't' => use_tmpdir = true,
-                        _ => {
-                            err("mktemp", format!("invalid option -- '{}'", c as char));
-                            return 1;
-                        }
-                    }
-                }
-            }
-            _ => template = Some(a.clone()),
-        }
-        i += 1;
+    const LONG: &[LongOpt] = &[
+        ("directory", b'd', No),
+        ("dry-run", b'u', No),
+        ("quiet", b'q', No),
+        ("suffix", 0x80, Yes),
+        ("tmpdir", b'p', Optional),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("mktemp", argv, "dp:qtuV", LONG, false) else {
+        return 1;
+    };
+    if let Some(r) = help_or_version("mktemp", &opts, "[OPTION]... [TEMPLATE]") {
+        return r;
     }
-    let explicit = template.is_some();
-    let template = template.unwrap_or_else(|| b"tmp.XXXXXXXXXX".to_vec());
+    let (mut dir_mode, mut dry, mut quiet, mut use_tmpdir, mut t_flag) =
+        (false, false, false, false, false);
+    let mut tmpdir: Option<Vec<u8>> = None;
+    let mut suffix: Option<Vec<u8>> = None;
+    for (c, v) in &opts {
+        match c {
+            b'd' => dir_mode = true,
+            b'u' => dry = true,
+            b'q' => quiet = true,
+            b't' => {
+                use_tmpdir = true;
+                t_flag = true;
+            }
+            b'p' => {
+                use_tmpdir = true;
+                tmpdir = v.clone();
+            }
+            0x80 => suffix = v.clone(),
+            _ => {}
+        }
+    }
+    if ops.len() > 1 {
+        return usage("mktemp", "too many templates");
+    }
+    let explicit = !ops.is_empty();
+    let mut template = ops
+        .first()
+        .cloned()
+        .unwrap_or_else(|| b"tmp.XXXXXXXXXX".to_vec());
+    let complain = |msg: String| {
+        if !quiet {
+            err("mktemp", msg);
+        }
+        1
+    };
+    // What follows the last X's is a suffix.
+    let mut suffix = suffix.unwrap_or_default();
+    if suffix.is_empty() && !template.ends_with(b"X") {
+        if let Some(last_x) = template.iter().rposition(|&b| b == b'X') {
+            suffix = template[last_x + 1..].to_vec();
+            template.truncate(last_x + 1);
+        }
+    } else if !suffix.is_empty() && !template.ends_with(b"X") {
+        let mut full = template.clone();
+        full.extend_from_slice(&suffix);
+        return complain(format!(
+            "with --suffix, template {} must end in X",
+            quote(&full)
+        ));
+    }
+    if suffix.contains(&b'/') {
+        return complain(format!(
+            "invalid suffix {}, contains directory separator",
+            quote(&suffix)
+        ));
+    }
     let xs = template.iter().rev().take_while(|&&b| b == b'X').count();
     if xs < 3 {
-        if !quiet {
-            err(
-                "mktemp",
-                format!(
-                    "too few X's in template '{}'",
-                    String::from_utf8_lossy(&template)
-                ),
-            );
-        }
-        return 1;
+        return complain(format!("too few X's in template {}", quote(&template)));
+    }
+    if t_flag && explicit && template.contains(&b'/') {
+        return complain(format!(
+            "invalid template, {}, contains directory separator",
+            quote(&template)
+        ));
     }
     let base_dir = if use_tmpdir || !explicit {
-        let d = tmpdir
-            .filter(|d| !d.is_empty())
-            .or_else(|| super::getenv(b"TMPDIR").filter(|d| !d.is_empty()))
-            .unwrap_or_else(|| b"/tmp".to_vec());
-        Some(d)
+        let d = if t_flag {
+            super::getenv(b"TMPDIR")
+                .filter(|d| !d.is_empty())
+                .or(tmpdir.filter(|d| !d.is_empty()))
+        } else {
+            tmpdir
+                .filter(|d| !d.is_empty())
+                .or_else(|| super::getenv(b"TMPDIR").filter(|d| !d.is_empty()))
+        };
+        if explicit && template.starts_with(b"/") && !t_flag {
+            return complain(format!(
+                "invalid template, {}; with --tmpdir, it may not be absolute",
+                quote(&template)
+            ));
+        }
+        Some(d.unwrap_or_else(|| b"/tmp".to_vec()))
     } else {
         None
+    };
+    let shown = {
+        let mut t = match &base_dir {
+            Some(d) => join(d, &template),
+            None => template.clone(),
+        };
+        t.extend_from_slice(&suffix);
+        t
     };
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     for _ in 0..100 {
         let mut name = template.clone();
         let n = name.len();
-        let mut r = [0u8; 32];
+        let mut r = [0u8; 64];
         let _ = oscall::rand::fill(&mut r);
         for (k, b) in name[n - xs..].iter_mut().enumerate() {
-            *b = CHARS[usize::from(r[k % 32]) % CHARS.len()];
+            *b = CHARS[usize::from(r[k % 64]) % CHARS.len()];
         }
+        name.extend_from_slice(&suffix);
         let path = match &base_dir {
             Some(d) => join(d, &name),
             None => name,
@@ -2946,12 +3012,13 @@ pub fn mktemp(argv: &[Vec<u8>]) -> i32 {
         } else if dir_mode {
             match fs::create_dir_with_mode(&path[..], 0o700) {
                 Ok(()) => {}
-                Err(e) if e.raw_os_error() == 17 => continue,
+                Err(e) if e.raw_os_error() == EEXIST => continue,
                 Err(e) => {
-                    if !quiet {
-                        fail("mktemp", &path, e);
-                    }
-                    return 1;
+                    return complain(format!(
+                        "failed to create directory via template {}: {}",
+                        quote(&shown),
+                        sys::strerror(e)
+                    ));
                 }
             }
         } else {
@@ -2961,19 +3028,13 @@ pub fn mktemp(argv: &[Vec<u8>]) -> i32 {
                 .mode(0o600);
             match fs::open(&path[..], &o) {
                 Ok(h) => drop(h),
-                Err(e) if e.raw_os_error() == 17 => continue,
+                Err(e) if e.raw_os_error() == EEXIST => continue,
                 Err(e) => {
-                    if !quiet {
-                        err(
-                            "mktemp",
-                            format!(
-                                "failed to create file via template '{}': {}",
-                                String::from_utf8_lossy(&template),
-                                sys::strerror(e)
-                            ),
-                        );
-                    }
-                    return 1;
+                    return complain(format!(
+                        "failed to create file via template {}: {}",
+                        quote(&shown),
+                        sys::strerror(e)
+                    ));
                 }
             }
         }

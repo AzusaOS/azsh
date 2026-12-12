@@ -611,3 +611,17 @@ fn text_utils_gnu() {
         "nonex\nrc=1\nreadlink: s.txt: Invalid argument\n../s.txt\ns.txt\n/etc\nrealpath: dang: No such file or directory\ns.txt 23 regular file 644 1\nd 0 directory 755 1\nl 5 symbolic link 777 1\n       s.t|23|23   |00023|0644\nstat: cannot statx 'nonex': No such file or directory\n16\nrc=0\n",
     );
 }
+
+#[test]
+fn find_and_misc_gnu() {
+    check(
+        "mkdir -p d/sub/deep e; touch d/a.c d/b.h d/sub/c.c d/sub/deep/x .h; ln -s a.c d/l; echo data > d/sz; chmod 755 d/b.h; touch -d @1000 d/old",
+        "(find d -name \"*.c\" | sort; find d -type l; find d -empty | sort; find d -perm 755; find nonex; echo rc=$?; find d -foo; find d -name; find d -printf \"%p %s %f %h %d %y %m\\n\" | sort; find d -regex \".*\\.c\" | sort; find d -regextype posix-extended -regex \"d/(a|b)\\..*\" | sort; find d -quit; find d -samefile d/a.c; find d/sub -print -quit; find d -name \"*.c\" -exec echo X {} \\; | sort; find d -type f -newermt 2000-01-01 | wc -l) 2>&1",
+        "d/a.c\nd/sub/c.c\nd/l\nd/a.c\nd/b.h\nd/old\nd/sub/c.c\nd/sub/deep/x\nd\nd/sub\nd/sub/deep\nd/b.h\nfind: 'nonex': No such file or directory\nrc=1\nfind: unknown predicate `-foo'\nfind: missing argument to `-name'\nd 30 d . 0 d 755\nd/a.c 0 a.c d 1 f 644\nd/b.h 0 b.h d 1 f 755\nd/l 3 l d 1 l 777\nd/old 0 old d 1 f 644\nd/sub 14 sub d 1 d 755\nd/sub/c.c 0 c.c d/sub 2 f 644\nd/sub/deep 2 deep d/sub 2 d 755\nd/sub/deep/x 0 x d/sub/deep 3 f 644\nd/sz 5 sz d 1 f 644\nd/a.c\nd/sub/c.c\nd/a.c\nd/b.h\nd/a.c\nd/sub\nX d/a.c\nX d/sub/c.c\n5\n",
+    );
+    check(
+        "",
+        "(mktemp XXX | wc -c; echo rc=$?; mktemp -t a/bXXX; mktemp --suffix=x aXX; mktemp a b; sleep; sleep x; echo rc=$?; sleep 0.1s 0; id nosuchuser) 2>&1",
+        "4\nrc=0\nmktemp: invalid template, 'a/bXXX', contains directory separator\nmktemp: too few X's in template 'aXX'\nmktemp: too many templates\nTry 'mktemp --help' for more information.\nsleep: missing operand\nTry 'sleep --help' for more information.\nsleep: invalid time interval 'x'\nTry 'sleep --help' for more information.\nrc=1\nid: 'nosuchuser': no such user\n",
+    );
+}

@@ -147,6 +147,21 @@ pub(super) fn mode_string_raw(mode: u32, t: char) -> String {
     s
 }
 
+/// The type letter `ls -l` shows (`find -ls`, `%y`).
+pub(super) fn type_letter(m: &Metadata) -> char {
+    type_char(m)
+}
+
+/// A user (or group) name, the number when it has none.
+pub(super) fn user_name(cache: &mut Vec<(bool, u32, String)>, group: bool, id: u32) -> String {
+    id_name(cache, group, id)
+}
+
+/// The date column of `ls -l` in local time (`find -ls`).
+pub(super) fn ls_date(secs: i64, nanos: u32, now: i64) -> String {
+    date(secs, nanos, now, getenv(b"TZ").as_deref(), b"locale")
+}
+
 fn type_char(m: &Metadata) -> char {
     match m.file_type() {
         FileType::Directory => 'd',

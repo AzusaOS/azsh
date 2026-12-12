@@ -708,13 +708,27 @@ pub fn dirname(argv: &[Vec<u8>]) -> i32 {
     i32::from(sys::write_all(1, &out).is_err())
 }
 
+/// `sleep NUMBER[SUFFIX]...` (`inf` sleeps until interrupted).
 pub fn sleep(argv: &[Vec<u8>]) -> i32 {
-    let mut total = 0f64;
-    if argv.len() < 2 {
+    use super::HasArg::No;
+    const LONG: &[super::LongOpt] = &[("help", b'h', No), ("version", b'V', No)];
+    let Some((opts, ops)) = super::getopt("sleep", argv, "", LONG, false) else {
+        return 1;
+    };
+    if opts.iter().any(|o| o.0 == b'h') {
+        return super::help("sleep", "NUMBER[SUFFIX]...");
+    }
+    if opts.iter().any(|o| o.0 == b'V') {
+        return super::version("sleep");
+    }
+    if ops.is_empty() {
         err("sleep", "missing operand");
+        super::usage_hint("sleep");
         return 1;
     }
-    for a in &argv[1..] {
+    let mut total = 0f64;
+    let mut bad = false;
+    for a in &ops {
         let s = String::from_utf8_lossy(a);
         let (num, mult) = match s.chars().last() {
             Some('s') => (&s[..s.len() - 1], 1.0),
@@ -723,19 +737,38 @@ pub fn sleep(argv: &[Vec<u8>]) -> i32 {
             Some('d') => (&s[..s.len() - 1], 86400.0),
             _ => (&s[..], 1.0),
         };
+        let ok = !num.is_empty()
+            && !num.eq_ignore_ascii_case("nan")
+            && num
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
         match num.parse::<f64>() {
-            Ok(v) if v >= 0.0 => total += v * mult,
+            Ok(v) if ok && v >= 0.0 => total += v * mult,
             _ => {
-                err("sleep", format!("invalid time interval '{s}'"));
-                return 1;
+                err(
+                    "sleep",
+                    format!("invalid time interval {}", super::quote(a)),
+                );
+                bad = true;
             }
         }
     }
-    match oscall::time::sleep(std::time::Duration::from_secs_f64(total)) {
-        Ok(()) => 0,
-        Err(e) => {
-            err("sleep", sys::strerror(e));
-            1
-        }
+    if bad {
+        super::usage_hint("sleep");
+        return 1;
     }
+    // In steps, so that an interrupt is seen (and `inf` works).
+    let mut left = total;
+    while left > 0.0 {
+        if crate::trap::is_pending(sys::sig::SIGINT) || crate::trap::is_pending(15) {
+            return 130;
+        }
+        let step = left.min(1.0);
+        if let Err(e) = oscall::time::sleep(std::time::Duration::from_secs_f64(step)) {
+            err("sleep", sys::strerror(e));
+            return 1;
+        }
+        left -= step;
+    }
+    0
 }

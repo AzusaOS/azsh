@@ -315,10 +315,7 @@ pub fn id(argv: &[Vec<u8>]) -> i32 {
                 (u, g, groups_of(&name, g))
             }
             None => {
-                err(
-                    "id",
-                    format!("'{}': no such user", String::from_utf8_lossy(user)),
-                );
+                err("id", format!("{}: no such user", super::quote(user)));
                 return 1;
             }
         },

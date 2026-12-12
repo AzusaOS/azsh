@@ -662,6 +662,18 @@ fn version(name: &str) -> i32 {
     i32::from(sys::write_all(1, line.as_bytes()).is_err())
 }
 
+/// The name of user or group `id` in `/etc/passwd` or `/etc/group`.
+fn sysinfo_id_name(file: &str, id: u32) -> Option<Vec<u8>> {
+    let data = std::fs::read(file).ok()?;
+    let want = id.to_string();
+    data.split(|&b| b == b'\n').find_map(|l| {
+        let mut f = l.split(|&b| b == b':');
+        let name = f.next()?;
+        f.next()?;
+        (f.next()? == want.as_bytes()).then(|| name.to_vec())
+    })
+}
+
 /// Borrows descriptor `fd` (open for as long as the borrow is used).
 fn fd_handle(fd: i32) -> oscall::BorrowedHandle<'static> {
     // SAFETY: descriptors are process-global; a closed one only makes a

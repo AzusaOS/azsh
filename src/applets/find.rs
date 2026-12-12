@@ -28,7 +28,38 @@ enum Expr {
     Delete,
     Quit,
     Exec(Vec<Vec<u8>>, bool),
+    /// `-execdir`: run from the file's directory with `./name`.
+    ExecDir(Vec<Vec<u8>>),
+    /// `-ok`/`-okdir`: ask first.
+    Ok(Vec<Vec<u8>>, bool),
     Const(bool),
+    /// `-printf FORMAT` (to a file with `-fprintf`).
+    Printf(Vec<u8>, Option<i32>),
+    /// `-fprint`/`-fprint0`.
+    FPrint(i32, bool),
+    /// `-ls` (to a file with `-fls`).
+    Ls(Option<i32>),
+    /// `-regex`: the pattern, anchored at both ends.
+    Regex(crate::regex::Regex),
+    /// `-newerXY`: which time of the file (a, c, m), the reference.
+    NewerT(u8, i64, u32),
+    /// `-atime`/`-ctime`/`-amin`/`-cmin`/`-mmin`/`-mtime`: which time,
+    /// comparison, count, unit.
+    Time(u8, i8, i64, i64),
+    Uid(Option<u32>, i8, u32),
+    Gid(Option<u32>, i8, u32),
+    NoUser,
+    NoGroup,
+    Links(i8, u64),
+    Inum(i8, u64),
+    SameFile(u64, u64),
+    /// `-readable`, `-writable`, `-executable`.
+    Access(u8),
+    /// `-lname`/`-ilname`.
+    LName(Vec<u8>, bool),
+    /// `-xtype`.
+    XType(u8),
+    FsType(Vec<u8>),
 }
 
 /// An `-exec ... {} +` command and the paths gathered for it.
@@ -44,6 +75,120 @@ struct Find {
     quit: bool,
     /// `-exec ... {} +`: the paths gathered for each such command.
     batches: Vec<Batch>,
+    /// Standard output, written in blocks.
+    out: Vec<u8>,
+    /// The starting point being walked (`%H`, `%P`).
+    root: Vec<u8>,
+    /// The depth of the file being looked at (`%d`).
+    depth: usize,
+    /// How `-regex` patterns are read.
+    regextype: u8,
+    /// Files `-fprint` and friends write to.
+    files: Vec<(Vec<u8>, i32)>,
+}
+
+impl Find {
+    fn flush(&mut self) {
+        if !self.out.is_empty() {
+            let _ = sys::write_all(1, &self.out);
+            self.out.clear();
+        }
+    }
+
+    /// Writes to standard output (`None`) or to a `-fprint` file.
+    fn write(&mut self, fd: Option<i32>, data: &[u8]) {
+        match fd {
+            None => {
+                self.out.extend_from_slice(data);
+                if self.out.len() > 1 << 16 {
+                    self.flush();
+                }
+            }
+            Some(fd) => {
+                let _ = sys::write_all(fd, data);
+            }
+        }
+    }
+
+    fn complain(&mut self, msg: String) {
+        self.flush();
+        err("find", msg);
+        self.status = 1;
+    }
+
+    /// The file `-fprint` writes to, opened (truncated) once.
+    fn file(&mut self, name: &[u8]) -> Result<i32, String> {
+        if name == b"/dev/stdout" {
+            return Ok(1);
+        }
+        if name == b"/dev/stderr" {
+            return Ok(2);
+        }
+        if let Some((_, fd)) = self.files.iter().find(|(n, _)| n == name) {
+            return Ok(*fd);
+        }
+        let fd = sys::open(name, sys::OpenMode::Truncate)
+            .map_err(|e| format!("{}: {}", super::quote(name), sys::strerror(e)))?;
+        self.files.push((name.to_vec(), fd));
+        Ok(fd)
+    }
+}
+
+/// A user or group id by name or number.
+fn id_of(name: &[u8], file: &str) -> Option<u32> {
+    if let Some(n) = number::<u32>(name) {
+        return Some(n);
+    }
+    let data = std::fs::read(file).ok()?;
+    data.split(|&b| b == b'\n').find_map(|l| {
+        let f: Vec<&[u8]> = l.split(|&b| b == b':').collect();
+        (f.len() > 2 && f[0] == name)
+            .then(|| number::<u32>(f[2]))
+            .flatten()
+    })
+}
+
+/// An Emacs-style regex (find's default) as an extended one: `\(`,
+/// `\)`, `\|` group and alternate, `+` and `?` repeat, `{` is literal.
+fn emacs_to_ere(p: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            b'\\' if i + 1 < p.len() => {
+                match p[i + 1] {
+                    b'(' | b')' | b'|' => out.push(p[i + 1]),
+                    c => {
+                        out.push(b'\\');
+                        out.push(c);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            b'(' | b')' | b'|' | b'{' | b'}' => {
+                out.push(b'\\');
+                out.push(p[i]);
+            }
+            b'[' => {
+                let start = i;
+                i += 1;
+                if p.get(i) == Some(&b'^') {
+                    i += 1;
+                }
+                if p.get(i) == Some(&b']') {
+                    i += 1;
+                }
+                while i < p.len() && p[i] != b']' {
+                    i += 1;
+                }
+                out.extend_from_slice(&p[start..(i + 1).min(p.len())]);
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
 }
 
 /// `[+-]N` as a comparison and a number.
@@ -72,7 +217,7 @@ impl Parser<'_> {
         self.args
             .get(self.pos - 1)
             .cloned()
-            .ok_or_else(|| format!("missing argument to '{}'", String::from_utf8_lossy(opt)))
+            .ok_or_else(|| format!("missing argument to `{}'", String::from_utf8_lossy(opt)))
     }
 
     fn or(&mut self) -> Result<Expr, String> {
@@ -149,9 +294,8 @@ impl Parser<'_> {
             }
             b"-newer" => {
                 let v = self.arg(&a)?;
-                let m = fs::metadata(&v[..]).map_err(|e| {
-                    format!("'{}': {}", String::from_utf8_lossy(&v), sys::strerror(e))
-                })?;
+                let m = fs::metadata(&v[..])
+                    .map_err(|e| format!("{}: {}", super::quote(&v), sys::strerror(e)))?;
                 Expr::Newer(m.modified().secs, m.modified().nanos)
             }
             b"-empty" => Expr::Empty,
@@ -169,11 +313,194 @@ impl Parser<'_> {
                 };
                 Expr::Size(c, number(digits).ok_or_else(|| bad(&v))?, unit)
             }
-            b"-mtime" | b"-mmin" => {
+            b"-mtime" | b"-mmin" | b"-atime" | b"-amin" | b"-ctime" | b"-cmin" => {
                 let v = self.arg(&a)?;
                 let (c, rest) = cmp_num(&v).ok_or_else(|| bad(&v))?;
-                let unit = if a == b"-mtime" { 86400 } else { 60 };
-                Expr::Mtime(c, number(rest).ok_or_else(|| bad(&v))?, unit)
+                let unit = if a.ends_with(b"time") { 86400 } else { 60 };
+                let n = number(rest).ok_or_else(|| bad(&v))?;
+                if a[1] == b'm' {
+                    Expr::Mtime(c, n, unit)
+                } else {
+                    Expr::Time(a[1], c, n, unit)
+                }
+            }
+            b"-anewer" | b"-cnewer" => {
+                let v = self.arg(&a)?;
+                let m = std_meta(&v, true)
+                    .map_err(|e| format!("{}: {}", super::quote(&v), sys::strerror(e)))?;
+                let (s, n) = time_of(&m, b'm');
+                Expr::NewerT(a[1], s, n)
+            }
+            _ if a.starts_with(b"-newer") && a.len() == 8 => {
+                let (x, y) = (a[6], a[7]);
+                let v = self.arg(&a)?;
+                if !b"acm".contains(&x) || !b"acmt".contains(&y) {
+                    return Err(format!(
+                        "unknown predicate `{}'",
+                        String::from_utf8_lossy(&a)
+                    ));
+                }
+                let (s, n) = if y == b't' {
+                    super::datetime::parse(&v, super::getenv(b"TZ").as_deref(), (self.f.now, 0))
+                        .ok_or_else(|| {
+                            format!(
+                                "I cannot figure out how to interpret {} as a date or time",
+                                super::quote(&v)
+                            )
+                        })?
+                } else {
+                    let m = std_meta(&v, true)
+                        .map_err(|e| format!("{}: {}", super::quote(&v), sys::strerror(e)))?;
+                    time_of(&m, y)
+                };
+                Expr::NewerT(x, s, n)
+            }
+            b"-printf" | b"-fprintf" => {
+                self.has_action = true;
+                let fd = if a == b"-fprintf" {
+                    let f = self.arg(&a)?;
+                    Some(self.f.file(&f)?)
+                } else {
+                    None
+                };
+                Expr::Printf(self.arg(&a)?, fd)
+            }
+            b"-fprint" | b"-fprint0" => {
+                self.has_action = true;
+                let f = self.arg(&a)?;
+                Expr::FPrint(self.f.file(&f)?, a == b"-fprint0")
+            }
+            b"-ls" | b"-fls" => {
+                self.has_action = true;
+                let fd = if a == b"-fls" {
+                    let f = self.arg(&a)?;
+                    Some(self.f.file(&f)?)
+                } else {
+                    None
+                };
+                Expr::Ls(fd)
+            }
+            b"-regextype" => {
+                let v = self.arg(&a)?;
+                self.f.regextype = match v.as_slice() {
+                    b"emacs" | b"findutils-default" => b'e',
+                    b"posix-basic" | b"ed" | b"sed" | b"grep" => b'b',
+                    b"posix-extended" | b"egrep" | b"posix-egrep" | b"awk" | b"posix-awk"
+                    | b"gnu-awk" => b'E',
+                    _ => {
+                        return Err(format!(
+                            "Unknown regular expression type {}; valid types are `findutils-default', `ed', `emacs', `gnu-awk', `grep', `posix-awk', `awk', `posix-basic', `posix-egrep', `egrep', `posix-extended', `posix-minimal-basic', `sed'.",
+                            super::quote(&v)
+                        ));
+                    }
+                };
+                Expr::Const(true)
+            }
+            b"-regex" | b"-iregex" => {
+                let v = self.arg(&a)?;
+                let ere = match self.f.regextype {
+                    b'E' => v.clone(),
+                    b'b' => super::grep::bre_to_ere(&v),
+                    _ => emacs_to_ere(&v),
+                };
+                let mut anchored = b"^(".to_vec();
+                anchored.extend_from_slice(&ere);
+                anchored.extend_from_slice(b")$");
+                Expr::Regex(crate::regex::Regex::new(&anchored, a == b"-iregex")?)
+            }
+            b"-user" | b"-group" => {
+                let v = self.arg(&a)?;
+                let file = if a == b"-user" {
+                    "/etc/passwd"
+                } else {
+                    "/etc/group"
+                };
+                let id = id_of(&v, file).ok_or_else(|| {
+                    format!(
+                        "{} {} is not the name of a known {}",
+                        if a == b"-user" { "-user" } else { "-group" },
+                        super::quote(&v),
+                        if a == b"-user" { "user" } else { "group" }
+                    )
+                })?;
+                if a == b"-user" {
+                    Expr::Uid(Some(id), 0, 0)
+                } else {
+                    Expr::Gid(Some(id), 0, 0)
+                }
+            }
+            b"-uid" | b"-gid" => {
+                let v = self.arg(&a)?;
+                let (c, rest) = cmp_num(&v).ok_or_else(|| bad(&v))?;
+                let n = number::<u32>(rest).ok_or_else(|| bad(&v))?;
+                if a == b"-uid" {
+                    Expr::Uid(None, c, n)
+                } else {
+                    Expr::Gid(None, c, n)
+                }
+            }
+            b"-nouser" => Expr::NoUser,
+            b"-nogroup" => Expr::NoGroup,
+            b"-links" | b"-inum" => {
+                let v = self.arg(&a)?;
+                let (c, rest) = cmp_num(&v).ok_or_else(|| bad(&v))?;
+                let n = number::<u64>(rest).ok_or_else(|| bad(&v))?;
+                if a == b"-links" {
+                    Expr::Links(c, n)
+                } else {
+                    Expr::Inum(c, n)
+                }
+            }
+            b"-samefile" => {
+                let v = self.arg(&a)?;
+                let m = fs::metadata(&v[..])
+                    .map_err(|e| format!("{}: {}", super::quote(&v), sys::strerror(e)))?;
+                Expr::SameFile(m.device(), m.inode())
+            }
+            b"-readable" => Expr::Access(b'r'),
+            b"-writable" => Expr::Access(b'w'),
+            b"-executable" => Expr::Access(b'x'),
+            b"-lname" | b"-ilname" => Expr::LName(self.arg(&a)?, a == b"-ilname"),
+            b"-xtype" => {
+                let t = self.arg(&a)?;
+                if t.len() != 1 || !b"fdlbcps".contains(&t[0]) {
+                    return Err(format!(
+                        "Unknown argument to -xtype: {}",
+                        String::from_utf8_lossy(&t)
+                    ));
+                }
+                Expr::XType(t[0])
+            }
+            b"-fstype" => Expr::FsType(self.arg(&a)?),
+            b"-xdev"
+            | b"-mount"
+            | b"-noleaf"
+            | b"-ignore_readdir_race"
+            | b"-noignore_readdir_race"
+            | b"-daystart"
+            | b"-nowarn"
+            | b"-warn" => Expr::Const(true),
+            b"-execdir" | b"-okdir" => {
+                self.has_action = true;
+                let mut cmd = Vec::new();
+                loop {
+                    let Some(w) = self.peek().map(<[u8]>::to_vec) else {
+                        return Err(format!(
+                            "missing argument to `{}'",
+                            String::from_utf8_lossy(&a)
+                        ));
+                    };
+                    self.pos += 1;
+                    if w == b";" || (w == b"+" && cmd.last().is_some_and(|l| l == b"{}")) {
+                        break;
+                    }
+                    cmd.push(w);
+                }
+                if a == b"-okdir" {
+                    Expr::Ok(cmd, true)
+                } else {
+                    Expr::ExecDir(cmd)
+                }
             }
             b"-perm" => {
                 let v = self.arg(&a)?;
@@ -195,7 +522,10 @@ impl Parser<'_> {
                 self.f.depth_first = true;
                 Expr::Delete
             }
-            b"-quit" => Expr::Quit,
+            b"-quit" => {
+                self.has_action = true;
+                Expr::Quit
+            }
             b"-true" => Expr::Const(true),
             b"-false" => Expr::Const(false),
             b"-exec" | b"-ok" => {
@@ -203,10 +533,16 @@ impl Parser<'_> {
                 let mut cmd = Vec::new();
                 loop {
                     let Some(w) = self.peek().map(<[u8]>::to_vec) else {
-                        return Err("missing argument to '-exec'".into());
+                        return Err(format!(
+                            "missing argument to `{}'",
+                            String::from_utf8_lossy(&a)
+                        ));
                     };
                     self.pos += 1;
                     if w == b";" {
+                        if a == b"-ok" {
+                            break Expr::Ok(cmd, false);
+                        }
                         break Expr::Exec(cmd, false);
                     }
                     if w == b"+" && cmd.last().is_some_and(|l| l == b"{}") {
@@ -315,9 +651,99 @@ impl Find {
             Expr::Print(nul) => {
                 let mut l = path.to_vec();
                 l.push(if *nul { 0 } else { b'\n' });
-                let _ = sys::write_all(1, &l);
+                self.write(None, &l);
                 true
             }
+            Expr::FPrint(fd, nul) => {
+                let mut l = path.to_vec();
+                l.push(if *nul { 0 } else { b'\n' });
+                self.write(Some(*fd), &l);
+                true
+            }
+            Expr::Printf(fmt, fd) => {
+                let t = self.printf(fmt, path, m);
+                self.write(*fd, &t);
+                true
+            }
+            Expr::Ls(fd) => {
+                let t = self.ls_line(path, m);
+                self.write(*fd, &t);
+                true
+            }
+            Expr::Regex(re) => re.is_match(path),
+            Expr::NewerT(which, s, n) => {
+                let t = if *which == b'm' {
+                    let t = m.modified();
+                    (t.secs, t.nanos)
+                } else {
+                    std_meta(path, self.follow).map_or((0, 0), |sm| time_of(&sm, *which))
+                };
+                t > (*s, *n)
+            }
+            Expr::Time(which, c, n, unit) => {
+                let t = std_meta(path, self.follow).map_or(0, |sm| time_of(&sm, *which).0);
+                let age = (self.now - t).div_euclid(*unit);
+                match c {
+                    1 => age > *n,
+                    -1 => age < *n,
+                    _ => age == *n,
+                }
+            }
+            Expr::Uid(name, c, n) => match name {
+                Some(id) => m.uid() == *id,
+                None => cmp3(*c, u64::from(m.uid()), u64::from(*n)),
+            },
+            Expr::Gid(name, c, n) => match name {
+                Some(id) => m.gid() == *id,
+                None => cmp3(*c, u64::from(m.gid()), u64::from(*n)),
+            },
+            Expr::NoUser => super::sysinfo_id_name("/etc/passwd", m.uid()).is_none(),
+            Expr::NoGroup => super::sysinfo_id_name("/etc/group", m.gid()).is_none(),
+            Expr::Links(c, n) => cmp3(*c, m.links(), *n),
+            Expr::Inum(c, n) => cmp3(*c, m.inode(), *n),
+            Expr::SameFile(d, i) => (m.device(), m.inode()) == (*d, *i),
+            Expr::Access(k) => {
+                use oscall::fs::unix::{Access, AccessFlags, access};
+                let a = match k {
+                    b'r' => Access::READ,
+                    b'w' => Access::WRITE,
+                    _ => Access::EXECUTE,
+                };
+                access(path, a, AccessFlags::empty()).is_ok()
+            }
+            Expr::LName(p, icase) => {
+                m.is_symlink()
+                    && fs::read_link_vec(path).is_ok_and(|t| {
+                        crate::glob::matches_with(
+                            p,
+                            &t,
+                            crate::glob::MatchOpts {
+                                nocase: *icase,
+                                ..Default::default()
+                            },
+                        )
+                    })
+            }
+            Expr::XType(t) => {
+                let other = if self.follow {
+                    fs::symlink_metadata(path)
+                } else {
+                    fs::metadata(path).or_else(|_| fs::symlink_metadata(path))
+                };
+                other.is_ok_and(|o| {
+                    matches!(
+                        (t, o.file_type()),
+                        (b'f', FileType::File)
+                            | (b'd', FileType::Directory)
+                            | (b'l', FileType::Symlink)
+                            | (b'b', FileType::BlockDevice)
+                            | (b'c', FileType::CharDevice)
+                            | (b'p', FileType::Fifo)
+                            | (b's', FileType::Socket)
+                    )
+                })
+            }
+            Expr::FsType(t) => super::fs::mount_type(path).is_some_and(|x| x == *t),
             Expr::Prune => {
                 *prune = true;
                 true
@@ -331,15 +757,11 @@ impl Find {
                 match r {
                     Ok(()) => true,
                     Err(e) => {
-                        err(
-                            "find",
-                            format!(
-                                "cannot delete '{}': {}",
-                                String::from_utf8_lossy(path),
-                                sys::strerror(e)
-                            ),
-                        );
-                        self.status = 1;
+                        self.complain(format!(
+                            "cannot delete {}: {}",
+                            super::quote(path),
+                            sys::strerror(e)
+                        ));
                         false
                     }
                 }
@@ -356,7 +778,29 @@ impl Find {
                     return true;
                 }
                 let argv: Vec<Vec<u8>> = cmd.iter().map(|w| replace_braces(w, path)).collect();
+                self.flush();
                 spawn("find", &argv, &environ()) == 0
+            }
+            Expr::ExecDir(cmd) => {
+                self.flush();
+                self.exec_dir(cmd, path)
+            }
+            Expr::Ok(cmd, dir) => {
+                self.flush();
+                let argv: Vec<Vec<u8>> = cmd.iter().map(|w| replace_braces(w, path)).collect();
+                let q = format!(
+                    "< {} ... {} > ? ",
+                    String::from_utf8_lossy(&argv[0]),
+                    String::from_utf8_lossy(path)
+                );
+                if !super::ask(&q) {
+                    return false;
+                }
+                if *dir {
+                    self.exec_dir(cmd, path)
+                } else {
+                    spawn("find", &argv, &environ()) == 0
+                }
             }
             Expr::Const(v) => *v,
         }
@@ -374,18 +818,11 @@ impl Find {
         let m = match m {
             Ok(m) => m,
             Err(err_) => {
-                err(
-                    "find",
-                    format!(
-                        "'{}': {}",
-                        String::from_utf8_lossy(path),
-                        sys::strerror(err_)
-                    ),
-                );
-                self.status = 1;
+                self.complain(format!("{}: {}", super::quote(path), sys::strerror(err_)));
                 return;
             }
         };
+        self.depth = depth;
         let mut prune = false;
         let here = depth >= self.min_depth;
         if here && !self.depth_first {
@@ -409,19 +846,12 @@ impl Find {
                     }
                 }
                 Err(err_) => {
-                    err(
-                        "find",
-                        format!(
-                            "'{}': {}",
-                            String::from_utf8_lossy(path),
-                            sys::strerror(err_)
-                        ),
-                    );
-                    self.status = 1;
+                    self.complain(format!("{}: {}", super::quote(path), sys::strerror(err_)));
                 }
             }
         }
         if here && self.depth_first {
+            self.depth = depth;
             self.eval(e, path, &m, &mut prune);
         }
     }
@@ -455,6 +885,11 @@ pub fn find(argv: &[Vec<u8>]) -> i32 {
         status: 0,
         quit: false,
         batches: Vec::new(),
+        out: Vec::new(),
+        root: Vec::new(),
+        depth: 0,
+        regextype: b'e',
+        files: Vec::new(),
     };
     while let Some(a) = argv.get(i) {
         match a.as_slice() {
@@ -510,11 +945,13 @@ pub fn find(argv: &[Vec<u8>]) -> i32 {
         Expr::And(Box::new(expr), Box::new(Expr::Print(false)))
     };
     for r in &roots {
+        f.root = r.clone();
         f.walk(&expr, r, 0);
         if f.quit {
             break;
         }
     }
+    f.flush();
     for (cmd, paths) in std::mem::take(&mut f.batches) {
         if paths.is_empty() {
             continue;
@@ -525,7 +962,298 @@ pub fn find(argv: &[Vec<u8>]) -> i32 {
             f.status = 1;
         }
     }
+    for (_, fd) in &f.files {
+        if *fd > 2 {
+            sys::close(*fd);
+        }
+    }
     f.status
+}
+
+/// `<`, `=` or `>` as `-links` and friends compare.
+fn cmp3(c: i8, v: u64, n: u64) -> bool {
+    match c {
+        1 => v > n,
+        -1 => v < n,
+        _ => v == n,
+    }
+}
+
+/// The std metadata of `p` (for its change and access times).
+fn std_meta(p: &[u8], follow: bool) -> Result<std::fs::Metadata, sys::Error> {
+    let os = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(p);
+    let r = if follow {
+        std::fs::metadata(os).or_else(|_| std::fs::symlink_metadata(os))
+    } else {
+        std::fs::symlink_metadata(os)
+    };
+    r.map_err(|e| sys::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0)))
+}
+
+/// Access (`a`), change (`c`) or modification (`m`) time.
+fn time_of(m: &std::fs::Metadata, which: u8) -> (i64, u32) {
+    use std::os::unix::fs::MetadataExt as _;
+    match which {
+        b'a' => (m.atime(), m.atime_nsec() as u32),
+        b'c' => (m.ctime(), m.ctime_nsec() as u32),
+        _ => (m.mtime(), m.mtime_nsec() as u32),
+    }
+}
+
+impl Find {
+    /// Runs `-execdir COMMAND` for `path`: in its directory, as `./name`.
+    fn exec_dir(&mut self, cmd: &[Vec<u8>], path: &[u8]) -> bool {
+        let (dir, name) = match path.iter().rposition(|&b| b == b'/') {
+            Some(0) => (b"/".to_vec(), path[1..].to_vec()),
+            Some(i) => (path[..i].to_vec(), path[i + 1..].to_vec()),
+            None => (b".".to_vec(), path.to_vec()),
+        };
+        let mut local = b"./".to_vec();
+        local.extend_from_slice(&name);
+        let argv: Vec<Vec<u8>> = cmd.iter().map(|w| replace_braces(w, &local)).collect();
+        let Ok(old) = sys::getcwd() else {
+            return false;
+        };
+        if sys::chdir(&dir).is_err() {
+            return false;
+        }
+        let r = spawn("find", &argv, &environ()) == 0;
+        let _ = sys::chdir(&old);
+        r
+    }
+
+    /// A `-ls` line.
+    fn ls_line(&self, path: &[u8], m: &Metadata) -> Vec<u8> {
+        let mut ids = Vec::new();
+        let user = super::ls::user_name(&mut ids, false, m.uid());
+        let group = super::ls::user_name(&mut ids, true, m.gid());
+        let t = m.modified();
+        let date = super::ls::ls_date(t.secs, t.nanos, self.now);
+        let mut l = format!(
+            "{:>6} {:>6} {} {:>3} {:<8} {:<8} {:>8} {} ",
+            m.inode(),
+            m.blocks().div_ceil(2),
+            super::ls::mode_string_raw(m.raw_mode(), super::ls::type_letter(m)),
+            m.links(),
+            user,
+            group,
+            m.len(),
+            date
+        )
+        .into_bytes();
+        l.extend_from_slice(path);
+        if m.is_symlink()
+            && let Ok(t) = fs::read_link_vec(path)
+        {
+            l.extend_from_slice(b" -> ");
+            l.extend_from_slice(&t);
+        }
+        l.push(b'\n');
+        l
+    }
+
+    /// Expands a `-printf` format for `path`.
+    fn printf(&self, fmt: &[u8], path: &[u8], m: &Metadata) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        let tz = super::getenv(b"TZ");
+        while i < fmt.len() {
+            let c = fmt[i];
+            i += 1;
+            if c == b'\\' && i < fmt.len() {
+                let e = fmt[i];
+                i += 1;
+                match e {
+                    b'n' => out.push(b'\n'),
+                    b't' => out.push(b'\t'),
+                    b'r' => out.push(b'\r'),
+                    b'a' => out.push(7),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'v' => out.push(11),
+                    b'0'..=b'7' => {
+                        let mut v = u32::from(e - b'0');
+                        let mut k = 0;
+                        while k < 2 && i < fmt.len() && (b'0'..=b'7').contains(&fmt[i]) {
+                            v = v * 8 + u32::from(fmt[i] - b'0');
+                            i += 1;
+                            k += 1;
+                        }
+                        out.push(v as u8);
+                    }
+                    b'\\' => out.push(b'\\'),
+                    b'c' => return out,
+                    other => {
+                        out.push(b'\\');
+                        out.push(other);
+                    }
+                }
+                continue;
+            }
+            if c != b'%' || i >= fmt.len() {
+                out.push(c);
+                continue;
+            }
+            let mut flags = Vec::new();
+            while i < fmt.len() && b"-+ #0".contains(&fmt[i]) {
+                flags.push(fmt[i]);
+                i += 1;
+            }
+            let mut width = None;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                width = Some(width.unwrap_or(0) * 10 + usize::from(fmt[i] - b'0'));
+                i += 1;
+            }
+            let mut prec = None;
+            if i < fmt.len() && fmt[i] == b'.' {
+                i += 1;
+                let mut p = 0;
+                while i < fmt.len() && fmt[i].is_ascii_digit() {
+                    p = p * 10 + usize::from(fmt[i] - b'0');
+                    i += 1;
+                }
+                prec = Some(p);
+            }
+            let Some(&d) = fmt.get(i) else {
+                break;
+            };
+            i += 1;
+            let numeric = b"dsknbmGUi".contains(&d);
+            let time_text = |which: u8, k: u8| -> Vec<u8> {
+                let (secs, nanos) = if which == b'm' {
+                    let t = m.modified();
+                    (t.secs, t.nanos)
+                } else {
+                    std_meta(path, self.follow).map_or((0, 0), |sm| time_of(&sm, which))
+                };
+                let tm = crate::tz::localtime(secs, tz.as_deref());
+                let frac = format!("{nanos:09}0");
+                match k {
+                    b'@' => format!("{secs}.{frac}").into_bytes(),
+                    b'S' => {
+                        let mut v = crate::tz::strftime(b"%S", &tm);
+                        v.extend_from_slice(format!(".{frac}").as_bytes());
+                        v
+                    }
+                    b'+' => {
+                        let mut v = crate::tz::strftime(b"%Y-%m-%d+%H:%M:%S", &tm);
+                        v.extend_from_slice(format!(".{frac}").as_bytes());
+                        v
+                    }
+                    b'T' => {
+                        let mut v = crate::tz::strftime(b"%H:%M:%S", &tm);
+                        v.extend_from_slice(format!(".{frac}").as_bytes());
+                        v
+                    }
+                    0 => {
+                        let mut v = crate::tz::strftime(b"%a %b %e %H:%M:%S", &tm);
+                        v.extend_from_slice(format!(".{frac} ").as_bytes());
+                        v.extend_from_slice(&crate::tz::strftime(b"%Y", &tm));
+                        v
+                    }
+                    k => crate::tz::strftime(&[b'%', k], &tm),
+                }
+            };
+            let val: Vec<u8> = match d {
+                b'%' => b"%".to_vec(),
+                b'p' => path.to_vec(),
+                b'f' => super::base(path).to_vec(),
+                b'h' => match path.iter().rposition(|&b| b == b'/') {
+                    Some(0) => b"/".to_vec(),
+                    Some(k) => path[..k].to_vec(),
+                    None => b".".to_vec(),
+                },
+                b'P' => {
+                    let r = &self.root;
+                    let rest = path.strip_prefix(r.as_slice()).unwrap_or(path);
+                    rest.strip_prefix(b"/").unwrap_or(rest).to_vec()
+                }
+                b'H' => self.root.clone(),
+                b'd' => self.depth.to_string().into_bytes(),
+                b's' => m.len().to_string().into_bytes(),
+                b'k' => m.blocks().div_ceil(2).to_string().into_bytes(),
+                b'b' => m.blocks().to_string().into_bytes(),
+                b'm' => {
+                    let v = format!("{:o}", m.raw_mode() & 0o7777);
+                    if flags.contains(&b'#') {
+                        format!("0{v}")
+                    } else {
+                        v
+                    }
+                    .into_bytes()
+                }
+                b'M' => {
+                    super::ls::mode_string_raw(m.raw_mode(), super::ls::type_letter(m)).into_bytes()
+                }
+                b'u' => super::sysinfo_id_name("/etc/passwd", m.uid())
+                    .unwrap_or_else(|| m.uid().to_string().into_bytes()),
+                b'U' => m.uid().to_string().into_bytes(),
+                b'g' => super::sysinfo_id_name("/etc/group", m.gid())
+                    .unwrap_or_else(|| m.gid().to_string().into_bytes()),
+                b'G' => m.gid().to_string().into_bytes(),
+                b'i' => m.inode().to_string().into_bytes(),
+                b'n' => m.links().to_string().into_bytes(),
+                b'l' => {
+                    if m.is_symlink() {
+                        fs::read_link_vec(path).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                b'y' => vec![
+                    super::ls::type_letter(m)
+                        .to_string()
+                        .replace('-', "f")
+                        .as_bytes()[0],
+                ],
+                b'Y' => {
+                    let t = if m.is_symlink() {
+                        match fs::metadata(path) {
+                            Ok(t) => super::ls::type_letter(&t).to_string().replace('-', "f"),
+                            Err(e) if e.raw_os_error() == 40 => "L".into(),
+                            Err(_) => "N".into(),
+                        }
+                    } else {
+                        super::ls::type_letter(m).to_string().replace('-', "f")
+                    };
+                    t.into_bytes()
+                }
+                b't' => time_text(b'm', 0),
+                b'a' => time_text(b'a', 0),
+                b'c' => time_text(b'c', 0),
+                b'T' | b'A' | b'C' => {
+                    let Some(&k) = fmt.get(i) else {
+                        break;
+                    };
+                    i += 1;
+                    let which = match d {
+                        b'T' => b'm',
+                        b'A' => b'a',
+                        _ => b'c',
+                    };
+                    time_text(which, k)
+                }
+                b'D' => m.device().to_string().into_bytes(),
+                b'F' => super::fs::mount_type(path).unwrap_or_default(),
+                b'S' => {
+                    let sparse = if m.len() == 0 {
+                        1.0
+                    } else {
+                        (m.blocks() * 512) as f64 / m.len() as f64
+                    };
+                    format!("{sparse}").into_bytes()
+                }
+                b'Z' => b"?".to_vec(),
+                other => {
+                    out.push(b'%');
+                    out.push(other);
+                    continue;
+                }
+            };
+            out.extend_from_slice(&super::fs::pad_text(&val, &flags, width, prec, numeric));
+        }
+        out
+    }
 }
 
 // ---- xargs ------------------------------------------------------------------------
