@@ -233,6 +233,7 @@ pub fn shopt(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     }
                 } else {
                     match sh.shopt.get_mut(n) {
+                        Some(_) if n == b"extdebug" => sh.set_extdebug(set),
                         Some(f) => *f = set,
                         None => {
                             sh.error(format!("shopt: {}: invalid shell option name", lossy(n)));

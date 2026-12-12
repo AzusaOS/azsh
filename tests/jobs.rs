@@ -237,6 +237,262 @@ fn background_pid() {
     );
 }
 
+/// Runs `script` with `$0` and the arguments `args`.
+fn run_args(script: &str, args: &[&str]) -> (String, String, i32) {
+    let out = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .args(["--system-path", "-c", script, "sh"])
+        .args(args)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .output()
+        .expect("start azsh");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+// Expected outputs below come from bash 5.3.
+
+#[test]
+fn debug_trap_before_each_command() {
+    assert_eq!(
+        out(
+            r#"trap 'echo "D[$BASH_COMMAND]"' DEBUG; for i in 1 2; do echo $i; done; case x in x) echo c;; esac; [[ a == a ]]; (( 1 + 2 )); for ((i=0;i<1;i++)); do :; done; f() { echo inf; }; f a b; x=3; { echo br; }; ( echo sub ); echo a | cat; true && false || echo or"#
+        ),
+        "D[for i in 1 2]\nD[echo $i]\n1\nD[for i in 1 2]\nD[echo $i]\n2\nD[case x in ]\nD[echo c]\nc\n\
+         D[[[ a == a ]]]\nD[(( 1 + 2 ))]\nD[((i=0))]\nD[((i<1))]\nD[:]\nD[((i++))]\nD[((i<1))]\n\
+         D[f a b]\ninf\nD[x=3]\nD[echo br]\nbr\nsub\nD[echo a]\nD[cat]\na\nD[true]\nD[false]\n\
+         D[echo or]\nor\n"
+    );
+    // set -T: functions, subshells and command substitutions inherit it;
+    // it runs again as a function starts.
+    assert_eq!(
+        out(
+            r#"set -T; trap 'echo "D[$BASH_COMMAND]"' DEBUG; f() { echo inf; }; f a b; ( echo sub ); x=$(echo cs); echo "$x""#
+        ),
+        "D[f a b]\nD[f a b]\nD[echo inf]\ninf\nD[echo sub]\nsub\nD[x=$(echo cs)]\nD[echo \"$x\"]\n\
+         D[echo cs]\ncs\n"
+    );
+    // `trap - DEBUG` in a function: only there without set -T.
+    assert_eq!(
+        out(r#"f() { trap - DEBUG; echo inf; }; trap "echo D" DEBUG; f; echo after"#),
+        "D\ninf\nD\nafter\n"
+    );
+    assert_eq!(
+        out(r#"set -T; f() { trap - DEBUG; echo inf; }; trap "echo D" DEBUG; f; echo after"#),
+        "D\nD\nD\ninf\nafter\n"
+    );
+    // The DEBUG and ERR traps run inside other traps, with $BASH_COMMAND
+    // the command the trap interrupted.
+    assert_eq!(
+        out(
+            r#"trap 'echo "D[$BASH_COMMAND]"' DEBUG; trap "echo usr; false; echo after" USR1; trap 'echo ERR $BASH_COMMAND' ERR; kill -USR1 $$; echo end"#
+        ),
+        "D[trap \"echo usr; false; echo after\" USR1]\nD[trap 'echo ERR $BASH_COMMAND' ERR]\n\
+         D[kill -USR1 $$]\nD[kill -USR1 $$]\nusr\nD[kill -USR1 $$]\nD[kill -USR1 $$]\n\
+         ERR kill -USR1 $$\nD[kill -USR1 $$]\nafter\nD[echo end]\nend\n"
+    );
+    // $BASH_COMMAND outside traps: the command running.
+    assert_eq!(
+        out(
+            "false; echo $BASH_COMMAND; f() { echo $BASH_COMMAND; }; f; trap 'echo $BASH_COMMAND' EXIT; echo last"
+        ),
+        "echo $BASH_COMMAND\necho $BASH_COMMAND\nlast\necho last\n"
+    );
+    // The DEBUG and ERR traps see the command's line.
+    assert_eq!(out("trap 'echo D $LINENO' DEBUG\n\necho a"), "D 3\na\n");
+}
+
+#[test]
+fn err_trap_and_errexit_placement() {
+    let (o, _, st) = run(
+        r#"trap 'echo "ERR[$BASH_COMMAND] $?"' ERR; { false; }; ( false ); false && true; true && false; ! false; if false; then :; fi; while false; do :; done; f() { false; }; f; f || true; g() { return 3; }; g; [[ a == b ]]; (( 0 )); false | true; true | false; for i in 1; do false; done; case a in a) false;; esac"#,
+    );
+    assert_eq!(
+        o,
+        "ERR[false] 1\nERR[( false )] 1\nERR[false] 1\nERR[false] 1\nERR[return 3] 3\n\
+         ERR[[[ a == b ]]] 1\nERR[(( 0 ))] 1\nERR[false] 1\nERR[false] 1\nERR[false] 1\n"
+    );
+    assert_eq!(st, 1);
+    // set -E: subshells, command substitutions and functions.
+    let (o, e, _) = run(
+        "set -E; trap 'echo ERR >&2' ERR; x=$(false; echo hi); echo $x; ( false; echo sub ); f() { false; }; f",
+    );
+    assert_eq!(
+        (o.as_str(), e.as_str()),
+        ("hi\nsub\n", "ERR\nERR\nERR\nERR\n")
+    );
+    // A compound command that fails because of an ignored failure does
+    // not end a set -e shell.
+    assert_eq!(
+        out("set -e; { false && true; }; if true; then false && true; fi; echo survived"),
+        "survived\n"
+    );
+}
+
+#[test]
+fn exit_and_return_in_traps() {
+    // Without a number, exit in a trap uses $? from before the trap (but
+    // in DEBUG).
+    for (script, code) in [
+        ("trap 'false; exit' EXIT; (exit 3)", 3),
+        (
+            "trap 'false; exit' USR1; (exit 3); kill -USR1 $$; echo no",
+            0,
+        ),
+        ("trap 'false; exit' ERR; (exit 3); echo no", 3),
+        ("trap 'false; exit' DEBUG; (exit 3); echo no", 1),
+        (
+            "trap 'false; exit' USR1; sleep 1 & (sleep 0.1; kill -USR1 $$) & (exit 3); wait %1",
+            138,
+        ),
+    ] {
+        let (o, _, st) = run(script);
+        assert_eq!((o.as_str(), st), ("", code), "{script}");
+    }
+    // return in a trap returns from the function it interrupted.
+    assert_eq!(
+        out(
+            r#"trap "(exit 9); return" USR1; f() { kill -USR1 $$; echo after $?; }; f; echo st $?"#
+        ),
+        "st 0\n"
+    );
+    assert_eq!(
+        out(
+            r#"trap "echo T; return" ERR; f() { false; echo in; }; set -E; f 2>/dev/null; echo st $?"#
+        ),
+        "T\nT\nst 1\n"
+    );
+}
+
+#[test]
+fn extdebug() {
+    assert_eq!(
+        out(
+            r#"shopt -s extdebug; trap '[[ $BASH_COMMAND != "echo skip"* ]]' DEBUG; echo a; echo skip me; echo b; for i in 1 2; do echo i$i; done"#
+        ),
+        "a\nb\ni1\ni2\n"
+    );
+    assert_eq!(
+        out(
+            r#"shopt -s extdebug; f() { echo in f; }; trap '[[ $BASH_COMMAND != f ]] || return 2' DEBUG 2>/dev/null; g() { f; echo after; }; g; echo st=$?"#
+        ),
+        "st=2\n"
+    );
+    let (o, _, _) = run_args(
+        r#"f() { echo "${BASH_ARGV[*]} | ${BASH_ARGC[*]}"; g x y; }; g() { echo "${BASH_ARGV[*]} | ${BASH_ARGC[*]}"; }; f 1 2 3; shopt -s extdebug; f 1 2 3; echo "top ${BASH_ARGV[*]} | ${BASH_ARGC[*]}"; set -o | grep -E "^(errtrace|functrace)""#,
+        &["a", "b"],
+    );
+    assert_eq!(
+        o,
+        " | \n | \n3 2 1 b a | 3 2\ny x 3 2 1 b a | 2 3 2\ntop b a | 2\nerrtrace       \ton\n\
+         functrace      \ton\n"
+    );
+}
+
+#[test]
+fn kill_parsing() {
+    let (o, e, st) = run("kill -l 0 32 160 129 DEBUG; kill -l 128; kill -l RTMIN+30 rtmax-0 IOT");
+    assert_eq!(o, "EXIT\nHUP\n65\n64\n");
+    assert!(e.contains("kill: 128: invalid signal specification"), "{e}");
+    assert!(
+        e.contains("kill: rtmax-0: invalid signal specification"),
+        "{e}"
+    );
+    assert!(e.contains("kill: IOT: invalid signal specification"), "{e}");
+    assert_eq!(st, 1);
+    // Only the first -SIG is a signal; the next is a process group.
+    let (_, e, st) = run("kill -HUP -INT $$");
+    assert!(
+        e.contains("kill: `-INT': not a pid or valid job spec"),
+        "{e}"
+    );
+    // Killed by SIGHUP.
+    assert_eq!(st, -1);
+    let (_, e, st) = run("kill -9");
+    assert!(e.starts_with("kill: usage: kill [-s sigspec"), "{e}");
+    assert_eq!(st, 2);
+    let (_, e, st) = run("kill -s");
+    assert!(e.contains("kill: -s: option requires an argument"), "{e}");
+    assert_eq!(st, 1);
+    let (_, _, st) = run("kill -sINT $$");
+    assert_eq!(st, -1);
+    assert_eq!(out("trap 'echo x' 32; trap -p"), "trap -- 'echo x' 32\n");
+}
+
+#[test]
+fn jobs_options() {
+    let (o, e, _) = run("sleep 1 & jobs -x echo %1 %+ x %3; jobs 1; jobs xx; kill %1");
+    let pid: Vec<&str> = o.lines().next().unwrap_or("").split(' ').collect();
+    assert_eq!(pid.len(), 4, "{o}");
+    assert!(pid[0] == pid[1] && pid[0].parse::<u32>().is_ok() && pid[2] == "x" && pid[3] == "%3");
+    assert!(
+        o.ends_with("[1]+  Running                    sleep 1 &\n"),
+        "{o}"
+    );
+    assert!(
+        e.contains("jobs: warning: 1: job specification requires leading `%'"),
+        "{e}"
+    );
+    assert!(e.contains("jobs: xx: no such job"), "{e}");
+    let (_, e, st) = run("jobs -lx echo hi");
+    assert!(
+        e.contains("jobs: no other options allowed with `-x'"),
+        "{e}"
+    );
+    assert_eq!(st, 1);
+    assert_eq!(out("jobs -x -l echo hi; jobs -x false; echo $?"), "hi\n1\n");
+    // jobs -p does not forget a job that ended; jobs does.
+    let o = out("sleep 0.1 & sleep 0.3; jobs -p >/dev/null; jobs; jobs");
+    assert_eq!(o, "[1]+  Done                       sleep 0.1\n");
+}
+
+#[test]
+fn wait_operands() {
+    let (o, e, _) = run("wait abc; echo $?; wait -n abc; echo $?; wait -n 99999; echo $?");
+    assert_eq!(o, "1\n127\n127\n");
+    assert!(
+        e.contains("wait: `abc': not a pid or valid job spec"),
+        "{e}"
+    );
+    assert!(
+        e.contains("wait: warning: abc: job specification requires leading `%'"),
+        "{e}"
+    );
+    assert!(
+        e.contains("wait: `99999': not a pid or valid job spec"),
+        "{e}"
+    );
+    assert_eq!(
+        out("sleep 0.2 & p=$!; wait $p; wait -n $p; echo $?"),
+        "127\n"
+    );
+    assert_eq!(
+        out("sleep 1 & sleep 0.1 & wait -n %1 %2 %1; echo $?; jobs; kill %1"),
+        "0\n[1]+  Running                    sleep 1 &\n"
+    );
+    // wait without operands: interrupted by a trapped signal.
+    assert_eq!(
+        out("trap 'echo T' USR1; sleep 2 & (sleep 0.2; kill -USR1 $$) & wait; echo $?; kill %1"),
+        "T\n138\n"
+    );
+}
+
+#[test]
+fn wait_is_not_raced_by_signals() {
+    // The signal may arrive at any point of `wait`; it must always end
+    // it at once (the job would take 5 seconds).
+    for _ in 0..20 {
+        let start = std::time::Instant::now();
+        let (o, _, _) =
+            run("trap 'x=1' USR1; sleep 5 & p=$!; kill -USR1 $$ & wait $p; echo $?; kill $p");
+        assert_eq!(o, "138\n");
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
+}
+
 // ---- job control, through a pseudo-terminal -----------------------------
 
 mod pty {
@@ -261,6 +517,11 @@ mod pty {
     impl Term {
         /// Starts `azsh -i` on a new terminal; `None` when there is none.
         pub fn start() -> Option<Term> {
+            Term::start_with(&[])
+        }
+
+        /// [`Term::start`], with more arguments for azsh.
+        pub fn start_with(extra: &[&str]) -> Option<Term> {
             use std::os::unix::fs::OpenOptionsExt;
             const O_NOCTTY: i32 = 0o400;
             const O_NONBLOCK: i32 = 0o4000;
@@ -287,6 +548,7 @@ mod pty {
             let slave: OwnedFd = slave.into();
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_azsh"));
             cmd.args(["-i", "--system-path"])
+                .args(extra)
                 .env("PS1", "$ ")
                 .env("TERM", "dumb")
                 .env("PATH", "/usr/bin:/bin")
@@ -316,6 +578,49 @@ mod pty {
         pub fn send(&mut self, s: &str) {
             use std::io::Write;
             let _ = self.master.write_all(s.as_bytes());
+        }
+
+        /// Reads until `pat` shows up; returns what came before it.
+        pub fn read_until(&mut self, pat: &str) -> Option<String> {
+            let mut before = String::new();
+            let mut pending = std::mem::take(&mut self.seen);
+            loop {
+                if let Some(i) = pending.find(pat) {
+                    before.push_str(&pending[..i]);
+                    self.seen = pending[i + pat.len()..].to_string();
+                    return Some(before);
+                }
+                // Keep reading into `seen`, then look again.
+                self.seen = pending;
+                if !self.expect_more() {
+                    return None;
+                }
+                pending = std::mem::take(&mut self.seen);
+            }
+        }
+
+        /// Reads some more output into `seen`; false at the end or after
+        /// 10 seconds without any.
+        fn expect_more(&mut self) -> bool {
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut buf = [0u8; 4096];
+            loop {
+                if Instant::now() > end {
+                    return false;
+                }
+                match self.master.read(&mut buf) {
+                    Ok(0) => return false,
+                    Ok(n) => {
+                        self.seen
+                            .push_str(&String::from_utf8_lossy(&buf[..n]).replace('\r', ""));
+                        return true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => return false,
+                }
+            }
         }
 
         /// Reads until `pat` shows up in what was not matched yet.
@@ -444,4 +749,167 @@ fn job_control_interrupt_and_exit() {
     assert!(t.expect("There are stopped jobs.\n"), "{}", t.seen);
     t.send("exit\n");
     assert!(t.expect("exit\n"), "{}", t.seen);
+}
+
+/// Sends `line` and waits a little for it to run.
+fn line(t: &mut pty::Term, line: &str) {
+    t.send(line);
+    t.send("\n");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
+#[test]
+fn job_control_current_and_previous() {
+    let Some(mut t) = pty::Term::start() else {
+        eprintln!("no pseudo-terminal: skipped");
+        return;
+    };
+    // As bash: a job that stops becomes current; one continued with bg
+    // gives way to a stopped one; new background jobs do not displace a
+    // stopped current job.
+    line(&mut t, "sleep 50 & sleep 50 & sleep 50 &");
+    line(&mut t, "kill -STOP %1");
+    assert!(
+        t.expect("\n[1]+  Stopped                    sleep 50\n"),
+        "{}",
+        t.seen
+    );
+    line(&mut t, "kill -STOP %2");
+    line(&mut t, "jobs");
+    assert!(
+        t.expect(
+            "[1]-  Stopped                    sleep 50\n[2]+  Stopped                    sleep 50\n\
+             [3]   Running                    sleep 50 &\n"
+        ),
+        "{}",
+        t.seen
+    );
+    line(&mut t, "bg %1");
+    assert!(t.expect("[1]- sleep 50 &\n"), "{}", t.seen);
+    line(&mut t, "jobs");
+    assert!(
+        t.expect(
+            "[1]   Running                    sleep 50 &\n[2]+  Stopped                    sleep 50\n\
+             [3]-  Running                    sleep 50 &\n"
+        ),
+        "{}",
+        t.seen
+    );
+    line(&mut t, "sleep 0.1 &");
+    line(&mut t, "jobs %+ %-");
+    assert!(
+        t.expect(
+            "[2]+  Stopped                    sleep 50\n[4]-  Done                       sleep 0.1\n"
+        ),
+        "{}",
+        t.seen
+    );
+    // Reported done all at once, with their marks.
+    line(&mut t, "kill -9 %1 %2 %3");
+    line(&mut t, "echo x");
+    assert!(
+        t.expect(
+            "[1]   Killed                     sleep 50\n[2]+  Killed                     sleep 50\n\
+             [3]-  Killed                     sleep 50\n"
+        ),
+        "{}",
+        t.seen
+    );
+    t.send("exit\n");
+}
+
+#[test]
+fn job_control_working_directory() {
+    let Some(mut t) = pty::Term::start_with(&["--norc"]) else {
+        eprintln!("no pseudo-terminal: skipped");
+        return;
+    };
+    line(&mut t, "cd /dev");
+    line(&mut t, "sleep 1 | sleep 1 &");
+    line(&mut t, "cd /");
+    line(&mut t, "jobs");
+    assert!(
+        t.expect("[1]+  Running                    sleep 1 | sleep 1 &  (wd: /dev)\n"),
+        "{}",
+        t.seen
+    );
+    line(&mut t, "jobs -l");
+    assert!(t.expect("| sleep 1 &  (wd: /dev)\n"), "{}", t.seen);
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    line(&mut t, "echo x");
+    assert!(
+        t.expect("[1]+  Done                       sleep 1 | sleep 1  (wd: /dev)\n(wd now: /)\n"),
+        "{}",
+        t.seen
+    );
+    line(&mut t, "cd /dev; sleep 5");
+    t.send("\x1a");
+    assert!(t.expect("Stopped"), "{}", t.seen);
+    line(&mut t, "cd /");
+    line(&mut t, "fg");
+    assert!(t.expect("sleep 5\t(wd: /dev)\n"), "{}", t.seen);
+    t.send("\x03");
+    t.send("exit\n");
+}
+
+#[test]
+fn job_control_notify() {
+    let Some(mut t) = pty::Term::start_with(&["--norc"]) else {
+        eprintln!("no pseudo-terminal: skipped");
+        return;
+    };
+    // set -b: reported while a foreground command runs.
+    line(&mut t, "set -b");
+    t.send("sleep 0.2 & sleep 1; echo fg-done\n");
+    assert!(
+        t.expect("[1]+  Done                       sleep 0.2\nfg-done\n"),
+        "{}",
+        t.seen
+    );
+    // Without job control, an interactive shell forgets ended jobs
+    // without a word.
+    line(&mut t, "set +m");
+    line(&mut t, "sleep 0.1 &");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    line(&mut t, "echo x");
+    line(&mut t, "jobs; echo end-of-jobs");
+    assert!(t.expect("x\n"), "{}", t.seen);
+    assert!(t.expect("end-of-jobs\n"), "{}", t.seen);
+    assert!(!t.seen.contains("Done"), "{}", t.seen);
+    t.send("exit\n");
+}
+
+#[test]
+fn huponexit_and_disown() {
+    let Some(mut t) = pty::Term::start_with(&["-l", "--noprofile", "--norc"]) else {
+        eprintln!("no pseudo-terminal: skipped");
+        return;
+    };
+    line(&mut t, "shopt -s huponexit");
+    // (`$!` is avoided: history expansion takes it at the prompt.)
+    line(&mut t, "sleep 30 &");
+    line(&mut t, "a=$(jobs -p %+); disown");
+    line(&mut t, "sleep 30 &");
+    line(&mut t, "b=$(jobs -p %+); sleep 30 &");
+    line(&mut t, "c=$(jobs -p %+); disown -h %2");
+    t.send("printf 'P%s %s %s E\\n' $a $b $c\n");
+    assert!(t.expect("\nP"), "{}", t.seen);
+    let shown = t.read_until(" E\n").unwrap_or_default();
+    let pids: Vec<u32> = shown.split(' ').filter_map(|p| p.parse().ok()).collect();
+    assert_eq!(pids.len(), 3, "{shown:?} {}", t.seen);
+    let (a, b, c) = (pids[0], pids[1], pids[2]);
+    line(&mut t, "exit");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let alive = |p: u32| {
+        std::fs::read_to_string(format!("/proc/{p}/stat"))
+            .is_ok_and(|s| s.rsplit(") ").next().is_some_and(|r| !r.starts_with('Z')))
+    };
+    let states = (alive(a), alive(b), alive(c));
+    for p in [a, b, c] {
+        if alive(p) {
+            let _ = Command::new("kill").arg("-9").arg(p.to_string()).status();
+        }
+    }
+    // Disowned (and disown -h) jobs are not hung up; the others are.
+    assert_eq!(states, (true, false, true));
 }

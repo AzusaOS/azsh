@@ -78,9 +78,6 @@ pub struct Options {
     pub errtrace: bool,
     /// `-T`: functions inherit the `DEBUG` and `RETURN` traps.
     pub functrace: bool,
-    /// `shopt huponexit`: an interactive shell sends `SIGHUP` to its jobs
-    /// when it exits.
-    pub huponexit: bool,
     /// `-v`
     pub verbose: bool,
     /// `-a`
@@ -175,6 +172,15 @@ pub struct Shell {
     pub specials: crate::params::Specials,
     /// The state of aliases, the directory stack, `enable`, `getopts`...
     pub misc: crate::builtins_misc::MiscState,
+    /// In a child forked for a simple command: the parent ran its `DEBUG`
+    /// trap already.
+    pub(crate) debug_done: bool,
+    /// `$BASH_COMMAND`: the command running, or the one a trap
+    /// interrupted.
+    pub(crate) bash_command: String,
+    /// In a forked child: the job table is the parent's, shown by `jobs`
+    /// but not waited for.
+    pub(crate) jobs_inherited: bool,
 }
 
 /// Bytes of a value, for messages.
@@ -252,6 +258,9 @@ impl Shell {
             edit: crate::edit::EditState::default(),
             specials: Default::default(),
             misc: Default::default(),
+            debug_done: false,
+            bash_command: String::new(),
+            jobs_inherited: false,
         };
         sh.specials.shell_name = sh.arg0.clone();
         sh.init_vars();
@@ -347,6 +356,12 @@ impl Shell {
     /// that stopped it (`exit`, `return`).
     pub fn run_source(&mut self, src: &[u8]) -> Exec {
         self.run_text(src, TextKind::Nested, 1)
+    }
+
+    /// [`Shell::run_source`], with `src` starting on line `line` (for
+    /// `$LINENO` in the `ERR` and `DEBUG` traps).
+    pub fn run_source_at(&mut self, src: &[u8], line: usize) -> Exec {
+        self.run_text(src, TextKind::Nested, line)
     }
 
     /// Runs `src` as [`Shell::run_source`], its syntax errors naming
@@ -577,6 +592,9 @@ impl Shell {
     fn run_list(&mut self, prog: &Program) -> Exec {
         for item in prog {
             self.run_pending_traps()?;
+            if self.opts.notify {
+                self.notify_now();
+            }
             self.command_count += 1;
             if item.background {
                 self.spawn_background(&item.and_or)?;
@@ -640,7 +658,11 @@ impl Shell {
             last_ran = is_last;
             negated = pl.negate;
         }
-        Ok((status, last_ran && !negated))
+        // A compound command (but a subshell, `[[ ]]` and `(( ))`) leaves
+        // `ERR` and `set -e` to the commands in it.
+        let last = ao.rest.last().map_or(&ao.first, |(_, pl)| pl);
+        let simple = last.commands.len() != 1 || !defers_errors(&last.commands[0]);
+        Ok((status, last_ran && !negated && simple))
     }
 
     fn spawn_background(&mut self, ao: &AndOr) -> Result<(), Flow> {
@@ -655,6 +677,13 @@ impl Shell {
                 }
                 None => Err(Flow::Error(1)),
             };
+        }
+        // A lone simple command: the `DEBUG` trap runs in the shell, which
+        // may skip the command (bash's `extdebug`).
+        let lone = ao.rest.is_empty() && ao.first.commands.len() == 1 && !ao.first.negate;
+        let debug_done = lone && matches!(ao.first.commands[0], Command::Simple(_));
+        if debug_done && !self.debug_before_fork(&ao.first.commands[0])? {
+            return Ok(());
         }
         let mut pgid = 0;
         match self.fork_job(&mut pgid, false) {
@@ -688,10 +717,12 @@ impl Shell {
                     }
                 }
                 // A lone command replaces the subshell, as in bash.
-                if ao.rest.is_empty() && ao.first.commands.len() == 1 && !ao.first.negate {
+                if lone {
+                    self.debug_done = debug_done;
                     let status = self.run_command_last(&ao.first.commands[0]);
                     self.exit_child(status)
                 }
+                self.forget_inherited_jobs();
                 let status = match self.run_and_or(ao) {
                     Ok((s, _)) => s,
                     Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
@@ -708,7 +739,7 @@ impl Shell {
     pub(crate) fn add_background(&mut self, job: crate::jobs::Job) {
         let last = job.procs.last().map_or(0, |p| p.pid);
         self.last_bg = Some(last);
-        let id = self.jobs.add(job);
+        let id = self.add_job(job);
         if self.opts.interactive && !self.is_child {
             let _ = sys::write_all(2, format!("[{id}] {last}\n").as_bytes());
         }
@@ -728,7 +759,9 @@ impl Shell {
         let was_main = !self.is_child;
         let was_jc = self.job_control();
         self.is_child = true;
-        self.jobs = Default::default();
+        // The parent's jobs stay visible to `jobs` (as in `$(jobs -p)`)
+        // until the child makes a job of its own or is a `( )` subshell.
+        self.jobs_inherited = !self.jobs.is_empty();
         if self.opts.interactive {
             self.opts.interactive = false;
         }
@@ -800,6 +833,10 @@ impl Shell {
                     }
                 }
             };
+            // The `DEBUG` trap of a simple command runs in the shell, before
+            // the fork, as in bash.
+            let simple = matches!(cmd, Command::Simple(_));
+            let run = !simple || self.debug_before_fork(cmd).unwrap_or(true);
             match self.fork_job(&mut pgid, fg) {
                 Err(e) => {
                     self.error(format!("fork: {}", sys::strerror(e)));
@@ -822,6 +859,11 @@ impl Shell {
                         let _ = sys::dup2(w, 1);
                         sys::close(w);
                     }
+                    if !run {
+                        // Skipped by the `DEBUG` trap (`extdebug`).
+                        self.exit_child(0)
+                    }
+                    self.debug_done = simple;
                     let status = self.run_command_last(cmd);
                     self.exit_child(status)
                 }
@@ -845,6 +887,19 @@ impl Shell {
             return None;
         }
         Some(Job::new(pgid, procs, !fg, self.opts.pipefail))
+    }
+
+    /// Sets `$BASH_COMMAND` and runs the `DEBUG` trap for a simple command
+    /// the shell is about to fork for (in a pipeline, in the background),
+    /// as bash does it before the fork. Returns whether it runs.
+    fn debug_before_fork(&mut self, cmd: &Command) -> Result<bool, Flow> {
+        let Command::Simple(s) = cmd else {
+            return Ok(true);
+        };
+        if s.line > 0 {
+            self.specials.lineno = s.line;
+        }
+        self.before_command(|b| crate::print::simple_into(b, s))
     }
 
     /// Forks a foreground job of one process running `cmd`'s text; the
@@ -875,6 +930,19 @@ impl Shell {
     pub fn run_command_last(&mut self, cmd: &Command) -> i32 {
         let r = match cmd {
             Command::Simple(s) => self.run_simple(s, true),
+            // A subshell is this process already: no second fork, so that
+            // it stops and gets signals as one process of the job.
+            Command::Compound(c, redirs) if matches!(**c, Compound::Subshell(_)) => {
+                let Compound::Subshell(p) = &**c else {
+                    unreachable!()
+                };
+                self.set_bash_command(&crate::print::command(cmd));
+                self.forget_inherited_jobs();
+                match self.apply_redirects(redirs, false) {
+                    Ok(_) => self.run_program(p),
+                    Err(f) => flow_status(f),
+                }
+            }
             _ => self.run_command(cmd),
         };
         match r {
@@ -919,27 +987,11 @@ impl Shell {
     fn run_compound(&mut self, c: &Compound) -> Exec {
         match c {
             Compound::Brace(p) => self.run_program(p),
-            Compound::Subshell(p) => match self.fork_foreground(|| {
-                let mut t = String::from("( ");
-                t.push_str(&crate::print::program(p));
-                t.push_str(" )");
-                t
-            }) {
-                Err(e) => {
-                    self.error(format!("fork: {}", sys::strerror(e)));
-                    Ok(1)
-                }
-                Ok(Some(status)) => Ok(status),
-                Ok(None) => {
-                    let status = match self.run_program(p) {
-                        Ok(s) => s,
-                        Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
-                        Err(Flow::Discard(_)) => 1,
-                        Err(_) => self.status,
-                    };
-                    self.exit_child(status)
-                }
-            },
+            Compound::Subshell(p) => {
+                let text = format!("( {} )", crate::print::program(p));
+                self.set_bash_command(&text);
+                self.run_subshell(p, text)
+            }
             Compound::If {
                 branches,
                 otherwise,
@@ -1003,6 +1055,18 @@ impl Shell {
                 self.loop_depth += 1;
                 let mut r = Ok(0);
                 for item in items {
+                    self.set_lineno(*line);
+                    match self.before_command(|b| {
+                        b.push_str(&crate::print::for_head("for", var, words.as_deref()))
+                    }) {
+                        Ok(true) => {}
+                        // Skipped by the `DEBUG` trap (`extdebug`).
+                        Ok(false) => continue,
+                        Err(f) => {
+                            r = Err(f);
+                            break;
+                        }
+                    }
                     if let Err(f) = self.set_var(var, item) {
                         // A read-only variable: POSIX mode ends the shell.
                         r = Err(match f {
@@ -1035,6 +1099,9 @@ impl Shell {
             }
             Compound::Case { word, arms, line } => {
                 self.set_lineno(*line);
+                if !self.before_command(|b| b.push_str(&crate::print::case_head(word)))? {
+                    return Ok(0);
+                }
                 let subject = self.expand_string(word)?;
                 let mut i = 0;
                 let mut status = 0;
@@ -1072,10 +1139,16 @@ impl Shell {
             }
             Compound::Cond(toks, line) => {
                 self.set_lineno(*line);
+                if !self.before_command(|b| b.push_str(&crate::print::compound(c)))? {
+                    return Ok(0);
+                }
                 crate::test::cond(self, toks)
             }
             Compound::Arith(expr, line) => {
                 self.set_lineno(*line);
+                if !self.before_command(|b| b.push_str(&crate::print::compound(c)))? {
+                    return Ok(0);
+                }
                 let text = self.expand_string(expr)?;
                 match self.arith(&text) {
                     Ok(v) => Ok((v == 0) as i32),
@@ -1097,12 +1170,34 @@ impl Shell {
                     Some(ws) => self.expand_words(ws)?,
                     None => self.positional.clone(),
                 };
-                self.run_select(var, &items, body)
+                let head = crate::print::for_head("select", var, words.as_deref());
+                self.run_select(var, &items, body, &head)
             }
             Compound::Time { posix, pipeline } => {
                 crate::builtins_misc::time_pipeline(self, *posix, pipeline.as_deref())
             }
             Compound::Coproc { name, body } => crate::builtins_misc::coproc(self, name, body),
+        }
+    }
+
+    /// Runs `( p )` in a forked child; `text` is the job's command.
+    fn run_subshell(&mut self, p: &Program, text: String) -> Exec {
+        match self.fork_foreground(|| text) {
+            Err(e) => {
+                self.error(format!("fork: {}", sys::strerror(e)));
+                Ok(1)
+            }
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => {
+                self.forget_inherited_jobs();
+                let status = match self.run_program(p) {
+                    Ok(s) => s,
+                    Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
+                    Err(Flow::Discard(_)) => 1,
+                    Err(_) => self.status,
+                };
+                self.exit_child(status)
+            }
         }
     }
 
@@ -1113,6 +1208,11 @@ impl Shell {
 
     /// Evaluates an arithmetic word of `for ((...))`; an empty one is 1.
     fn arith_word(&mut self, w: &Word) -> Result<i64, Flow> {
+        // Each expression is a command for the `DEBUG` trap; a skipped
+        // one is 0.
+        if !self.before_command(|b| crate::print::arith_part_into(b, w))? {
+            return Ok(0);
+        }
         let text = self.expand_string(w)?;
         if text.trim_ascii().is_empty() {
             return Ok(1);
@@ -1173,7 +1273,7 @@ impl Shell {
         r
     }
 
-    fn run_select(&mut self, var: &[u8], items: &[Vec<u8>], body: &Program) -> Exec {
+    fn run_select(&mut self, var: &[u8], items: &[Vec<u8>], body: &Program, head: &str) -> Exec {
         if items.is_empty() {
             return Ok(0);
         }
@@ -1181,6 +1281,11 @@ impl Shell {
         let mut show_menu = true;
         self.loop_depth += 1;
         let r = loop {
+            match self.before_command(|b| b.push_str(head)) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(f) => break Err(f),
+            }
             if show_menu {
                 let cols = self
                     .vars
@@ -1222,8 +1327,6 @@ impl Shell {
         r
     }
 
-    /// Runs a simple command. `last`: in a subshell that ends after it,
-    /// so an external command may replace the process.
     /// Sets `$LINENO` to the line of the command about to run (0:
     /// unknown).
     fn set_lineno(&mut self, line: usize) {
@@ -1232,12 +1335,16 @@ impl Shell {
         }
     }
 
+    /// Runs a simple command. `last`: in a subshell that ends after it,
+    /// so an external command may replace the process.
     fn run_simple(&mut self, cmd: &SimpleCommand, last: bool) -> Exec {
         self.set_lineno(cmd.line);
-        if self.traps.debug.is_some() {
-            self.run_debug_trap(|| {
-                crate::print::command(&Command::Simple(cmd.clone())).into_bytes()
-            })?;
+        // In a child of a pipeline, the shell ran the `DEBUG` trap already.
+        if !std::mem::take(&mut self.debug_done)
+            && !self.before_command(|b| crate::print::simple_into(b, cmd))?
+        {
+            // Skipped by the `DEBUG` trap (`extdebug`).
+            return Ok(0);
         }
         let keyed;
         let cmd = match self.opts.keyword.then(|| keyword_assigns(cmd)).flatten() {
@@ -1831,11 +1938,24 @@ impl Shell {
         }
         let old_pos = std::mem::replace(&mut self.positional, argv[1..].to_vec());
         let old_loop = std::mem::take(&mut self.loop_depth);
+        let pushed = self.shopt.extdebug && self.push_bash_argv(&argv[1..]);
         self.vars.push_scope();
         self.push_frame(&argv[0]);
         self.func_depth += 1;
         let saved_traps = self.enter_function_traps();
-        let r = match self.run_command(body) {
+        // With `set -T`, the `DEBUG` trap runs again as the function starts
+        // (bash), and may skip its body (`extdebug`).
+        let run = if self.traps.debug.is_some() {
+            self.run_debug_trap()
+        } else {
+            Ok(true)
+        };
+        let r = match run {
+            Ok(true) => self.run_command(body),
+            Ok(false) => Ok(0),
+            Err(f) => Err(f),
+        };
+        let r = match r {
             Err(Flow::Return(n)) => Ok(n),
             other => other,
         };
@@ -1850,11 +1970,62 @@ impl Shell {
         self.func_depth -= 1;
         self.pop_frame();
         self.vars.pop_scope();
+        if pushed {
+            self.pop_bash_argv();
+        }
         self.loop_depth = old_loop;
         self.positional = old_pos;
         match r {
             Err(Flow::Return(n)) => Ok(n),
             other => other,
+        }
+    }
+
+    /// `shopt -s extdebug`: pushes the arguments of a function or sourced
+    /// file on `BASH_ARGV` (last first) and their count on `BASH_ARGC`.
+    /// Returns true, for [`Shell::pop_bash_argv`].
+    pub fn push_bash_argv(&mut self, args: &[Vec<u8>]) -> bool {
+        let mut v: Vec<Vec<u8>> = args.iter().rev().cloned().collect();
+        v.extend(self.vars.get_array(b"BASH_ARGV").unwrap_or_default());
+        let _ = self.set_array_var(b"BASH_ARGV", v);
+        let mut c = vec![args.len().to_string().into_bytes()];
+        c.extend(self.vars.get_array(b"BASH_ARGC").unwrap_or_default());
+        let _ = self.set_array_var(b"BASH_ARGC", c);
+        true
+    }
+
+    /// Takes off `BASH_ARGV` and `BASH_ARGC` what the last
+    /// [`Shell::push_bash_argv`] put there.
+    pub fn pop_bash_argv(&mut self) {
+        let mut c = self.vars.get_array(b"BASH_ARGC").unwrap_or_default();
+        if c.is_empty() {
+            return;
+        }
+        let n: usize = std::str::from_utf8(&c.remove(0))
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0);
+        let _ = self.set_array_var(b"BASH_ARGC", c);
+        let mut v = self.vars.get_array(b"BASH_ARGV").unwrap_or_default();
+        v.drain(..n.min(v.len()));
+        let _ = self.set_array_var(b"BASH_ARGV", v);
+    }
+
+    /// `shopt -s/-u extdebug`: also turns `set -E` and `set -T` on or
+    /// off, and starts `BASH_ARGV`/`BASH_ARGC` with the shell's arguments,
+    /// as bash does.
+    pub fn set_extdebug(&mut self, on: bool) {
+        self.shopt.extdebug = on;
+        self.opts.errtrace = on;
+        self.opts.functrace = on;
+        if on
+            && self
+                .vars
+                .get_array(b"BASH_ARGC")
+                .is_none_or(|c| c.is_empty())
+        {
+            let args = self.positional.clone();
+            self.push_bash_argv(&args);
         }
     }
 
@@ -1871,6 +2042,12 @@ impl Shell {
                 return Ok(1);
             }
         };
+        // `extdebug`: the arguments, or the file's name without any.
+        let pushed = self.shopt.extdebug
+            && match &args {
+                Some(a) => self.push_bash_argv(a),
+                None => self.push_bash_argv(&[path.to_vec()]),
+            };
         let old_pos = args.map(|a| std::mem::replace(&mut self.positional, a));
         self.push_source_frame(path);
         self.source_depth += 1;
@@ -1890,6 +2067,9 @@ impl Shell {
         };
         self.source_depth -= 1;
         self.pop_frame();
+        if pushed {
+            self.pop_bash_argv();
+        }
         if let Some(p) = old_pos {
             self.positional = p;
         }
@@ -1971,6 +2151,18 @@ fn word_as_assign(w: &Word) -> Option<Assign> {
         append,
         value: AssignValue::Scalar(value),
     })
+}
+
+/// Whether `cmd` is a compound command whose failure is not itself an
+/// error for `ERR` and `set -e` (the commands in it were).
+fn defers_errors(cmd: &Command) -> bool {
+    match cmd {
+        Command::Compound(c, _) => !matches!(
+            **c,
+            Compound::Subshell(_) | Compound::Cond(..) | Compound::Arith(..) | Compound::Time { .. }
+        ),
+        _ => false,
+    }
 }
 
 /// Turns a flow that ends only the current command into its status.

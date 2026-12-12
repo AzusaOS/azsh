@@ -4,7 +4,7 @@
 
 use crate::jobs::{JobState, ProcState};
 use crate::shell::{Exec, Shell, lossy};
-use crate::sys::{self, WaitStatus, sig};
+use crate::sys::{self, sig};
 use crate::trap;
 
 /// Writes `s` to standard output; 1 when that fails.
@@ -39,31 +39,81 @@ fn short_opts(a: &[Vec<u8>], allowed: &[u8]) -> Result<(Vec<u8>, usize), u8> {
     Ok((opts, i))
 }
 
-/// `jobs [-lnprs] [jobspec...]`
+/// Prints a builtin's usage line, as bash does (without the shell's
+/// name).
+fn usage(text: &str) {
+    let _ = sys::write_all(2, format!("{text}\n").as_bytes());
+}
+
+/// `jobs [-lnprs] [jobspec...]`, `jobs -x command [args...]`
 pub fn jobs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let (opts, i) = match short_opts(a, b"lnprsx") {
-        Ok(r) => r,
-        Err(c) => {
-            sh.error(format!("jobs: -{}: invalid option", c as char));
-            sh.error("jobs: usage: jobs [-lnprs] [jobspec ...] or jobs -x command [args]");
-            return Ok(2);
+    let mut long = false;
+    let mut pids = false;
+    let mut execute = false;
+    let mut only_changed = false;
+    let mut running = false;
+    let mut stopped = false;
+    let mut i = 1;
+    while let Some(arg) = a.get(i) {
+        if arg == b"--" {
+            i += 1;
+            break;
         }
-    };
+        if arg.len() < 2 || arg[0] != b'-' {
+            break;
+        }
+        for &c in &arg[1..] {
+            match c {
+                b'l' => long = true,
+                b'p' => pids = true,
+                b'n' => only_changed = true,
+                b'r' => running = true,
+                b's' => stopped = true,
+                b'x' => {
+                    if long || pids {
+                        sh.error("jobs: no other options allowed with `-x'");
+                        return Ok(1);
+                    }
+                    execute = true;
+                }
+                _ => {
+                    sh.error(format!("jobs: -{}: invalid option", c as char));
+                    usage("jobs: usage: jobs [-lnprs] [jobspec ...] or jobs -x command [args]");
+                    return Ok(2);
+                }
+            }
+        }
+        i += 1;
+    }
     sh.update_jobs();
+    if execute {
+        return jobs_execute(sh, &a[i..]);
+    }
     // `exit`, `jobs`, `exit` still counts as two exits in a row.
     if sh.exit_warned == Some(sh.command_count.wrapping_sub(1)) {
         sh.exit_warned = Some(sh.command_count);
     }
-    let long = opts.contains(&b'l');
-    let pids = opts.contains(&b'p');
-    let only_changed = opts.contains(&b'n');
-    let running = opts.contains(&b'r');
-    let stopped = opts.contains(&b's');
     let mut status = 0;
     let ids: Vec<usize> = if i < a.len() {
         let mut v = Vec::new();
         for spec in &a[i..] {
-            match sh.find_job("jobs", spec) {
+            // bash takes `jobs 1` for `jobs %1`, with a warning.
+            let found = if spec.first() == Some(&b'%') {
+                sh.find_job("jobs", spec)
+            } else {
+                sh.error(format!(
+                    "jobs: warning: {}: job specification requires leading `%'",
+                    lossy(spec)
+                ));
+                let mut s = b"%".to_vec();
+                s.extend_from_slice(spec);
+                let id = sh.find_job_quiet(&s);
+                if id.is_none() {
+                    sh.error(format!("jobs: {}: no such job", lossy(spec)));
+                }
+                id
+            };
+            match found {
                 Some(id) => v.push(id),
                 None => status = 1,
             }
@@ -73,6 +123,7 @@ pub fn jobs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.jobs.jobs.iter().map(|j| j.id).collect()
     };
     let mut buf = String::new();
+    let mut shown = Vec::new();
     for id in ids {
         let Some(job) = sh.jobs.get(id) else { continue };
         let state = job.state();
@@ -84,18 +135,53 @@ pub fn jobs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         if pids {
             buf.push_str(&format!("{}\n", job.leader()));
-        } else {
-            buf.push_str(&sh.jobs.format(id, long));
+            continue;
         }
+        buf.push_str(&sh.format_job(id, long));
         if let Some(j) = sh.jobs.get_mut(id) {
             j.changed = false;
         }
-        if state == JobState::Done {
+        shown.push(id);
+    }
+    out(buf.as_bytes());
+    // Jobs reported done are forgotten, once all are listed.
+    for id in shown {
+        if sh.jobs.get(id).is_some_and(|j| j.state() == JobState::Done) {
             sh.jobs.remove(id);
         }
     }
-    out(buf.as_bytes());
     Ok(status)
+}
+
+/// `jobs -x command args...`: runs the command with each job spec among
+/// its words replaced by the job's process group.
+fn jobs_execute(sh: &mut Shell, words: &[Vec<u8>]) -> Exec {
+    use crate::ast::{Command, SimpleCommand, WordPart};
+    if words.is_empty() {
+        return Ok(0);
+    }
+    let mut argv = Vec::with_capacity(words.len());
+    for w in words {
+        let job = if w.first() == Some(&b'%') {
+            sh.find_job_quiet(w)
+        } else {
+            None
+        };
+        match job.and_then(|id| sh.jobs.get(id)) {
+            Some(j) => argv.push(j.leader().to_string().into_bytes()),
+            None => argv.push(w.clone()),
+        }
+    }
+    let cmd = Command::Simple(SimpleCommand {
+        assigns: Vec::new(),
+        words: argv
+            .into_iter()
+            .map(|w| vec![WordPart::Quoted(w)])
+            .collect(),
+        redirects: Vec::new(),
+        line: 0,
+    });
+    sh.run_command(&cmd)
 }
 
 fn current_or(sh: &mut Shell, who: &str, a: &[Vec<u8>]) -> Option<usize> {
@@ -269,43 +355,63 @@ impl Shell {
         })
     }
 
+    /// Waits until `done` holds, collecting what the children do as it
+    /// happens (with `others`, also children that are not jobs). A
+    /// trapped signal (or a Ctrl-C that ends the shell) interrupts the
+    /// wait: `Err(128 + signal)`. Signals are blocked between the checks
+    /// and the sleep, which they end, so none is missed.
+    fn wait_until(
+        &mut self,
+        others: bool,
+        mut done: impl FnMut(&Shell) -> bool,
+    ) -> Result<(), i32> {
+        let old = sys::block_all_signals();
+        let chld = sys::SigchldFd::new();
+        let r = loop {
+            if let Some(s) = self.wait_interrupt() {
+                break Err(128 + s);
+            }
+            self.update_jobs();
+            let mut children_left = false;
+            if others {
+                loop {
+                    match sys::wait(-1, true) {
+                        Ok(Some((pid, st))) => {
+                            self.record_status(pid, st);
+                        }
+                        Ok(None) => {
+                            children_left = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            if done(self) && !children_left {
+                break Ok(());
+            }
+            let _ = crate::jobs::sleep_blocked(old, chld.as_ref(), true, None);
+        };
+        sys::set_sigmask(old);
+        r
+    }
+
     /// Waits for every process of job `id` to end (or, with `untraced`,
     /// stop), interruptibly.
     fn wait_job(&mut self, id: usize, untraced: bool) -> Waited {
-        let flags = if untraced { sys::WAIT_UNTRACED } else { 0 };
-        loop {
-            let Some(job) = self.jobs.get(id) else {
-                return Waited::Status(127);
-            };
-            let state = job.state();
-            if state == JobState::Done || untraced && matches!(state, JobState::Stopped(_)) {
-                return Waited::Status(job.status());
+        let r = self.wait_until(false, |sh| match sh.jobs.get(id) {
+            None => true,
+            Some(j) => {
+                let st = j.state();
+                st == JobState::Done || untraced && matches!(st, JobState::Stopped(_))
             }
-            let Some(pid) = job
-                .procs
-                .iter()
-                .find(|p| {
-                    p.state == ProcState::Running
-                        || !untraced && matches!(p.state, ProcState::Stopped(_))
-                })
-                .map(|p| p.pid)
-            else {
-                return Waited::Status(job.status());
-            };
-            if let Some(s) = self.wait_interrupt() {
-                return Waited::Interrupted(128 + s);
-            }
-            match sys::wait_flags(pid as i32, flags, true) {
-                Ok(Some((_, st))) => {
-                    self.jobs.update(pid, st);
-                }
-                Ok(None) => {}
-                Err(e) if e.raw_os_error() == oscall::raw::linux::errno::EINTR => {}
-                Err(_) => {
-                    // Gone without us: count it as failed.
-                    self.jobs.update(pid, WaitStatus::Exited(127));
-                }
-            }
+        });
+        if let Err(n) = r {
+            return Waited::Interrupted(n);
+        }
+        match self.jobs.get(id) {
+            Some(j) => Waited::Status(j.status()),
+            None => Waited::Status(127),
         }
     }
 }
@@ -359,6 +465,8 @@ pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if let Some(v) = &pvar {
         let _ = sh.vars.unset(v);
     }
+    // The parent's jobs are not this child's to wait for.
+    sh.forget_inherited_jobs();
     let untraced = sh.job_control() && !force;
     sh.update_jobs();
     let args = &a[i..];
@@ -368,29 +476,13 @@ pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
 
     if args.is_empty() {
-        let ids: Vec<usize> = sh.jobs.jobs.iter().map(|j| j.id).collect();
-        for id in ids {
-            match sh.wait_job(id, false) {
-                Waited::Interrupted(n) => return Ok(n),
-                Waited::Status(_) => {
-                    if sh.jobs.get(id).is_some_and(|j| j.state() == JobState::Done) {
-                        sh.jobs.remove(id);
-                    }
-                }
-            }
-        }
-        // And children that are not jobs (process substitutions).
-        loop {
-            if let Some(s) = sh.wait_interrupt() {
-                return Ok(128 + s);
-            }
-            match sys::wait_flags(-1, 0, true) {
-                Ok(Some(_)) => {}
-                Err(e) if e.raw_os_error() == oscall::raw::linux::errno::EINTR => {}
-                _ => break,
-            }
-        }
-        return Ok(0);
+        // Every running job, and children that are not jobs (process
+        // substitutions); stopped jobs are not waited for.
+        let r = sh.wait_until(true, |sh| {
+            sh.jobs.jobs.iter().all(|j| j.state() != JobState::Running)
+        });
+        sh.forget_done();
+        return Ok(r.err().unwrap_or(0));
     }
 
     let mut status = 0;
@@ -412,7 +504,7 @@ pub fn wait(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     "wait: `{}': not a pid or valid job spec",
                     lossy(arg)
                 ));
-                status = 2;
+                status = 1;
                 continue;
             };
             match sh.jobs.find_pid(pid) {
@@ -463,154 +555,139 @@ fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]
             if let Some(id) = sh.find_job("wait", arg) {
                 ids.push(id);
             }
-        } else if let Some(id) = std::str::from_utf8(arg)
+            continue;
+        }
+        if !arg.first().is_some_and(u8::is_ascii_digit) {
+            sh.error(format!(
+                "wait: warning: {}: job specification requires leading `%'",
+                lossy(arg)
+            ));
+        }
+        let pid = std::str::from_utf8(arg)
             .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .and_then(|p| sh.jobs.find_pid(p))
-        {
-            ids.push(id);
+            .and_then(|s| s.parse::<u32>().ok());
+        match pid.and_then(|p| sh.jobs.find_pid(p)) {
+            Some(id) => ids.push(id),
+            // Already waited for: nothing to say.
+            None if pid.is_some_and(|p| sh.jobs.saved.iter().any(|&(q, _)| q == p)) => {}
+            None => sh.error(format!(
+                "wait: `{}': not a pid or valid job spec",
+                lossy(arg)
+            )),
         }
     }
     if !args.is_empty() && ids.is_empty() {
         return Ok(127);
     }
-    let flags = if untraced { sys::WAIT_UNTRACED } else { 0 };
-    loop {
-        // A job that is already done, oldest first.
-        let done = sh
-            .jobs
+    let wanted =
+        |sh: &Shell, id: usize| ids.is_empty() || ids.contains(&id) && sh.jobs.get(id).is_some();
+    // A job that is done (or newly stopped), oldest first.
+    let finished = |sh: &Shell| {
+        sh.jobs
             .jobs
             .iter()
-            .filter(|j| ids.is_empty() || ids.contains(&j.id))
+            .filter(|j| wanted(sh, j.id))
             .find(|j| {
                 let st = j.state();
                 st == JobState::Done || untraced && matches!(st, JobState::Stopped(_)) && j.changed
             })
-            .map(|j| j.id);
-        if let Some(id) = done {
-            let job = sh.jobs.get(id).expect("job");
-            let status = job.status();
-            let pid = job.procs.last().map_or(0, |p| p.pid);
-            if job.state() == JobState::Done {
-                sh.jobs.remove(id);
-            } else if let Some(j) = sh.jobs.get_mut(id) {
-                j.changed = false;
-            }
-            if let Some(v) = pvar {
-                sh.set_var(v, pid.to_string())?;
-            }
-            return Ok(status);
-        }
-        let waiting = sh
-            .jobs
+            .map(|j| j.id)
+    };
+    let waiting = |sh: &Shell| {
+        sh.jobs
             .jobs
             .iter()
-            .any(|j| (ids.is_empty() || ids.contains(&j.id)) && j.state() != JobState::Done);
-        if !waiting {
-            return Ok(127);
-        }
-        if let Some(s) = sh.wait_interrupt() {
-            return Ok(128 + s);
-        }
-        match sys::wait_flags(-1, flags, true) {
-            Ok(Some((pid, st))) => {
-                sh.jobs.update(pid, st);
-            }
-            Ok(None) => {}
-            Err(e) if e.raw_os_error() == oscall::raw::linux::errno::EINTR => {}
-            Err(_) => return Ok(127),
-        }
+            .any(|j| wanted(sh, j.id) && j.state() == JobState::Running)
+    };
+    if let Err(n) = sh.wait_until(false, |sh| finished(sh).is_some() || !waiting(sh)) {
+        return Ok(n);
     }
+    let Some(id) = finished(sh) else {
+        return Ok(127);
+    };
+    let job = sh.jobs.get(id).expect("job");
+    let status = job.status();
+    let pid = job.procs.last().map_or(0, |p| p.pid);
+    if job.state() == JobState::Done {
+        sh.jobs.remove(id);
+    } else if let Some(j) = sh.jobs.get_mut(id) {
+        j.changed = false;
+    }
+    if let Some(v) = pvar {
+        sh.set_var(v, pid.to_string())?;
+    }
+    Ok(status)
+}
+
+/// The signal `spec` names for `kill`: a name, a number, or `0`.
+fn kill_signal(spec: &[u8]) -> Option<i32> {
+    if spec == b"0" {
+        return Some(0);
+    }
+    trap::parse_signal(spec, false)
 }
 
 /// `kill [-s sig | -n num | -sig] pid|jobspec...`, `kill -l|-L [sig...]`
 pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     const USAGE: &str = "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]";
-    let mut signal = sig::SIGTERM;
-    let mut i = 1;
+    // As bash parses it: options until a word that is not one; only the
+    // first `-SIG` is a signal (a later `-N` is a process group).
+    let mut signal = Some(sig::SIGTERM);
+    let mut spec_text: Vec<u8> = Vec::new();
+    let mut saw_signal = false;
     let mut list = false;
+    let mut i = 1;
     while let Some(arg) = a.get(i) {
-        match arg.as_slice() {
+        let w = arg.as_slice();
+        let spec: &[u8] = match w {
+            b"-l" | b"-L" => {
+                list = true;
+                i += 1;
+                continue;
+            }
+            b"-s" | b"-n" => {
+                i += 1;
+                match a.get(i) {
+                    Some(sp) => sp,
+                    None => {
+                        sh.error(format!("kill: {}: option requires an argument", lossy(w)));
+                        return Ok(1);
+                    }
+                }
+            }
             b"--" => {
                 i += 1;
                 break;
             }
-            b"-l" | b"-L" => list = true,
-            b"-s" | b"-n" => {
-                i += 1;
-                let Some(spec) = a.get(i) else {
-                    sh.error(format!("kill: {}: option requires an argument", lossy(arg)));
-                    sh.error(USAGE);
-                    return Ok(2);
-                };
-                match trap::parse_signal(spec, false).or_else(|| (spec == b"0").then_some(0)) {
-                    Some(s) => signal = s,
-                    None => {
-                        sh.error(format!(
-                            "kill: {}: invalid signal specification",
-                            lossy(spec)
-                        ));
-                        return Ok(1);
-                    }
-                }
+            b"-?" => {
+                usage(USAGE);
+                return Ok(2);
             }
-            s if s.len() > 1 && s[0] == b'-' => {
-                if list {
-                    break;
-                }
-                let spec = &s[1..];
-                match trap::parse_signal(spec, false).or_else(|| (spec == b"0").then_some(0)) {
-                    Some(n) => signal = n,
-                    None => {
-                        sh.error(format!(
-                            "kill: {}: invalid signal specification",
-                            lossy(spec)
-                        ));
-                        return Ok(1);
-                    }
-                }
-            }
+            _ if w.len() > 2 && w.starts_with(b"-s") && w[2].is_ascii_alphabetic() => &w[2..],
+            _ if w.len() > 2 && w.starts_with(b"-n") && w[2].is_ascii_digit() => &w[2..],
+            _ if w.len() > 1 && w[0] == b'-' && !saw_signal => &w[1..],
             _ => break,
-        }
+        };
+        signal = kill_signal(spec);
+        spec_text = spec.to_vec();
+        saw_signal = true;
         i += 1;
     }
     let args = &a[i..];
     if list {
-        if args.is_empty() {
-            return Ok(out(trap::signal_table().as_bytes()));
-        }
-        let mut buf = String::new();
-        let mut status = 0;
-        for arg in args {
-            let text = String::from_utf8_lossy(arg);
-            if let Ok(mut n) = text.parse::<i32>() {
-                if n > 128 {
-                    n -= 128;
-                }
-                match trap::signal_name(n) {
-                    Some(name) => buf.push_str(&format!("{name}\n")),
-                    None => {
-                        sh.error(format!("kill: {text}: invalid signal specification"));
-                        status = 1;
-                    }
-                }
-            } else {
-                match trap::parse_signal(arg, false) {
-                    Some(n) => buf.push_str(&format!("{n}\n")),
-                    None => {
-                        sh.error(format!("kill: {text}: invalid signal specification"));
-                        status = 1;
-                    }
-                }
-            }
-        }
-        out(buf.as_bytes());
-        return Ok(status);
+        return Ok(list_signals(sh, args));
     }
     if args.is_empty() {
-        sh.error(USAGE);
+        usage(USAGE);
         return Ok(2);
     }
+    let Some(signal) = signal else {
+        sh.error(format!(
+            "kill: {}: invalid signal specification",
+            lossy(&spec_text)
+        ));
+        return Ok(1);
+    };
     sh.update_jobs();
     let mut status = 0;
     for arg in args {
@@ -630,7 +707,14 @@ pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             }
             continue;
         }
-        let Ok(pid) = text.parse::<i32>() else {
+        let pid = text
+            .strip_prefix('-')
+            .unwrap_or(&text)
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse::<i32>().ok())
+            .flatten();
+        let Some(pid) = pid else {
             sh.error(format!("kill: `{text}': not a pid or valid job spec"));
             status = 1;
             continue;
@@ -641,6 +725,48 @@ pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
     }
     Ok(status)
+}
+
+/// `kill -l [sig...]`: the table, or each signal's name or number,
+/// written as it goes (errors interleave as in bash).
+fn list_signals(sh: &mut Shell, args: &[Vec<u8>]) -> i32 {
+    if args.is_empty() {
+        return out(trap::signal_table().as_bytes());
+    }
+    let mut status = 0;
+    for arg in args {
+        let text = String::from_utf8_lossy(arg);
+        let shown = if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+            // An exit status names the signal that caused it.
+            match text.parse::<i32>() {
+                Ok(n) if n > 128 && n - 128 <= sig::NSIG => trap::signal_name(n - 128),
+                Ok(n) if n <= sig::NSIG => trap::signal_name(n),
+                _ => None,
+            }
+            // Signals without a name (32, 33) print nothing.
+            .map(|name| if name.is_empty() { name } else { name + "\n" })
+        } else {
+            match text.to_ascii_uppercase().as_str() {
+                "DEBUG" => Some(sig::NSIG + 1),
+                "ERR" => Some(sig::NSIG + 2),
+                "RETURN" => Some(sig::NSIG + 3),
+                _ => trap::parse_signal(arg, true),
+            }
+            .map(|n| format!("{n}\n"))
+        };
+        match shown {
+            Some(line) => {
+                if out(line.as_bytes()) != 0 {
+                    status = 1;
+                }
+            }
+            None => {
+                sh.error(format!("kill: {text}: invalid signal specification"));
+                status = 1;
+            }
+        }
+    }
+    status
 }
 
 /// A resource of `ulimit`.

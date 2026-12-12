@@ -190,7 +190,8 @@ fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.exit_blocked(false) {
         return Ok(1);
     }
-    let status = sh.status;
+    // In a trap: `$?` from before it.
+    let status = sh.default_exit_status();
     let a = if a.get(1).is_some_and(|x| x == b"--") {
         &a[1..]
     } else {
@@ -213,7 +214,7 @@ fn return_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.error("return: can only `return' from a function or sourced script");
         return Ok(2);
     }
-    let status = sh.status;
+    let status = sh.default_exit_status();
     let n = num_arg(sh, "return", a.get(1), status as i64)?;
     Err(Flow::Return((n & 0xff) as i32))
 }

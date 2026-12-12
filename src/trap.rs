@@ -41,6 +41,11 @@ pub fn take_pending(signal: i32) -> bool {
     PENDING.fetch_and(!bit(signal), Ordering::SeqCst) & bit(signal) != 0
 }
 
+/// Whether any signal was received and not handled yet.
+pub fn any_pending() -> bool {
+    PENDING.load(Ordering::SeqCst) != 0
+}
+
 /// Marks `signal` as received.
 pub fn set_pending(signal: i32) {
     PENDING.fetch_or(bit(signal), Ordering::SeqCst);
@@ -58,10 +63,13 @@ const NAMES: [&str; 32] = [
 const RTMIN: i32 = 34;
 const RTMAX: i32 = 64;
 
-/// The name of signal `n` without `SIG` (`HUP`, `RTMIN+3`), or `None`.
+/// The name of signal `n` without `SIG` (`HUP`, `RTMIN+3`), `EXIT` for
+/// 0, empty for 32 and 33 (which have none), or `None`.
 pub fn signal_name(n: i32) -> Option<String> {
     match n {
+        0 => Some("EXIT".into()),
         1..=31 => Some(NAMES[n as usize].to_string()),
+        32 | 33 => Some(String::new()),
         RTMIN => Some("RTMIN".into()),
         RTMAX => Some("RTMAX".into()),
         35..=49 => Some(format!("RTMIN+{}", n - RTMIN)),
@@ -71,7 +79,7 @@ pub fn signal_name(n: i32) -> Option<String> {
 }
 
 /// The signal named `s`: a number, or a name with or without `SIG`, in
-/// any case. Also `EXIT` (0) when `with_exit`.
+/// any case (bash's `decode_signal`). Also `EXIT` (0) when `with_exit`.
 pub fn parse_signal(s: &[u8], with_exit: bool) -> Option<i32> {
     let text = std::str::from_utf8(s).ok()?;
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
@@ -83,37 +91,22 @@ pub fn parse_signal(s: &[u8], with_exit: bool) -> Option<i32> {
         };
     }
     let up = text.to_ascii_uppercase();
-    let name = up.strip_prefix("SIG").unwrap_or(&up);
-    if name == "EXIT" && with_exit {
-        return Some(0);
-    }
-    if name == "IOT" {
-        return Some(6);
-    }
-    if name == "POLL" {
-        return Some(29);
-    }
-    if let Some(i) = NAMES.iter().skip(1).position(|&n| n == name) {
-        return Some(i as i32 + 1);
-    }
-    let rt = |base: i32, rest: &str, sign: i32| -> Option<i32> {
-        if rest.is_empty() {
-            return Some(base);
+    // `RTMIN+n` for any n that stays a signal.
+    if let Some(off) = up
+        .strip_prefix("SIGRTMIN+")
+        .or_else(|| up.strip_prefix("RTMIN+"))
+    {
+        if off.is_empty() || !off.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        let off: i32 = rest
-            .strip_prefix(if sign > 0 { '+' } else { '-' })?
-            .parse()
-            .ok()?;
-        let n = base + sign * off;
-        (RTMIN..=RTMAX).contains(&n).then_some(n)
-    };
-    if let Some(rest) = name.strip_prefix("RTMIN") {
-        return rt(RTMIN, rest, 1);
+        let off: i32 = off.parse().ok()?;
+        return (off <= RTMAX - RTMIN).then_some(RTMIN + off);
     }
-    if let Some(rest) = name.strip_prefix("RTMAX") {
-        return rt(RTMAX, rest, -1);
+    if up == "EXIT" {
+        return with_exit.then_some(0);
     }
-    None
+    let name = up.strip_prefix("SIG").unwrap_or(&up);
+    (1..=RTMAX).find(|&n| signal_name(n).is_some_and(|m| !m.is_empty() && m == name))
 }
 
 /// What `strsignal` says of signal `n`, as glibc words it.
@@ -211,6 +204,15 @@ pub struct Traps {
     set: Vec<Disposition>,
     /// Above 0 while a trap runs.
     pub running: u32,
+    /// The `DEBUG`, `ERR` and `RETURN` traps do not run while they run.
+    pub in_debug: bool,
+    /// See `in_debug`.
+    pub in_err: bool,
+    /// See `in_debug`.
+    pub in_return: bool,
+    /// `$?` when the running trap started: what `exit` and `return`
+    /// without a number use in it (but in a `DEBUG` trap).
+    pub saved_status: Option<i32>,
     /// In a subshell, the traps of the parent, which `trap` shows until
     /// one is set (so that `saved=$(trap)` works, as POSIX asks).
     pub inherited: Option<Box<Traps>>,
@@ -242,6 +244,10 @@ impl Traps {
             orig_ignored,
             set: vec![Disposition::Default; 65],
             running: 0,
+            in_debug: false,
+            in_err: false,
+            in_return: false,
+            saved_status: None,
             inherited: None,
             depth: 0,
         }
@@ -267,6 +273,22 @@ impl Traps {
     }
 }
 
+/// What a trap runs for: decides its `$LINENO`, and what `exit` and
+/// `return` without a number use in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapKind {
+    /// A signal.
+    Signal,
+    /// `EXIT`
+    Exit,
+    /// `ERR`
+    Err,
+    /// `DEBUG`
+    Debug,
+    /// `RETURN`
+    Return,
+}
+
 /// A trap condition named in `trap`: a signal (or `EXIT`), or one of the
 /// shell's own conditions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,7 +312,10 @@ fn parse_cond(s: &[u8]) -> Option<Cond> {
 fn cond_name(c: Cond) -> String {
     match c {
         Cond::Sig(0) => "EXIT".into(),
-        Cond::Sig(n) => format!("SIG{}", signal_name(n).unwrap_or_default()),
+        Cond::Sig(n) => match signal_name(n) {
+            Some(name) if !name.is_empty() => format!("SIG{name}"),
+            _ => n.to_string(),
+        },
         Cond::Err => "ERR".into(),
         Cond::Debug => "DEBUG".into(),
         Cond::Return => "RETURN".into(),
@@ -372,8 +397,9 @@ impl Shell {
     }
 
     /// In a freshly forked subshell: traps are reset, except those that
-    /// ignore their signal; what the interactive shell ignored for itself
-    /// gets its default action back.
+    /// ignore their signal (and `ERR` with `set -E`, `DEBUG` and `RETURN`
+    /// with `set -T`); what the interactive shell ignored for itself gets
+    /// its default action back.
     pub fn reset_traps_in_child(&mut self) {
         let mut parent = self.traps.clone();
         parent.inherited = None;
@@ -383,9 +409,14 @@ impl Shell {
                 *t = None;
             }
         }
-        self.traps.err = None;
-        self.traps.debug = None;
-        self.traps.ret = None;
+        // `set -E` and `set -T`: subshells keep these.
+        if !self.opts.errtrace {
+            self.traps.err = None;
+        }
+        if !self.opts.functrace {
+            self.traps.debug = None;
+            self.traps.ret = None;
+        }
         self.traps.depth = 0;
         PENDING.store(0, Ordering::SeqCst);
         for s in 1..=sig::NSIG {
@@ -411,20 +442,60 @@ impl Shell {
         }
     }
 
-    /// Runs `cmd` as a trap: `$?` is kept around it. Returns the flow that
-    /// ends the shell (`exit` in the trap), if any.
-    pub fn run_trap(&mut self, cmd: &[u8]) -> Result<(), Flow> {
+    /// Runs `cmd` as a trap of `kind`: `$?` and `$LINENO` are kept around
+    /// it. Returns the trap's own status, or the flow that leaves the
+    /// shell (`exit`) or the function or sourced file (`return`) it runs
+    /// in.
+    pub fn run_trap(&mut self, cmd: &[u8], kind: TrapKind) -> Result<i32, Flow> {
         let saved = self.status;
+        let line = self.specials.lineno;
+        let old_saved = self.traps.saved_status;
+        self.traps.saved_status = (kind != TrapKind::Debug).then_some(saved);
+        let flag = match kind {
+            TrapKind::Debug => Some(&mut self.traps.in_debug),
+            TrapKind::Err => Some(&mut self.traps.in_err),
+            TrapKind::Return => Some(&mut self.traps.in_return),
+            _ => None,
+        };
+        let old_flag = flag.map(|f| std::mem::replace(f, true));
         self.traps.running += 1;
-        let r = self.run_source(cmd);
+        // `ERR`, `DEBUG` and `RETURN` traps see the line of the command;
+        // the others start at line 1.
+        let r = match kind {
+            TrapKind::Err | TrapKind::Debug | TrapKind::Return => {
+                self.run_source_at(cmd, line.max(1))
+            }
+            _ => self.run_source(cmd),
+        };
         self.traps.running -= 1;
-        match r {
-            Err(Flow::Exit(n)) => Err(Flow::Exit(n)),
-            _ => {
-                self.status = saved;
-                Ok(())
+        if let Some(old) = old_flag {
+            match kind {
+                TrapKind::Debug => self.traps.in_debug = old,
+                TrapKind::Err => self.traps.in_err = old,
+                _ => self.traps.in_return = old,
             }
         }
+        self.traps.saved_status = old_saved;
+        self.specials.lineno = line;
+        let st = match r {
+            Err(Flow::Exit(n)) => return Err(Flow::Exit(n)),
+            Err(Flow::Return(n)) if self.func_depth > 0 || self.source_depth > 0 => {
+                return Err(Flow::Return(n));
+            }
+            // An error that abandons the whole command line.
+            Err(Flow::Discard(true)) => return Err(Flow::Discard(true)),
+            Ok(st) | Err(Flow::Error(st)) => st,
+            Err(Flow::Discard(false)) => 1,
+            Err(_) => self.status,
+        };
+        self.status = saved;
+        Ok(st)
+    }
+
+    /// The status `exit` and `return` use without a number: `$?` before
+    /// the running trap (but a `DEBUG` trap), or `$?`.
+    pub fn default_exit_status(&self) -> i32 {
+        self.traps.saved_status.unwrap_or(self.status)
     }
 
     /// Runs the traps of the signals received since the last call; ends
@@ -443,7 +514,7 @@ impl Shell {
             // changes the flow.
             let later = bits & !(bit(s) | (bit(s) - 1));
             if let Some(cmd) = self.traps.command(s).map(<[u8]>::to_vec) {
-                if let Err(f) = self.run_trap(&cmd) {
+                if let Err(f) = self.run_trap(&cmd, TrapKind::Signal) {
                     PENDING.fetch_or(later, Ordering::SeqCst);
                     return Err(f);
                 }
@@ -474,37 +545,72 @@ impl Shell {
         sys::exit(128 + signal)
     }
 
-    /// Runs the `ERR` trap after a command failed, when it is set.
+    /// Runs the `ERR` trap after a command failed, when it is set (and
+    /// not running already).
     pub fn run_err_trap(&mut self) -> Result<(), Flow> {
-        if self.traps.running > 0 {
+        if self.traps.in_err {
             return Ok(());
         }
         if let Some(cmd) = self.traps.err.clone() {
-            self.run_trap(&cmd)?;
+            self.run_trap(&cmd, TrapKind::Err)?;
         }
         Ok(())
     }
 
-    /// Runs the `DEBUG` trap before a command, when it is set. `text` is
-    /// the command, for `$BASH_COMMAND`.
-    pub fn run_debug_trap(&mut self, text: impl FnOnce() -> Vec<u8>) -> Result<(), Flow> {
-        if self.traps.running > 0 {
-            return Ok(());
+    /// Sets `$BASH_COMMAND`, the command about to run; not from inside a
+    /// trap, where it stays the command the trap interrupted.
+    pub fn set_bash_command(&mut self, text: &str) {
+        self.set_bash_command_with(|b| b.push_str(text));
+    }
+
+    /// [`Shell::set_bash_command`], with the text written by `write` into
+    /// the (cleared) buffer.
+    pub fn set_bash_command_with(&mut self, write: impl FnOnce(&mut String)) {
+        if self.traps.running == 0 {
+            self.bash_command.clear();
+            write(&mut self.bash_command);
         }
-        if let Some(cmd) = self.traps.debug.clone() {
-            let _ = self.vars.set(b"BASH_COMMAND", text());
-            self.run_trap(&cmd)?;
+    }
+
+    /// Runs the `DEBUG` trap before a command, when it is set. Returns
+    /// whether the command runs: with `shopt -s extdebug`, a trap that
+    /// fails skips it, and one that returns 2 in a function or sourced
+    /// file returns from it.
+    pub fn run_debug_trap(&mut self) -> Result<bool, Flow> {
+        if self.traps.in_debug {
+            return Ok(true);
         }
-        Ok(())
+        let Some(cmd) = self.traps.debug.clone() else {
+            return Ok(true);
+        };
+        let st = self.run_trap(&cmd, TrapKind::Debug)?;
+        if self.shopt.extdebug && st != 0 {
+            if st == 2 && (self.func_depth > 0 || self.source_depth > 0) {
+                return Err(Flow::Return(2));
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Sets `$BASH_COMMAND` (written by `text`) and runs the `DEBUG` trap,
+    /// if set. Returns whether the command runs (see
+    /// [`Shell::run_debug_trap`]).
+    pub fn before_command(&mut self, text: impl FnOnce(&mut String)) -> Result<bool, Flow> {
+        self.set_bash_command_with(text);
+        if self.traps.debug.is_none() {
+            return Ok(true);
+        }
+        self.run_debug_trap()
     }
 
     /// Runs the `RETURN` trap after a function or a sourced file.
     pub fn run_return_trap(&mut self) -> Result<(), Flow> {
-        if self.traps.running > 0 {
+        if self.traps.in_return {
             return Ok(());
         }
         if let Some(cmd) = self.traps.ret.clone() {
-            self.run_trap(&cmd)?;
+            self.run_trap(&cmd, TrapKind::Return)?;
         }
         Ok(())
     }
@@ -542,12 +648,7 @@ impl Shell {
     /// Runs the `EXIT` trap, once.
     pub fn run_exit_trap(&mut self) -> Result<(), Flow> {
         if let Some(cmd) = self.traps.sig[0].take() {
-            let saved = self.status;
-            let r = self.run_source(&cmd);
-            if let Err(Flow::Exit(n)) = r {
-                return Err(Flow::Exit(n));
-            }
-            self.status = saved;
+            self.run_trap(&cmd, TrapKind::Exit)?;
         }
         Ok(())
     }

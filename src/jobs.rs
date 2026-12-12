@@ -53,6 +53,8 @@ pub struct Job {
     pub tmodes: Option<sys::Termios>,
     /// `set -o pipefail` when it started.
     pub pipefail: bool,
+    /// The directory it started in, for `(wd: dir)` in reports.
+    pub wd: Vec<u8>,
 }
 
 /// What a job is doing, overall.
@@ -78,6 +80,7 @@ impl Job {
             nohup: false,
             tmodes: None,
             pipefail,
+            wd: Vec::new(),
         }
     }
 
@@ -190,15 +193,21 @@ pub struct JobTable {
     pub jobs: Vec<Job>,
     /// The current job (`%+`), by number; 0 for none.
     pub current: usize,
-    /// The previous job (`%-`); 0 for none.
+    /// The previous job (`%-`); 0 for none. The same as `current` when
+    /// there is a single job.
     pub previous: usize,
     /// Statuses of background processes reaped and forgotten, for
     /// `wait PID` (bash keeps the last `CHILD_MAX`).
-    pub saved: Vec<(u32, i32)>,
+    pub saved: std::collections::VecDeque<(u32, i32)>,
 }
 
-/// How many statuses of forgotten background processes are kept.
-const SAVED_MAX: usize = 1024;
+/// How many statuses of forgotten background processes are kept (bash's
+/// `CHILD_MAX`, as it bounds it).
+const SAVED_MAX: usize = 32768;
+
+/// How many jobs a shell that does not report them keeps before it
+/// forgets the oldest finished ones (bash would keep them all).
+const JOBS_MAX: usize = 4096;
 
 impl JobTable {
     /// Whether there is no job.
@@ -206,7 +215,8 @@ impl JobTable {
         self.jobs.is_empty()
     }
 
-    /// Adds `job`, makes it current and returns its number.
+    /// Adds `job` and returns its number; the current job does not
+    /// change (see [`JobTable::reset_current`], [`JobTable::set_current`]).
     /// A job that already has a number (`fg` of a job that stops again)
     /// keeps it when it is free.
     pub fn add(&mut self, mut job: Job) -> usize {
@@ -222,7 +232,6 @@ impl JobTable {
             .position(|j| j.id > id)
             .unwrap_or(self.jobs.len());
         self.jobs.insert(pos, job);
-        self.make_current(id);
         id
     }
 
@@ -241,59 +250,129 @@ impl JobTable {
         self.jobs.iter().find(|j| j.has_pid(pid)).map(|j| j.id)
     }
 
-    /// Makes `id` the current job.
-    pub fn make_current(&mut self, id: usize) {
+    /// Whether job `id` is stopped.
+    pub fn is_stopped(&self, id: usize) -> bool {
+        self.get(id)
+            .is_some_and(|j| matches!(j.state(), JobState::Stopped(_)))
+    }
+
+    fn is_running(&self, id: usize) -> bool {
+        self.get(id).is_some_and(|j| j.state() == JobState::Running)
+    }
+
+    /// The newest job numbered below `below` that is stopped; 0 for none.
+    fn last_stopped(&self, below: usize) -> usize {
+        self.jobs
+            .iter()
+            .rev()
+            .find(|j| j.id < below && matches!(j.state(), JobState::Stopped(_)))
+            .map_or(0, |j| j.id)
+    }
+
+    /// The newest job numbered below `below` that runs; 0 for none.
+    fn last_running(&self, below: usize) -> usize {
+        self.jobs
+            .iter()
+            .rev()
+            .find(|j| j.id < below && j.state() == JobState::Running)
+            .map_or(0, |j| j.id)
+    }
+
+    /// Makes `id` the current job and picks the previous one, as bash's
+    /// `set_current_job`: the old current job if it is stopped, else the
+    /// newest older stopped job, else the newest running job.
+    pub fn set_current(&mut self, id: usize) {
         if self.current != id {
             self.previous = self.current;
             self.current = id;
         }
-        if self.previous == self.current {
-            self.previous = 0;
+        if self.previous != self.current && self.is_stopped(self.previous) {
+            return;
         }
-        self.fix_previous();
+        if self.is_stopped(self.current) {
+            let c = self.last_stopped(self.current);
+            if c != 0 {
+                self.previous = c;
+                return;
+            }
+        }
+        let c = if self.is_running(self.current) {
+            self.last_running(self.current)
+        } else {
+            self.last_running(usize::MAX)
+        };
+        self.previous = if c != 0 { c } else { self.current };
     }
 
-    fn fix_previous(&mut self) {
-        if self.previous == 0 || self.get(self.previous).is_none() {
-            // The most recent other job, a stopped one first.
-            let cur = self.current;
-            let pick = |want_stopped: bool| {
-                self.jobs
-                    .iter()
-                    .rev()
-                    .filter(|j| j.id != cur)
-                    .find(|j| !want_stopped || matches!(j.state(), JobState::Stopped(_)))
-                    .map(|j| j.id)
-            };
-            self.previous = pick(true).or_else(|| pick(false)).unwrap_or(0);
+    /// Chooses the current job again, as bash's `reset_current`: a
+    /// stopped current job stays; else the previous job if stopped, the
+    /// newest stopped job, or the newest running one.
+    pub fn reset_current(&mut self) {
+        let cand = if self.is_stopped(self.current) {
+            self.current
+        } else if self.is_stopped(self.previous) {
+            self.previous
+        } else {
+            match self.last_stopped(usize::MAX) {
+                0 => self.last_running(usize::MAX),
+                c => c,
+            }
+        };
+        if cand != 0 {
+            self.set_current(cand);
+        } else {
+            self.current = 0;
+            self.previous = 0;
         }
     }
 
     /// Takes the job `id` out of the table, keeping the status of its
     /// last process for `wait PID`.
     pub fn remove(&mut self, id: usize) -> Option<Job> {
-        let pos = self.jobs.iter().position(|j| j.id == id)?;
-        let job = self.jobs.remove(pos);
+        let job = self.take(id)?;
         if job.state() == JobState::Done
             && let Some(p) = job.procs.last()
         {
-            self.saved.push((p.pid, job.status()));
-            if self.saved.len() > SAVED_MAX {
-                self.saved.remove(0);
-            }
+            self.save_status(p.pid, job.status());
         }
-        if self.current == id {
-            self.current = self.previous;
-            self.previous = 0;
-            if self.current == 0 || self.get(self.current).is_none() {
-                self.current = self.jobs.last().map_or(0, |j| j.id);
-            }
+        if id == self.current || id == self.previous {
+            self.reset_current();
         }
-        if self.previous == id {
-            self.previous = 0;
-        }
-        self.fix_previous();
         Some(job)
+    }
+
+    /// Takes the job `id` out of the table as it is, for `fg`: its number
+    /// stays current.
+    pub fn take(&mut self, id: usize) -> Option<Job> {
+        let pos = self.jobs.iter().position(|j| j.id == id)?;
+        Some(self.jobs.remove(pos))
+    }
+
+    /// Remembers the status of a background process that is forgotten.
+    fn save_status(&mut self, pid: u32, status: i32) {
+        self.saved.push_back((pid, status));
+        if self.saved.len() > SAVED_MAX {
+            self.saved.pop_front();
+        }
+    }
+
+    /// Forgets the oldest finished jobs when there are too many, except
+    /// the one of `$!` (`keep`), which a script may still `wait` for.
+    pub fn prune(&mut self, keep: Option<u32>) {
+        if self.jobs.len() <= JOBS_MAX {
+            return;
+        }
+        let excess = self.jobs.len() - JOBS_MAX;
+        let ids: Vec<usize> = self
+            .jobs
+            .iter()
+            .filter(|j| j.state() == JobState::Done && !keep.is_some_and(|p| j.has_pid(p)))
+            .take(excess)
+            .map(|j| j.id)
+            .collect();
+        for id in ids {
+            self.remove(id);
+        }
     }
 
     /// `+`, `-` or a space: how `jobs` marks job `id`.
@@ -319,11 +398,13 @@ impl JobTable {
     }
 }
 
-/// The text `jobs` shows for a state.
-pub fn state_text(job: &Job) -> String {
+/// The text `jobs` shows for a state; `jobs -l` names the signal that
+/// stopped a job.
+pub fn state_text(job: &Job, long: bool) -> String {
     match job.state() {
         JobState::Running => "Running".into(),
-        JobState::Stopped(s) => crate::trap::description(s),
+        JobState::Stopped(s) if long => crate::trap::description(s),
+        JobState::Stopped(_) => "Stopped".into(),
         JobState::Done => match job.last_wait_status() {
             Some(WaitStatus::Exited(0)) | None => "Done".into(),
             Some(WaitStatus::Exited(n)) => format!("Exit {n}"),
@@ -343,31 +424,41 @@ impl JobTable {
     /// The `jobs` line(s) of job `id`. `long`: one line per process, with
     /// pids (`jobs -l`).
     pub fn format(&self, id: usize, long: bool) -> String {
+        self.format_with(id, long, "")
+    }
+
+    /// [`JobTable::format`], with `note` (`  (wd: dir)`) at the end of
+    /// the last line.
+    pub fn format_with(&self, id: usize, long: bool, note: &str) -> String {
         let Some(job) = self.get(id) else {
             return String::new();
         };
         let mark = self.mark(id);
-        let state = state_text(job);
+        let state = state_text(job, long);
         let amp = if job.background && job.state() == JobState::Running {
             " &"
         } else {
             ""
         };
         if !long {
-            return format!("[{id}]{mark}  {state:<STATE_WIDTH$}{}{amp}\n", job.text());
+            return format!(
+                "[{id}]{mark}  {state:<STATE_WIDTH$}{}{amp}{note}\n",
+                job.text()
+            );
         }
         let mut out = String::new();
         for (i, p) in job.procs.iter().enumerate() {
             let last = i + 1 == job.procs.len();
             let tail = if last { amp } else { "" };
+            let note = if last { note } else { "" };
             if i == 0 {
                 out.push_str(&format!(
-                    "[{id}]{mark} {} {state:<STATE_WIDTH$}{}{tail}\n",
+                    "[{id}]{mark} {} {state:<STATE_WIDTH$}{}{tail}{note}\n",
                     p.pid, p.text
                 ));
             } else {
                 out.push_str(&format!(
-                    "     {} {:<w$}| {}{tail}\n",
+                    "     {} {:<w$}| {}{tail}{note}\n",
                     p.pid,
                     "",
                     p.text,
@@ -376,6 +467,67 @@ impl JobTable {
             }
         }
         out
+    }
+}
+
+/// `dir` as bash shows it in job reports: `~` for `$HOME`.
+pub fn polite_dir(dir: &[u8], home: Option<&[u8]>) -> String {
+    if let Some(h) = home
+        && h.len() > 1
+        && let Some(rest) = dir.strip_prefix(h)
+        && (rest.is_empty() || rest[0] == b'/')
+    {
+        return format!("~{}", lossy(rest));
+    }
+    lossy(dir).into_owned()
+}
+
+/// What [`Shell::wait_for_input`] returned for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputWait {
+    /// Input is waiting on the descriptor.
+    Ready,
+    /// With `set -b`, jobs changed state: the caller (a line editor)
+    /// moves to a fresh line, calls [`Shell::notify_jobs`] and redraws.
+    JobsChanged,
+    /// A signal handler ran (a trap is pending, or Ctrl-C).
+    Interrupted,
+}
+
+/// Sleeps, with every signal blocked by the caller (`old` is the mask
+/// from before), until a child changes state (`chld`, made while
+/// `SIGCHLD` was blocked; with `children` and no signalfd, every 20 ms),
+/// a signal is handled, or `fd` is readable. Returns whether `fd` is.
+pub(crate) fn sleep_blocked(
+    old: sys::SigSet,
+    chld: Option<&sys::SigchldFd>,
+    children: bool,
+    fd: Option<i32>,
+) -> Result<bool, ()> {
+    let sfd = chld.map_or(-1, sys::SigchldFd::fd);
+    let mut fds = [
+        sys::PollFd {
+            fd: fd.unwrap_or(-1),
+            events: sys::POLLIN,
+            revents: 0,
+        },
+        sys::PollFd {
+            fd: sfd,
+            events: sys::POLLIN,
+            revents: 0,
+        },
+    ];
+    // Without signalfd, look at the children again every 20 ms.
+    let timeout = (children && sfd < 0).then_some(20);
+    // SIGCHLD stays blocked, for the signalfd to see it.
+    match sys::ppoll(&mut fds, old | sys::sig_bit(sig::SIGCHLD), timeout) {
+        Ok(_) => {
+            if fds[1].revents != 0 {
+                sys::drain_sigchld_fd(sfd);
+            }
+            Ok(fds[0].revents != 0)
+        }
+        Err(_) => Err(()),
     }
 }
 
@@ -498,6 +650,9 @@ impl Shell {
     pub fn wait_foreground(&mut self, mut job: Job) -> i32 {
         let jc = self.job_control() && job.pgid != 0;
         let untraced = if jc { sys::WAIT_UNTRACED } else { 0 };
+        if self.opts.notify && self.reports_jobs() && !self.jobs.is_empty() {
+            self.wait_foreground_notifying(&mut job, untraced);
+        }
         for i in 0..job.procs.len() {
             while job.procs[i].state == ProcState::Running {
                 let pid = job.procs[i].pid;
@@ -531,13 +686,91 @@ impl Shell {
         if stopped {
             job.background = false;
             job.changed = false;
-            let id = self.jobs.add(job);
-            let line = self.jobs.format(id, false);
+            let id = self.add_job(job);
+            let line = self.format_job(id, false);
             let _ = sys::write_all(2, format!("\n{line}").as_bytes());
             return status;
         }
         self.after_foreground(&job);
         status
+    }
+
+    /// `set -b`: waits for the foreground job while reporting background
+    /// jobs that change state as it happens.
+    fn wait_foreground_notifying(&mut self, job: &mut Job, untraced: i32) {
+        let old = sys::block_all_signals();
+        let chld = sys::SigchldFd::new();
+        loop {
+            for i in 0..job.procs.len() {
+                if job.procs[i].state != ProcState::Running {
+                    continue;
+                }
+                let pid = job.procs[i].pid;
+                match sys::wait_flags(pid as i32, untraced | sys::WAIT_NOHANG, false) {
+                    Ok(Some((_, st))) => {
+                        job.update(pid, st);
+                    }
+                    Ok(None) => {}
+                    Err(_) => job.procs[i].state = ProcState::Done(WaitStatus::Exited(127)),
+                }
+            }
+            if job.procs.iter().all(|p| p.state != ProcState::Running) {
+                break;
+            }
+            self.notify_now();
+            let _ = sleep_blocked(old, chld.as_ref(), true, None);
+        }
+        sys::set_sigmask(old);
+    }
+
+    /// `set -b`: reports the jobs that changed state, now.
+    pub fn notify_now(&mut self) {
+        if self.reports_jobs() && !self.jobs.is_empty() {
+            self.update_jobs();
+            if self
+                .jobs
+                .jobs
+                .iter()
+                .any(|j| j.changed && j.state() != JobState::Running)
+            {
+                self.notify_jobs();
+            }
+        }
+    }
+
+    /// For a line editor: waits until input is readable on `fd`. With
+    /// `set -b`, returns early when jobs changed state (the caller moves
+    /// to a new line, calls [`Shell::notify_jobs`] and redraws), and on
+    /// a signal handled meanwhile (a trap to run, `SIGWINCH`...). Free of
+    /// races: a child that ends or a signal that arrives just before the
+    /// sleep still ends it.
+    pub fn wait_for_input(&mut self, fd: i32) -> InputWait {
+        let notify = self.opts.notify && self.reports_jobs();
+        let old = sys::block_all_signals();
+        let chld = notify.then(sys::SigchldFd::new).flatten();
+        let r = loop {
+            if crate::trap::any_pending() {
+                break InputWait::Interrupted;
+            }
+            if notify && !self.jobs.is_empty() {
+                self.update_jobs();
+                if self
+                    .jobs
+                    .jobs
+                    .iter()
+                    .any(|j| j.changed && j.state() != JobState::Running)
+                {
+                    break InputWait::JobsChanged;
+                }
+            }
+            match sleep_blocked(old, chld.as_ref(), notify, Some(fd)) {
+                Ok(true) => break InputWait::Ready,
+                Ok(false) => {}
+                Err(()) => break InputWait::Interrupted,
+            }
+        };
+        sys::set_sigmask(old);
+        r
     }
 
     /// What follows a foreground job that ended: the message for a signal
@@ -607,6 +840,10 @@ impl Shell {
     /// Collects the background processes that changed state, without
     /// blocking.
     pub fn update_jobs(&mut self) {
+        if self.jobs_inherited {
+            // The parent's: not ours to wait for.
+            return;
+        }
         let flags = sys::WAIT_NOHANG | sys::WAIT_UNTRACED | sys::WAIT_CONTINUED;
         let pids: Vec<u32> = self
             .jobs
@@ -617,31 +854,132 @@ impl Shell {
             .map(|p| p.pid)
             .collect();
         for pid in pids {
-            while let Ok(Some((_, st))) = sys::wait_flags(pid as i32, flags, false) {
-                self.jobs.update(pid, st);
-                if !matches!(st, WaitStatus::Stopped(_) | WaitStatus::Continued) {
-                    break;
+            loop {
+                match sys::wait_flags(pid as i32, flags, false) {
+                    Ok(Some((_, st))) => {
+                        self.record_status(pid, st);
+                        if !matches!(st, WaitStatus::Stopped(_) | WaitStatus::Continued) {
+                            break;
+                        }
+                    }
+                    Err(e) if e.raw_os_error() == oscall::raw::linux::errno::ECHILD => {
+                        // Not our child (any more): count it as failed.
+                        self.record_status(pid, WaitStatus::Exited(127));
+                        break;
+                    }
+                    _ => break,
                 }
             }
         }
+    }
+
+    /// In a child: forgets the parent's jobs, still shown until then.
+    pub fn forget_inherited_jobs(&mut self) {
+        if self.jobs_inherited {
+            self.jobs = JobTable::default();
+            self.jobs_inherited = false;
+        }
+    }
+
+    /// Records what `wait4` said of `pid`. A job that stops becomes the
+    /// current job, as in bash.
+    pub fn record_status(&mut self, pid: u32, st: WaitStatus) -> bool {
+        if !self.jobs.update(pid, st) {
+            return false;
+        }
+        if matches!(st, WaitStatus::Stopped(_))
+            && let Some(id) = self.jobs.find_pid(pid)
+            && self.jobs.is_stopped(id)
+        {
+            self.jobs.set_current(id);
+        }
+        true
+    }
+
+    /// The logical current directory, as `cd` keeps it in `$PWD`.
+    fn logical_cwd(&self) -> Vec<u8> {
+        match self.vars.get(b"PWD") {
+            Some(d) if d.first() == Some(&b'/') => d.to_vec(),
+            _ => sys::getcwd().unwrap_or_default(),
+        }
+    }
+
+    /// The directory of job `id`, `~` for `$HOME`, when it is not the
+    /// current one.
+    fn job_wd(&self, id: usize) -> Option<String> {
+        let job = self.jobs.get(id)?;
+        if job.wd.is_empty() || job.wd == self.logical_cwd() {
+            return None;
+        }
+        Some(polite_dir(&job.wd, self.vars.get(b"HOME")))
+    }
+
+    /// The `jobs` line(s) of job `id`, with `  (wd: dir)` when it started
+    /// in another directory.
+    pub fn format_job(&self, id: usize, long: bool) -> String {
+        let note = self
+            .job_wd(id)
+            .map(|d| format!("  (wd: {d})"))
+            .unwrap_or_default();
+        self.jobs.format_with(id, long, &note)
+    }
+
+    /// Adds `job` to the table (with the current directory, and stopped
+    /// or started in the background) and returns its number. A stopped
+    /// job becomes the current job; a background one only when no job is
+    /// stopped (bash's rules).
+    pub fn add_job(&mut self, mut job: Job) -> usize {
+        self.forget_inherited_jobs();
+        if job.wd.is_empty() {
+            job.wd = self.logical_cwd();
+        }
+        let stopped = matches!(job.state(), JobState::Stopped(_));
+        let id = self.jobs.add(job);
+        if stopped {
+            self.jobs.set_current(id);
+        } else {
+            self.jobs.reset_current();
+        }
+        if !self.reports_jobs() {
+            let keep = self.last_bg;
+            self.jobs.prune(keep);
+        }
+        id
+    }
+
+    /// Whether job changes are reported (an interactive shell with job
+    /// control); otherwise only `jobs` and `wait` show them.
+    fn reports_jobs(&self) -> bool {
+        self.opts.interactive && !self.is_child && self.job_control()
     }
 
     /// Reports jobs that ended or stopped since the last report, as an
     /// interactive shell does before its prompt, and forgets those that
     /// ended. Also collects children nobody waits for.
     pub fn reap_jobs(&mut self) {
+        self.forget_inherited_jobs();
         self.update_jobs();
         // Children that are not jobs (a here-document writer) and ended.
         while let Ok(Some((pid, st))) = sys::wait(-1, true) {
-            self.jobs.update(pid, st);
+            self.record_status(pid, st);
         }
         self.notify_jobs();
     }
 
-    /// Prints and forgets the jobs whose state changed; without a
-    /// terminal to report to, only forgets those that ended.
+    /// Prints and forgets the jobs whose state changed, as bash does
+    /// before a prompt: those that ended, and (with a blank line first)
+    /// those that stopped, each followed by `(wd now: dir)` when it ran in
+    /// another directory. A script keeps them for `jobs` and `wait`; an
+    /// interactive shell without job control forgets those that ended.
     pub fn notify_jobs(&mut self) {
-        let report = self.opts.interactive && !self.is_child;
+        if !self.reports_jobs() {
+            // An interactive shell without job control forgets them
+            // silently.
+            if self.opts.interactive && !self.is_child {
+                self.forget_done();
+            }
+            return;
+        }
         let ids: Vec<usize> = self
             .jobs
             .jobs
@@ -655,18 +993,38 @@ impl Shell {
                 continue;
             };
             let state = job.state();
-            if report && job.changed && state != JobState::Running {
-                out.push_str(&self.jobs.format(id, false));
+            if job.changed && state != JobState::Running {
+                if matches!(state, JobState::Stopped(_)) {
+                    out.push('\n');
+                }
+                out.push_str(&self.format_job(id, false));
+                if self.job_wd(id).is_some() {
+                    let here = polite_dir(&self.logical_cwd(), self.vars.get(b"HOME"));
+                    out.push_str(&format!("(wd now: {here})\n"));
+                }
             }
             if let Some(j) = self.jobs.get_mut(id) {
                 j.changed = false;
             }
-            if state == JobState::Done {
-                self.jobs.remove(id);
-            }
         }
+        // Forgotten once all are reported, which keeps their marks.
+        self.forget_done();
         if !out.is_empty() {
             let _ = sys::write_all(2, out.as_bytes());
+        }
+    }
+
+    /// Forgets the jobs that ended.
+    pub fn forget_done(&mut self) {
+        let done: Vec<usize> = self
+            .jobs
+            .jobs
+            .iter()
+            .filter(|j| j.state() == JobState::Done)
+            .map(|j| j.id)
+            .collect();
+        for id in done {
+            self.jobs.remove(id);
         }
     }
 
@@ -701,22 +1059,23 @@ impl Shell {
         true
     }
 
-    /// When the main shell ends: stopped jobs are hung up and continued
-    /// (to die of it), all jobs with `huponexit`; the terminal goes back
-    /// to where the shell found it.
+    /// When the main shell ends: an interactive login shell with
+    /// `shopt -s huponexit` hangs up its jobs (but those of `disown -h`);
+    /// with job control, stopped jobs are terminated (and continued, to
+    /// see it), as bash does. The terminal goes back to where the shell
+    /// found it.
     pub fn hangup_jobs(&mut self) {
         if self.is_child {
             return;
         }
         self.update_jobs();
-        for j in &self.jobs.jobs {
-            if j.nohup || j.state() == JobState::Done {
-                continue;
-            }
-            let stopped = matches!(j.state(), JobState::Stopped(_));
-            if self.opts.huponexit && self.opts.interactive || stopped {
-                let _ = j.signal(sig::SIGHUP);
-                if stopped {
+        if self.shopt.huponexit && self.opts.interactive && self.shopt.login_shell {
+            self.hangup_all_jobs();
+        }
+        if self.job_control() {
+            for j in &self.jobs.jobs {
+                if matches!(j.state(), JobState::Stopped(_)) {
+                    let _ = j.signal(sig::SIGTERM);
                     let _ = j.signal(sig::SIGCONT);
                 }
             }
@@ -724,16 +1083,19 @@ impl Shell {
         self.release_terminal();
     }
 
-    /// On `SIGHUP`: every job is hung up (and continued, to see it),
-    /// except those of `disown -h`.
+    /// On `SIGHUP` (and on exit with `huponexit`): every job is hung up,
+    /// stopped ones continued to see it, except those of `disown -h`.
     pub fn hangup_all_jobs(&mut self) {
         if self.is_child {
             return;
         }
         for j in &self.jobs.jobs {
-            if !j.nohup && j.state() != JobState::Done {
+            let state = j.state();
+            if !j.nohup && state != JobState::Done {
                 let _ = j.signal(sig::SIGHUP);
-                let _ = j.signal(sig::SIGCONT);
+                if matches!(state, JobState::Stopped(_)) {
+                    let _ = j.signal(sig::SIGCONT);
+                }
             }
         }
     }
@@ -742,14 +1104,29 @@ impl Shell {
     /// a pid of a job). Prints the error and returns `None` when none
     /// matches.
     pub fn find_job(&mut self, who: &str, spec: &[u8]) -> Option<usize> {
+        match self.resolve_job(spec) {
+            Ok(id) => Some(id),
+            Err(msg) => {
+                self.error(format!("{who}: {msg}"));
+                None
+            }
+        }
+    }
+
+    /// [`Shell::find_job`] without the message.
+    pub fn find_job_quiet(&self, spec: &[u8]) -> Option<usize> {
+        self.resolve_job(spec).ok()
+    }
+
+    /// The job `spec` names, or the error to show.
+    fn resolve_job(&self, spec: &[u8]) -> Result<usize, String> {
         let s = String::from_utf8_lossy(spec).into_owned();
         let Some(rest) = s.strip_prefix('%') else {
             let pid = s.parse::<u32>().ok();
             if let Some(id) = pid.and_then(|p| self.jobs.find_pid(p)) {
-                return Some(id);
+                return Ok(id);
             }
-            self.error(format!("{who}: {s}: no such job"));
-            return None;
+            return Err(format!("{s}: no such job"));
         };
         let found = match rest {
             "" | "+" | "%" => (self.jobs.current != 0).then_some(self.jobs.current),
@@ -780,35 +1157,34 @@ impl Shell {
                     .map(|j| j.id)
                     .collect();
                 if hits.len() > 1 {
-                    self.error(format!("{who}: {}: ambiguous job spec", needle));
-                    return None;
+                    return Err(format!("{needle}: ambiguous job spec"));
                 }
                 hits.first().copied()
             }
         };
-        if found.is_none() {
-            let shown = if rest.is_empty() || rest == "+" || rest == "%" || rest == "-" {
-                "current".to_string()
+        found.ok_or_else(|| {
+            if matches!(rest, "" | "+" | "%" | "-") {
+                "current: no such job".to_string()
             } else {
-                s.clone()
-            };
-            if shown == "current" {
-                self.error(format!("{who}: {shown}: no such job"));
-            } else {
-                self.error(format!("{who}: {}: no such job", lossy(spec)));
+                format!("{}: no such job", lossy(spec))
             }
-        }
-        found
+        })
     }
 
     /// Puts job `id` in the foreground (`fg`): continues it if stopped
     /// and waits for it. Returns its status.
     pub fn foreground_job(&mut self, id: usize) -> i32 {
-        let Some(mut job) = self.jobs.remove(id) else {
+        let wd = self.job_wd(id);
+        self.jobs.set_current(id);
+        let Some(mut job) = self.jobs.take(id) else {
             return 1;
         };
-        // `remove` saved nothing: the job is not done.
-        let _ = sys::write_all(1, format!("{}\n", job.text()).as_bytes());
+        let mut line = job.text();
+        if let Some(d) = wd {
+            line.push_str(&format!("\t(wd: {d})"));
+        }
+        line.push('\n');
+        let _ = sys::write_all(1, line.as_bytes());
         let jc = self.job_control() && job.pgid != 0;
         if jc {
             if let Some(t) = &job.tmodes {
@@ -826,11 +1202,17 @@ impl Shell {
         }
         job.background = false;
         job.changed = false;
-        self.wait_foreground(job)
+        let status = self.wait_foreground(job);
+        if self.jobs.get(id).is_none() && (self.jobs.current == id || self.jobs.previous == id) {
+            self.jobs.reset_current();
+        }
+        status
     }
 
     /// Continues job `id` in the background (`bg`).
     pub fn background_job(&mut self, id: usize) -> i32 {
+        let wd = self.job_wd(id);
+        let mark = self.jobs.mark(id);
         let Some(job) = self.jobs.get_mut(id) else {
             return 1;
         };
@@ -838,6 +1220,12 @@ impl Shell {
             self.error(format!("bg: job {id} already in background"));
             return 0;
         }
+        let mut line = format!("[{id}]{mark} {} &", job.text());
+        if let Some(d) = wd {
+            line.push_str(&format!("\t(wd: {d})"));
+        }
+        line.push('\n');
+        let _ = sys::write_all(1, line.as_bytes());
         let _ = job.signal(sig::SIGCONT);
         for p in &mut job.procs {
             if let ProcState::Stopped(_) = p.state {
@@ -846,10 +1234,7 @@ impl Shell {
         }
         job.background = true;
         job.changed = false;
-        let text = job.text();
-        self.jobs.make_current(id);
-        let mark = self.jobs.mark(id);
-        let _ = sys::write_all(1, format!("[{id}]{mark} {text} &\n").as_bytes());
+        self.jobs.reset_current();
         0
     }
 }

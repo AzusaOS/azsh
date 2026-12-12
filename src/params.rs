@@ -142,6 +142,7 @@ const DYNAMIC: &[&[u8]] = &[
     b"BASH_LINENO",
     b"PIPESTATUS",
     b"DIRSTACK",
+    b"BASH_COMMAND",
 ];
 
 /// The version of bash azsh presents itself as.
@@ -271,6 +272,7 @@ impl Shell {
             }
             b"BASHPID" => s(sys::getpid().to_string()),
             b"LINENO" => s(sp.lineno.to_string()),
+            b"BASH_COMMAND" => s(self.bash_command.clone()),
             b"PIPESTATUS" => list(
                 self.pipestatus
                     .iter()

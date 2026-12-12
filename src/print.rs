@@ -45,11 +45,73 @@ pub fn command(c: &Command) -> String {
     pr.finish()
 }
 
+/// The text of a compound command on one line, without redirections.
+pub fn compound(c: &Compound) -> String {
+    let mut pr = Printer::inline();
+    pr.compound(c);
+    pr.finish()
+}
+
+/// The text of a simple command on one line.
+pub fn simple(c: &SimpleCommand) -> String {
+    let mut out = String::new();
+    simple_into(&mut out, c);
+    out
+}
+
+/// Appends the text of a simple command to `out` (which keeps its
+/// allocation: `$BASH_COMMAND` is set before every command).
+pub fn simple_into(out: &mut String, c: &SimpleCommand) {
+    let mut pr = Printer::inline();
+    pr.out = std::mem::take(out);
+    pr.simple(c);
+    *out = pr.finish();
+}
+
 /// The text of a word, quoted as written.
 pub fn word(w: &Word) -> String {
     let mut pr = Printer::inline();
     pr.word(w);
     pr.finish()
+}
+
+/// The head of a `for` loop as `$BASH_COMMAND` shows it: `for i in a b`.
+pub fn for_head(keyword: &str, var: &[u8], words: Option<&[Word]>) -> String {
+    let mut pr = Printer::inline();
+    pr.raw(keyword);
+    pr.raw(" ");
+    pr.raw(&String::from_utf8_lossy(var));
+    pr.raw(" in");
+    match words {
+        Some(ws) => {
+            for w in ws {
+                pr.raw(" ");
+                pr.word(w);
+            }
+        }
+        None => pr.raw(" \"$@\""),
+    }
+    pr.finish()
+}
+
+/// The head of a `case` command as `$BASH_COMMAND` shows it (`case x in `,
+/// with bash's trailing space).
+pub fn case_head(w: &Word) -> String {
+    let mut pr = Printer::inline();
+    pr.raw("case ");
+    pr.word(w);
+    pr.raw(" in ");
+    pr.finish()
+}
+
+/// Appends an expression of `for ((...))` as `$BASH_COMMAND` shows it:
+/// `((i<2))`.
+pub fn arith_part_into(out: &mut String, w: &Word) {
+    let mut pr = Printer::inline();
+    pr.word_parts(w, true);
+    out.push_str("((");
+    out.push_str(pr.finish().trim());
+    out.push_str("))");
 }
 
 /// A function as `declare -f` prints it, with a final newline.

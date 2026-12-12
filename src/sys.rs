@@ -335,6 +335,129 @@ pub fn signal_ignored(signal: i32) -> bool {
     r.is_ok() && old[0] == 1
 }
 
+/// The signal mask as a set of 64 bits (`1 << (n - 1)` for signal `n`),
+/// as `rt_sigprocmask` takes it on every supported architecture.
+pub type SigSet = u64;
+
+/// The bit of `signal` in a [`SigSet`].
+pub fn sig_bit(signal: i32) -> SigSet {
+    1 << (signal - 1)
+}
+
+/// Blocks every signal (but those that cannot be) and returns the mask
+/// that was in effect, for [`set_sigmask`] and [`ppoll`].
+pub fn block_all_signals() -> SigSet {
+    const SIG_BLOCK: usize = 0;
+    let all: SigSet = !0;
+    let mut old: SigSet = 0;
+    // SAFETY: rt_sigprocmask reads and writes one 8-byte set.
+    let _ = unsafe {
+        syscall!(
+            RT_SIGPROCMASK,
+            SIG_BLOCK,
+            &raw const all,
+            &raw mut old,
+            8usize
+        )
+    };
+    old
+}
+
+/// Sets the signal mask to `mask`.
+pub fn set_sigmask(mask: SigSet) {
+    const SIG_SETMASK: usize = 2;
+    // SAFETY: rt_sigprocmask reads one 8-byte set.
+    let _ = unsafe { syscall!(RT_SIGPROCMASK, SIG_SETMASK, &raw const mask, 0usize, 8usize) };
+}
+
+/// A descriptor that becomes readable when a `SIGCHLD` is pending while
+/// blocked (`signalfd`), or `None` when the kernel has none. Closed when
+/// dropped: made for one wait, it cannot collide with a descriptor a
+/// script redirects.
+pub struct SigchldFd(i32);
+
+impl SigchldFd {
+    /// Makes one.
+    pub fn new() -> Option<SigchldFd> {
+        const SFD_CLOEXEC: usize = 0o2000000;
+        const SFD_NONBLOCK: usize = 0o4000;
+        let mask = sig_bit(sig::SIGCHLD);
+        // SAFETY: signalfd4 reads one 8-byte set and makes a descriptor.
+        unsafe {
+            syscall!(
+                SIGNALFD4,
+                -1isize,
+                &raw const mask,
+                8usize,
+                SFD_CLOEXEC | SFD_NONBLOCK
+            )
+        }
+        .ok()
+        .map(|fd| SigchldFd(fd as i32))
+    }
+
+    /// The descriptor.
+    pub fn fd(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for SigchldFd {
+    fn drop(&mut self) {
+        close(self.0);
+    }
+}
+
+/// Empties a [`SigchldFd`] of the signals it reported.
+pub fn drain_sigchld_fd(fd: i32) {
+    let mut buf = [0u8; 128 * 4];
+    // SAFETY: the read writes into `buf`; the descriptor does not block.
+    while let Ok(n) = unsafe { syscall!(READ, fd, buf.as_mut_ptr(), buf.len()) } {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// One descriptor for [`ppoll`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PollFd {
+    /// The descriptor (negative: ignored).
+    pub fd: i32,
+    /// What to wait for (`POLLIN` is 1).
+    pub events: i16,
+    /// What happened.
+    pub revents: i16,
+}
+
+/// `POLLIN`: readable.
+pub const POLLIN: i16 = 1;
+
+/// Waits, with the signal mask `mask` in effect while it waits, until
+/// one of `fds` is ready, a signal handler runs (`Err` with `EINTR`), or
+/// `timeout_ms` passes (`None`: no limit). The mask is set and restored
+/// atomically, which is what makes "check, then sleep" free of races
+/// with signals blocked meanwhile.
+pub fn ppoll(fds: &mut [PollFd], mask: SigSet, timeout_ms: Option<u32>) -> Result<usize> {
+    // `struct timespec` of two longs, as the (not time64) ppoll takes it.
+    let ts: Option<[isize; 2]> =
+        timeout_ms.map(|ms| [(ms / 1000) as isize, (ms % 1000) as isize * 1_000_000]);
+    let tp = ts.as_ref().map_or(core::ptr::null(), |t| t.as_ptr());
+    // SAFETY: ppoll reads and writes `fds`, reads one 8-byte mask and,
+    // when not null, one timespec.
+    unsafe {
+        syscall!(
+            PPOLL,
+            fds.as_mut_ptr(),
+            fds.len(),
+            tp,
+            &raw const mask,
+            8usize
+        )
+    }
+}
+
 /// Sends `signal` to the process group `pgid`.
 pub fn kill_group(pgid: u32, signal: i32) -> Result<()> {
     kill(-(pgid as i32), signal)
