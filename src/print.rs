@@ -299,7 +299,9 @@ impl Printer {
                 self.body(body);
                 self.raw("done");
             }
-            Compound::For { var, words, body } => {
+            Compound::For {
+                var, words, body, ..
+            } => {
                 self.raw("for ");
                 self.raw(&String::from_utf8_lossy(var));
                 if let Some(ws) = words {
@@ -313,7 +315,7 @@ impl Printer {
                 self.body(body);
                 self.raw("done");
             }
-            Compound::Case { word, arms } => {
+            Compound::Case { word, arms, .. } => {
                 self.raw("case ");
                 self.word(word);
                 self.raw(" in ");
@@ -359,7 +361,7 @@ impl Printer {
                 }
                 self.raw("esac");
             }
-            Compound::Cond(toks) => {
+            Compound::Cond(toks, _) => {
                 self.raw("[[");
                 for t in toks {
                     self.raw(" ");
@@ -374,7 +376,7 @@ impl Printer {
                 }
                 self.raw(" ]]");
             }
-            Compound::Arith(w) => {
+            Compound::Arith(w, _) => {
                 self.raw("((");
                 self.word_parts(w, true);
                 self.raw("))");
@@ -384,6 +386,7 @@ impl Printer {
                 cond,
                 step,
                 body,
+                ..
             } => {
                 self.raw("for ((");
                 for (i, w) in [init, cond, step].into_iter().enumerate() {

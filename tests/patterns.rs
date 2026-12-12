@@ -3,6 +3,7 @@
 //!
 //! Every expected output was taken from bash 5.3 running the same script.
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -10,6 +11,8 @@ use std::time::{Duration, Instant};
 /// Runs `azsh -c script` in `dir`; returns (stdout, stderr, status).
 fn run_in(dir: &Path, script: &str) -> (String, String, i32) {
     let out = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        // `$0`, which error messages start with.
+        .arg0("azsh")
         .args(["--system-path", "-c", script])
         .current_dir(dir)
         .env("PATH", "/usr/bin:/bin")
@@ -209,7 +212,7 @@ fn failglob() {
     let (o, e, st) = run_in(&dir, "shopt -s failglob; echo *.zz; echo after");
     assert_eq!(
         (o.as_str(), e.as_str(), st),
-        ("", "azsh: no match: *.zz\n", 1)
+        ("", "azsh: line 1: no match: *.zz\n", 1)
     );
     let (o, _, _) = run_in(&dir, "shopt -s failglob; echo *.c");
     assert_eq!(o, "a.c b.c\n");
@@ -245,13 +248,13 @@ r a 'a\'"#;
     );
     assert_eq!(
         e,
-        "azsh: [[: invalid regular expression `a{': Unmatched \\{
-azsh: [[: invalid regular expression `*a': Invalid preceding regular expression
-azsh: [[: invalid regular expression `(': Unmatched ( or \\(
-azsh: [[: invalid regular expression `[a': Unmatched [, [^, [:, [., or [=
-azsh: [[: invalid regular expression `[[:foo:]]': Invalid character class name
-azsh: [[: invalid regular expression `[z-a]': Invalid range end
-azsh: [[: invalid regular expression `a\\': Trailing backslash
+        "azsh: line 1: [[: invalid regular expression `a{': Unmatched \\{
+azsh: line 1: [[: invalid regular expression `*a': Invalid preceding regular expression
+azsh: line 1: [[: invalid regular expression `(': Unmatched ( or \\(
+azsh: line 1: [[: invalid regular expression `[a': Unmatched [, [^, [:, [., or [=
+azsh: line 1: [[: invalid regular expression `[[:foo:]]': Invalid character class name
+azsh: line 1: [[: invalid regular expression `[z-a]': Invalid range end
+azsh: line 1: [[: invalid regular expression `a\\': Trailing backslash
 "
     );
 }
@@ -334,9 +337,9 @@ fn shopt_builtin() {
     assert_eq!(st, 2);
     assert_eq!(
         e,
-        "azsh: shopt: nope: invalid shell option name
-azsh: shopt: cannot set and unset shell options simultaneously
-azsh: shopt: -x: invalid option
+        "azsh: line 1: shopt: nope: invalid shell option name
+azsh: line 1: shopt: cannot set and unset shell options simultaneously
+azsh: line 1: shopt: -x: invalid option
 shopt: usage: shopt [-pqsu] [-o] [optname ...]
 "
     );

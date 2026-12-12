@@ -69,8 +69,10 @@ options:
   -c            run the command string given as the first operand
   -s            read commands from standard input
   -i            interactive
-  -e -u -x -f -C -n, -o name
-                as for `set'
+  -e -u -x -f -C -n..., -o name
+                as for `set' (`-o'/`+o' alone list the options)
+  -O name, +O name
+                set or unset a `shopt' option (alone: list them)
   -l, --login   a login shell: read /etc/profile and ~/.azsh_profile or ~/.profile
   --noprofile   read no profile files
   --norc        do not read ~/.azshrc
@@ -106,7 +108,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     let mut stdin_mode = false;
     let mut force_interactive = false;
     let mut keep_path = false;
-    let mut set_opts: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut set_opts: Vec<StartOpt> = Vec::new();
     let mut startup = edit::Startup {
         login: arg0.starts_with(b"-"),
         // Started as `sh`: POSIX startup files.
@@ -139,7 +141,10 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                 match args.get(i) {
                     Some(f) => startup.rc_file = Some(f.clone()),
                     None => {
-                        print(2, "azsh: --rcfile: option requires an argument\n");
+                        print(
+                            2,
+                            &format!("{}: --rcfile: option requires an argument\n", lossy(&arg0)),
+                        );
                         return 2;
                     }
                 }
@@ -169,20 +174,22 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                     }
                 };
             }
-            b"-o" | b"+o" => {
-                i += 1;
-                match args.get(i) {
-                    Some(n) => set_opts.push((n.clone(), a[0] == b'-')),
-                    None => {
-                        print(2, "azsh: -o: option name required\n");
-                        return 2;
-                    }
-                }
-            }
             _ if a.len() > 1 && (a[0] == b'-' || a[0] == b'+') && !a.starts_with(b"--") => {
                 let on = a[0] == b'-';
                 for &c in &a[1..] {
                     match c {
+                        // `-o name`, `-O name`: the name is the next
+                        // argument; alone, a listing.
+                        b'o' | b'O' => {
+                            let shopt = c == b'O';
+                            set_opts.push(match args.get(i + 1) {
+                                Some(n) => {
+                                    i += 1;
+                                    StartOpt::Set(n.clone(), on, shopt)
+                                }
+                                None => StartOpt::List(on, shopt),
+                            });
+                        }
                         b'c' if on => use_c = true,
                         b's' if on => stdin_mode = true,
                         b'i' if on => force_interactive = true,
@@ -190,10 +197,18 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                         b'l' => {}
                         b'e' | b'u' | b'x' | b'f' | b'C' | b'n' | b'v' | b'a' | b'b' | b'h'
                         | b'k' | b'm' | b'p' | b't' | b'B' | b'E' | b'H' | b'P' | b'T' => {
-                            set_opts.push((vec![c], on))
+                            set_opts.push(StartOpt::Set(vec![c], on, false))
                         }
                         _ => {
-                            print(2, &format!("azsh: -{}: invalid option\n{USAGE}", c as char));
+                            print(
+                                2,
+                                &format!(
+                                    "{}: {}{}: invalid option\n{USAGE}",
+                                    lossy(&arg0),
+                                    a[0] as char,
+                                    c as char
+                                ),
+                            );
                             return 2;
                         }
                     }
@@ -202,10 +217,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             _ if a.starts_with(b"--") => {
                 print(
                     2,
-                    &format!(
-                        "azsh: {}: invalid option\n{USAGE}",
-                        String::from_utf8_lossy(a)
-                    ),
+                    &format!("{}: {}: invalid option\n{USAGE}", lossy(&arg0), lossy(a)),
                 );
                 return 2;
             }
@@ -215,32 +227,26 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     }
     let mut rest: Vec<Vec<u8>> = args[i.min(args.len())..].to_vec();
 
-    let mut sh = Shell::new(arg0, keep_path);
+    let mut sh = Shell::new(arg0.clone(), keep_path);
     // Catch Ctrl-C: a script decides between two commands whether it ends.
     sh.sync_signals();
-    let monitor_off = set_opts
-        .iter()
-        .any(|(n, on)| !on && (n == b"m" || n == b"monitor"));
-    for (name, on) in set_opts {
-        let flag = if on { b'-' } else { b'+' };
-        let argv: Vec<Vec<u8>> = if name.len() == 1 {
-            vec![b"set".to_vec(), vec![flag, name[0]]]
-        } else {
-            vec![b"set".to_vec(), vec![flag, b'o'], name]
-        };
-        if let Some(set) = builtins::special(b"set")
-            && set(&mut sh, &argv) != Ok(0)
-        {
-            return 2;
-        }
-    }
+    let monitor_off = set_opts.iter().any(|o| match o {
+        StartOpt::Set(n, on, false) => !on && (n == b"m" || n == b"monitor"),
+        _ => false,
+    });
 
     // Interactive: `-i`, or commands read from a terminal.
     let reads_stdin = !use_c && (stdin_mode || rest.is_empty());
     startup.interactive = force_interactive || (reads_stdin && sys::isatty(0) && sys::isatty(2));
     sh.opts.interactive = startup.interactive;
+    sh.specials.interactive_shell = startup.interactive;
     sh.shopt.expand_aliases = sh.opts.interactive;
     sh.shopt.login_shell = startup.login;
+    for o in set_opts {
+        if !start_option(&mut sh, o) {
+            return 2;
+        }
+    }
     if sh.opts.interactive {
         // Job control is on by default in an interactive shell (`+m` on
         // the command line turns it off). Set up before the startup files,
@@ -262,7 +268,10 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
 
     if use_c {
         if rest.is_empty() {
-            print(2, "azsh: -c: option requires an argument\n");
+            print(
+                2,
+                &format!("{}: -c: option requires an argument\n", lossy(&arg0)),
+            );
             return 2;
         }
         command = Some(rest.remove(0));
@@ -279,20 +288,26 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         ) {
             Ok(s) => s,
             Err(e) => {
+                let missing = e.kind() == std::io::ErrorKind::NotFound;
+                let e = sys::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0));
+                // Bash names a script it cannot open after `$0`, already
+                // the script's name, except when it is not there.
+                let name = if missing { &arg0 } else { &script };
                 print(
                     2,
-                    &format!("azsh: {}: {e}\n", String::from_utf8_lossy(&script)),
+                    &format!(
+                        "{}: {}: {}\n",
+                        lossy(name),
+                        lossy(&script),
+                        sys::strerror(e)
+                    ),
                 );
-                return if e.kind() == std::io::ErrorKind::NotFound {
-                    127
-                } else {
-                    126
-                };
+                return if missing { 127 } else { 126 };
             }
         };
         sh.specials.source = script.clone();
         sh.arg0 = script;
-        let status = match sh.run_source(&src) {
+        let status = match sh.run_text(&src, shell::TextKind::Script, 1) {
             Ok(s) => s,
             Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
             Err(_) => sh.status,
@@ -303,7 +318,8 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     }
 
     if let Some(cmd) = command {
-        let status = match sh.run_source(&cmd) {
+        sh.specials.input_name = Some(b"-c".to_vec());
+        let status = match sh.run_text(&cmd, shell::TextKind::CommandString, 1) {
             Ok(s) => s,
             Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
             Err(_) => sh.status,
@@ -314,6 +330,78 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     let status = sh.run_interactive(0);
     edit::on_exit(&mut sh, &startup);
     status
+}
+
+/// An option of the command line that is applied as `set` or `shopt`
+/// would.
+enum StartOpt {
+    /// `-x`, `-o name` (on), `+O name` (off, `shopt`)...
+    Set(Vec<u8>, bool, bool),
+    /// `-o`, `+o`, `-O`, `+O` alone: list the options (`+`: as commands;
+    /// `true`: the `shopt` ones).
+    List(bool, bool),
+}
+
+/// Applies an option of the command line; `false` when it is not one.
+fn start_option(sh: &mut Shell, o: StartOpt) -> bool {
+    match o {
+        StartOpt::List(on, shopt) => {
+            let flag = if on { "-o" } else { "+o" };
+            let argv: Vec<Vec<u8>> = if shopt {
+                let mut v = vec![b"shopt".to_vec()];
+                if !on {
+                    v.push(b"-p".to_vec());
+                }
+                v
+            } else {
+                vec![b"set".to_vec(), flag.into()]
+            };
+            let _ = if shopt {
+                shopt::shopt(sh, &argv)
+            } else if let Some(set) = builtins::special(b"set") {
+                set(sh, &argv)
+            } else {
+                Ok(0)
+            };
+            true
+        }
+        StartOpt::Set(name, on, true) => match sh.shopt.get_mut(&name) {
+            Some(f) => {
+                *f = on;
+                true
+            }
+            None => {
+                sh.error(format!("{}: invalid shell option name", lossy(&name)));
+                false
+            }
+        },
+        StartOpt::Set(name, on, false) => {
+            if name.len() > 1 && !builtins::is_option_name(&name) {
+                // Bash names itself as the builtin here.
+                let me = sh.arg0.clone();
+                sh.error(format!(
+                    "{}: {}: invalid option name",
+                    lossy(&me),
+                    lossy(&name)
+                ));
+                return false;
+            }
+            let flag = if on { b'-' } else { b'+' };
+            let argv: Vec<Vec<u8>> = if name.len() == 1 {
+                vec![b"set".to_vec(), vec![flag, name[0]]]
+            } else {
+                vec![b"set".to_vec(), vec![flag, b'o'], name]
+            };
+            match builtins::special(b"set") {
+                Some(set) => set(sh, &argv) == Ok(0),
+                None => true,
+            }
+        }
+    }
+}
+
+fn lossy(b: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(b)
 }
 
 fn applets_base(arg0: &[u8]) -> &[u8] {

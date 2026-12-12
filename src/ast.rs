@@ -258,6 +258,8 @@ pub enum Compound {
         words: Option<Vec<Word>>,
         /// The body.
         body: Program,
+        /// The line it starts on, for `$LINENO` and error messages.
+        line: usize,
     },
     /// `case word in pat) list;; esac`
     Case {
@@ -265,13 +267,17 @@ pub enum Compound {
         word: Word,
         /// The arms.
         arms: Vec<CaseArm>,
+        /// The line it starts on.
+        line: usize,
     },
-    /// `[[ expression ]]`
-    Cond(Vec<CondToken>),
-    /// `(( expression ))`
-    Arith(Word),
+    /// `[[ expression ]]`, and the line it starts on.
+    Cond(Vec<CondToken>, usize),
+    /// `(( expression ))`, and the line it starts on.
+    Arith(Word, usize),
     /// `for (( init; cond; step )); do body; done` (each part may be empty)
     ArithFor {
+        /// The line it starts on.
+        line: usize,
         /// The initialization.
         init: Word,
         /// The condition: an empty one is true.

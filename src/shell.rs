@@ -25,6 +25,26 @@ pub enum Flow {
     /// An error that ends the current command with this status (an
     /// expansion or a redirection failed).
     Error(i32),
+    /// An error that abandons the whole command line being run, with
+    /// status 1 (bash's "discard": an arithmetic or a bad substitution
+    /// error, an assignment to a read-only variable...). A script goes on
+    /// with its next line, an interactive shell with its next prompt, and
+    /// a subshell exits. `true`: one that also abandons the `eval`, `.`
+    /// or `-c` text it is in (an error in an array subscript), where
+    /// other ones end just one command of that text.
+    Discard(bool),
+}
+
+/// How [`Shell::run_text`] runs a text: what its errors end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKind {
+    /// A script file or standard input: the shell's own input.
+    Script,
+    /// The `-c` command string.
+    CommandString,
+    /// `eval`, `.`, a trap...: a syntax error ends the text (status 2),
+    /// not the shell.
+    Nested,
 }
 
 /// What running something gives: a status, or a change of flow.
@@ -230,17 +250,78 @@ impl Shell {
             specials: Default::default(),
             misc: Default::default(),
         };
+        sh.specials.shell_name = sh.arg0.clone();
         sh.init_vars();
         sh
     }
 
-    /// Writes `azsh: msg` to standard error.
+    /// Writes an error message to standard error, as bash does:
+    /// `name: line N: msg` (`name` is the script, or `$0`), or
+    /// `azsh: msg` in an interactive shell.
     pub fn error(&self, msg: impl AsRef<str>) {
-        let mut line = Vec::new();
-        line.extend_from_slice(b"azsh: ");
+        let mut line = self.error_prefix();
         line.extend_from_slice(msg.as_ref().as_bytes());
         line.push(b'\n');
         let _ = sys::write_all(2, &line);
+    }
+
+    /// What error messages start with: `name: line N: `, or `name: `.
+    pub fn error_prefix(&self) -> Vec<u8> {
+        let mut p = self.error_name().to_vec();
+        let line = self.specials.lineno;
+        // Bash says `line 0` too, before any command.
+        if !self.specials.interactive_shell {
+            p.extend_from_slice(format!(": line {line}: ").as_bytes());
+        } else {
+            p.extend_from_slice(b": ");
+        }
+        p
+    }
+
+    /// The name error messages start with: the file being read (as
+    /// `$BASH_SOURCE`), else `$0`; the shell's own name when interactive.
+    pub fn error_name(&self) -> &[u8] {
+        if self.specials.interactive_shell {
+            let n = &self.specials.shell_name;
+            return n.rsplit(|&c| c == b'/').next().unwrap_or(n);
+        }
+        if self.specials.source.is_empty() {
+            &self.arg0
+        } else {
+            &self.specials.source
+        }
+    }
+
+    /// Abandons the command line being run (see [`Flow::Discard`]).
+    pub fn discard(&mut self, hard: bool) -> Flow {
+        self.status = 1;
+        Flow::Discard(hard)
+    }
+
+    /// An error that ends a non-interactive shell (`${x?}`, `set -u`):
+    /// with status 1, or 127 running `-c` as bash; an interactive shell
+    /// only abandons the command line.
+    pub fn fatal(&mut self) -> Flow {
+        if self.specials.interactive_shell {
+            return self.discard(false);
+        }
+        self.status = 1;
+        Flow::Exit(if self.misc.command_string && !self.is_child {
+            127
+        } else {
+            1
+        })
+    }
+
+    /// An error that abandons the command line, or in POSIX mode ends a
+    /// non-interactive shell (an assignment to a read-only variable, an
+    /// arithmetic error in `$((...))`).
+    pub fn discard_posix_fatal(&mut self) -> Flow {
+        if self.opts.posix {
+            self.fatal()
+        } else {
+            self.discard(false)
+        }
     }
 
     /// `$IFS`.
@@ -252,10 +333,26 @@ impl Shell {
 
     // ---- running source text -------------------------------------------------
 
-    /// Runs all of `src`, one complete command at a time. Returns the
-    /// status, or the flow that stopped it (`exit`, `return`).
+    /// Runs all of `src`, one complete command at a time, as `eval`
+    /// does (see [`TextKind::Nested`]). Returns the status, or the flow
+    /// that stopped it (`exit`, `return`).
     pub fn run_source(&mut self, src: &[u8]) -> Exec {
-        let mut parser = Reader::new(src);
+        self.run_text(src, TextKind::Nested, 1)
+    }
+
+    /// Runs `src` as [`Shell::run_source`], its syntax errors naming
+    /// `input` (`eval`...) and its lines counted from `first_line`.
+    pub fn run_source_as(&mut self, src: &[u8], input: &[u8], first_line: usize) -> Exec {
+        let saved = self.specials.input_name.replace(input.to_vec());
+        let r = self.run_text(src, TextKind::Nested, first_line);
+        self.specials.input_name = saved;
+        r
+    }
+
+    /// Runs all of `src`, one complete command at a time; `kind` says
+    /// what its errors end.
+    pub fn run_text(&mut self, src: &[u8], kind: TextKind, first_line: usize) -> Exec {
+        let mut parser = Reader::new(src).starting_at_line(first_line);
         loop {
             match parser.next_command(self.alias_table()) {
                 Ok(Some(prog)) => {
@@ -265,16 +362,37 @@ impl Shell {
                     if self.opts.noexec {
                         continue;
                     }
-                    self.run_program(&prog)?;
+                    match self.run_program(&prog) {
+                        Ok(_) => {}
+                        Err(Flow::Discard(hard)) => {
+                            let caught = match kind {
+                                TextKind::Script => true,
+                                TextKind::CommandString => !hard,
+                                TextKind::Nested => !hard && !self.is_child,
+                            };
+                            if !caught {
+                                return Err(Flow::Discard(hard));
+                            }
+                            if kind != TextKind::Script || self.status == 0 {
+                                self.status = 1;
+                            }
+                        }
+                        Err(f) => return Err(f),
+                    }
+                    // `set -t`: one command, read from a file or standard
+                    // input.
+                    if self.opts.onecmd && kind == TextKind::Script {
+                        return Err(Flow::Exit(self.status));
+                    }
                 }
                 Ok(None) => return Ok(self.status),
                 Err(e) => {
                     self.syntax_error_in(&e, &parser);
                     self.status = 2;
-                    if !self.opts.interactive {
-                        return Err(Flow::Exit(2));
+                    if kind == TextKind::Nested || self.opts.interactive {
+                        return Ok(2);
                     }
-                    return Ok(2);
+                    return Err(Flow::Exit(2));
                 }
             }
         }
@@ -285,19 +403,24 @@ impl Shell {
         self.shopt.expand_aliases.then_some(&self.misc.aliases)
     }
 
+    /// Writes a syntax error as bash does: `name: line N: msg`, or
+    /// `name: input: line N: msg` when the text read is not the script
+    /// itself (`-c`, `eval`); just `name: msg` at the prompt.
     fn syntax_error(&self, e: &ParseError) {
-        let where_ = if self.misc.command_string {
-            "-c".into()
-        } else {
-            lossy(&self.arg0)
-        };
-        if self.opts.interactive {
-            self.error(&e.msg);
-        } else if self.misc.command_string {
-            self.error(format!("{where_}: {e}"));
-        } else {
-            let _ = sys::write_all(2, format!("{where_}: {e}\n").as_bytes());
+        let name = self.error_name();
+        let mut line = name.to_vec();
+        line.extend_from_slice(b": ");
+        if !self.opts.interactive {
+            let input = self.specials.input_name.as_deref().unwrap_or(name);
+            if self.specials.interactive_shell || input != name {
+                line.extend_from_slice(input);
+                line.extend_from_slice(b": ");
+            }
+            line.extend_from_slice(format!("line {}: ", e.line).as_bytes());
         }
+        line.extend_from_slice(e.msg.as_bytes());
+        line.push(b'\n');
+        let _ = sys::write_all(2, &line);
     }
 
     /// Reports a syntax error, with the line it is on as bash does.
@@ -358,7 +481,17 @@ impl Shell {
                             Ok(_) => {}
                             Err(Flow::Exit(n)) => return self.finish(n),
                             Err(Flow::Return(n) | Flow::Error(n)) => self.status = n,
+                            Err(Flow::Discard(_)) => {
+                                if self.status == 0 {
+                                    self.status = 1;
+                                }
+                            }
                             Err(Flow::Break(_) | Flow::Continue(_)) => {}
+                        }
+                        // `set -t`: exit after one command.
+                        if self.opts.onecmd {
+                            let status = self.status;
+                            return self.finish(status);
                         }
                     }
                     Ok(None) => break parser.offset(),
@@ -827,7 +960,13 @@ impl Shell {
                 self.loop_depth -= 1;
                 r
             }
-            Compound::For { var, words, body } => {
+            Compound::For {
+                var,
+                words,
+                body,
+                line,
+            } => {
+                self.set_lineno(*line);
                 let items = match words {
                     Some(ws) => self.expand_words(ws)?,
                     None => self.positional.clone(),
@@ -862,7 +1001,8 @@ impl Shell {
                 self.loop_depth -= 1;
                 r.map(|_| status)
             }
-            Compound::Case { word, arms } => {
+            Compound::Case { word, arms, line } => {
+                self.set_lineno(*line);
                 let subject = self.expand_string(word)?;
                 let mut i = 0;
                 let mut status = 0;
@@ -898,8 +1038,12 @@ impl Shell {
                 }
                 Ok(status)
             }
-            Compound::Cond(toks) => crate::test::cond(self, toks),
-            Compound::Arith(expr) => {
+            Compound::Cond(toks, line) => {
+                self.set_lineno(*line);
+                crate::test::cond(self, toks)
+            }
+            Compound::Arith(expr, line) => {
+                self.set_lineno(*line);
                 let text = self.expand_string(expr)?;
                 match self.arith(&text) {
                     Ok(v) => Ok((v == 0) as i32),
@@ -914,7 +1058,8 @@ impl Shell {
                 cond,
                 step,
                 body,
-            } => self.run_arith_for(init, cond, step, body),
+                line,
+            } => self.run_arith_for(*line, [init, cond, step], body),
             Compound::Select { var, words, body } => {
                 let items = match words {
                     Some(ws) => self.expand_words(ws)?,
@@ -965,13 +1110,20 @@ impl Shell {
         }
     }
 
-    fn run_arith_for(&mut self, init: &Word, cond: &Word, step: &Word, body: &Program) -> Exec {
+    fn run_arith_for(
+        &mut self,
+        line: usize,
+        [init, cond, step]: [&Word; 3],
+        body: &Program,
+    ) -> Exec {
+        self.set_lineno(line);
         if let Err(f) = self.arith_word(init) {
             return flow_status(f);
         }
         let mut status = 0;
         self.loop_depth += 1;
         let r = loop {
+            self.set_lineno(line);
             match self.arith_word(cond) {
                 Ok(0) => break Ok(status),
                 Ok(_) => {}
@@ -980,6 +1132,7 @@ impl Shell {
             if let Some(r) = self.loop_body(body, &mut status) {
                 break r;
             }
+            self.set_lineno(line);
             if let Err(f) = self.arith_word(step) {
                 break flow_status(f);
             }
@@ -1039,10 +1192,16 @@ impl Shell {
 
     /// Runs a simple command. `last`: in a subshell that ends after it,
     /// so an external command may replace the process.
-    fn run_simple(&mut self, cmd: &SimpleCommand, last: bool) -> Exec {
-        if cmd.line > 0 {
-            self.specials.lineno = cmd.line;
+    /// Sets `$LINENO` to the line of the command about to run (0:
+    /// unknown).
+    fn set_lineno(&mut self, line: usize) {
+        if line > 0 {
+            self.specials.lineno = line;
         }
+    }
+
+    fn run_simple(&mut self, cmd: &SimpleCommand, last: bool) -> Exec {
+        self.set_lineno(cmd.line);
         if self.traps.debug.is_some() {
             self.run_debug_trap(|| {
                 crate::print::command(&Command::Simple(cmd.clone())).into_bytes()
@@ -1336,7 +1495,11 @@ impl Shell {
         self.arg0 = path.to_vec();
         self.positional = argv[1..].to_vec();
         self.opts.interactive = false;
-        match self.run_source(&src) {
+        self.specials.interactive_shell = false;
+        self.specials.source = path.to_vec();
+        self.specials.input_name = None;
+        self.misc.command_string = false;
+        match self.run_text(&src, TextKind::Script, 1) {
             Ok(s) => self.finish(s),
             Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => self.finish(n),
             Err(_) => self.finish(self.status),
@@ -1446,7 +1609,10 @@ impl Shell {
         let old_source = std::mem::replace(&mut self.specials.source, path.to_vec());
         let old_line = self.specials.lineno;
         self.source_depth += 1;
-        let r = match self.run_source(&src) {
+        let old_input = self.specials.input_name.take();
+        let r = self.run_source(&src);
+        self.specials.input_name = old_input;
+        let r = match r {
             Err(Flow::Return(n)) => Ok(n),
             other => other,
         };

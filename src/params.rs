@@ -56,6 +56,17 @@ pub struct Specials {
     /// Arguments of declaration builtins that were written as array
     /// assignments (`declare a=(...)`), as passed to the builtin.
     pub compound_args: Vec<Vec<u8>>,
+    /// The shell's own name (its `argv[0]`): an interactive shell's
+    /// messages start with it.
+    pub shell_name: Vec<u8>,
+    /// The shell is interactive (still set in its subshells, unlike
+    /// [`crate::shell::Options::interactive`]): messages carry no line
+    /// number, and errors that end a script return to the prompt.
+    pub interactive_shell: bool,
+    /// What the parser reads, for syntax errors: `-c`, `eval`...; `None`
+    /// when it is the name messages start with (a script, standard
+    /// input).
+    pub input_name: Option<Vec<u8>>,
 }
 
 impl Default for Specials {
@@ -70,6 +81,9 @@ impl Default for Specials {
             frames: Vec::new(),
             source: Vec::new(),
             compound_args: Vec::new(),
+            shell_name: b"azsh".to_vec(),
+            interactive_shell: false,
+            input_name: None,
         }
     }
 }

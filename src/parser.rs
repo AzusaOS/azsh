@@ -252,10 +252,20 @@ impl<'a> Parser<'a> {
             return self.eof_err("a command");
         }
         let tok = self.peek_token();
+        let tok = if tok == b"\n" { &b"newline"[..] } else { tok };
         self.err(format!(
             "syntax error near unexpected token `{}'",
             String::from_utf8_lossy(tok)
         ))
+    }
+
+    /// After `name(`: the `)` is missing (bash names the end of the input
+    /// `newline` there).
+    fn unexpected_in_funcdef<T>(&self) -> R<T> {
+        if self.at_eof() {
+            return self.err("syntax error near unexpected token `newline'");
+        }
+        self.unexpected()
     }
 
     fn peek_token(&self) -> &'a [u8] {
@@ -697,9 +707,10 @@ impl<'a> Parser<'a> {
 
     fn parse_command_inner(&mut self) -> R<Command> {
         if self.starts_with(b"((") {
+            let line = self.line();
             self.pos += 2;
             let expr = self.parse_word(Mode::Arith)?;
-            return self.finish_compound(Compound::Arith(expr));
+            return self.finish_compound(Compound::Arith(expr, line));
         }
         if self.peek() == Some(b'(') {
             self.pos += 1;
@@ -848,6 +859,7 @@ impl<'a> Parser<'a> {
 
     /// `for (( init; cond; step ))`, after the `((`.
     fn parse_arith_for(&mut self) -> R<Compound> {
+        let line = self.line();
         let expr = self.parse_word(Mode::Arith)?;
         let mut parts = split_word(expr, b';');
         if parts.len() != 3 {
@@ -862,6 +874,7 @@ impl<'a> Parser<'a> {
         }
         let body = self.parse_do_body()?;
         Ok(Compound::ArithFor {
+            line,
             init,
             cond,
             step,
@@ -955,17 +968,24 @@ impl<'a> Parser<'a> {
 
     fn parse_for(&mut self) -> R<Compound> {
         self.skip_blanks();
+        let line = self.line();
         if self.starts_with(b"((") {
             self.pos += 2;
             return self.parse_arith_for();
         }
         let (var, words) = self.parse_for_head()?;
         let body = self.parse_do_body()?;
-        Ok(Compound::For { var, words, body })
+        Ok(Compound::For {
+            var,
+            words,
+            body,
+            line,
+        })
     }
 
     fn parse_case(&mut self) -> R<Compound> {
         self.skip_blanks();
+        let line = self.line();
         let word = self.parse_word(Mode::Normal)?;
         if word.is_empty() {
             return self.unexpected();
@@ -1027,10 +1047,11 @@ impl<'a> Parser<'a> {
                 end,
             });
         }
-        Ok(Compound::Case { word, arms })
+        Ok(Compound::Case { word, arms, line })
     }
 
     fn parse_cond(&mut self) -> R<Compound> {
+        let line = self.line();
         let mut toks = Vec::new();
         loop {
             self.skip_blanks();
@@ -1073,7 +1094,7 @@ impl<'a> Parser<'a> {
             };
             toks.push(t);
         }
-        Ok(Compound::Cond(toks))
+        Ok(Compound::Cond(toks, line))
     }
 
     fn parse_simple(&mut self) -> R<Command> {
@@ -1101,7 +1122,7 @@ impl<'a> Parser<'a> {
                         self.pos += 1;
                         self.skip_blanks();
                         if !self.eat(b")") {
-                            return self.unexpected();
+                            return self.unexpected_in_funcdef();
                         }
                         return self.parse_function_body(name);
                     }

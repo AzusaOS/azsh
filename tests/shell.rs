@@ -1,5 +1,6 @@
 //! Runs the azsh binary on scripts and checks what it prints.
 
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 /// Runs `azsh -c script` with a known `PATH`; returns (stdout, stderr, status).
@@ -10,6 +11,8 @@ fn run(script: &str) -> (String, String, i32) {
 fn run_with(args: &[&str], stdin: &str) -> (String, String, i32) {
     use std::io::Write;
     let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        // `$0`, which error messages start with.
+        .arg0("azsh")
         .args(args)
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", "/home/test")

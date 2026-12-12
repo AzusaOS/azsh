@@ -1,6 +1,7 @@
 //! Runs the azsh binary and compares with what bash prints (the expected
 //! outputs were taken from bash 5.3 and are written here as literals).
 
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -29,6 +30,8 @@ fn run_full(args: &[&str], stdin: &str) -> (String, String, i32) {
     use std::io::Write;
     let dir = scratch();
     let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        // `$0`, which error messages start with.
+        .arg0("azsh")
         .arg("--system-path")
         .args(args)
         .current_dir(&dir)

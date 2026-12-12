@@ -243,7 +243,8 @@ fn continue_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 fn eval(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let src = a[1..].join(&b' ');
-    sh.run_source(&src)
+    let line = sh.specials.lineno;
+    sh.run_source_as(&src, b"eval", line)
 }
 
 fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
@@ -502,6 +503,11 @@ fn set_long_option(sh: &mut Shell, name: &[u8], on: bool) -> bool {
         }
         None => false,
     }
+}
+
+/// Whether `name` is a `set -o` option.
+pub fn is_option_name(name: &[u8]) -> bool {
+    LONG_OPTIONS.iter().any(|(n, _, _, _)| n.as_bytes() == name)
 }
 
 /// Whether the `set -o` option `name` is on (for `test -o`).
