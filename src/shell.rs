@@ -187,6 +187,9 @@ pub struct Shell {
     pub(crate) subshell_level: u32,
     /// See [`Shell::defer_subshell_level`].
     subshell_pending: bool,
+    /// Command substitutions run so far: an assignment-only command's
+    /// status is that of the last one it ran, if any.
+    pub(crate) substs_run: u64,
 }
 
 /// Bytes of a value, for messages.
@@ -263,6 +266,7 @@ impl Shell {
             procsubs: Vec::new(),
             edit: crate::edit::EditState::default(),
             specials: Default::default(),
+            substs_run: 0,
             misc: Default::default(),
             debug_done: false,
             bash_command: String::new(),
@@ -645,6 +649,8 @@ impl Shell {
             self.no_errexit -= 1;
         }
         let mut status = first?;
+        // `false || echo $?`: the next pipeline sees this status.
+        self.status = status;
         let mut last_ran = !has_rest;
         let mut negated = ao.first.negate;
         for (i, (conn, pl)) in ao.rest.iter().enumerate() {
@@ -1629,8 +1635,9 @@ impl Shell {
     }
 
     fn run_assignments_only(&mut self, cmd: &SimpleCommand) -> Exec {
-        // The status is that of the last command substitution, if any.
-        self.status = 0;
+        // The status is that of the last command substitution, if any;
+        // `$?` still reads the previous status until one runs.
+        let substs = self.substs_run;
         for a in &cmd.assigns {
             let shown = match self.run_assignment(a) {
                 Ok(v) => v,
@@ -1646,7 +1653,11 @@ impl Shell {
                 let _ = sys::write_all(2, &line);
             }
         }
-        let status = self.status;
+        let status = if self.substs_run == substs {
+            0
+        } else {
+            self.status
+        };
         let saved = match self.apply_redirects(&cmd.redirects, true) {
             Ok(s) => s,
             Err(f) => return flow_status(f),

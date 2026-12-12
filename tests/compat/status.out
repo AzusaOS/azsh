@@ -1,0 +1,10 @@
+ac_status=1
+3 3
+st=4
+after subst: 5 5
+subst resets: 0
+plain assignment: 0
+eval in subshell: 6, group: 1
+test of $? sees 1
+rc in || group: 1
+[exit 0]
