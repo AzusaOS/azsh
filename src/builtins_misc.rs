@@ -26,6 +26,8 @@ pub struct MiscState {
     pub getopts_optind: usize,
     /// Running a `-c` string (for error messages).
     pub command_string: bool,
+    /// Reading commands from standard input (`s` in `$-`).
+    pub stdin_commands: bool,
 }
 
 fn out(s: &[u8]) -> i32 {

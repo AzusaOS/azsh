@@ -544,6 +544,9 @@ pub fn dash_flags(sh: &Shell) -> Vec<u8> {
     if sh.misc.command_string {
         s.push(b'c');
     }
+    if sh.misc.stdin_commands {
+        s.push(b's');
+    }
     s
 }
 

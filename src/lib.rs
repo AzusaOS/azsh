@@ -237,6 +237,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     // Interactive: `-i`, or commands read from a terminal. Its defaults
     // come first, for the options given to change them (`-i +H`).
     let reads_stdin = !use_c && (stdin_mode || rest.is_empty());
+    sh.misc.stdin_commands = reads_stdin;
     startup.interactive = force_interactive || (reads_stdin && sys::isatty(0) && sys::isatty(2));
     if startup.interactive {
         edit::defaults(&mut sh);

@@ -910,8 +910,14 @@ impl Shell {
             self.no_errexit -= 1;
         }
         let status = r?;
-        // A compound command leaves what its last pipeline set, as in bash.
-        if pl.commands.len() == 1 && !matches!(pl.commands[0], Command::Compound(..)) {
+        // A compound command leaves what its last pipeline set, as in bash
+        // (but `[[ ]]` and `(( ))`, which are commands of their own).
+        let sets = match &pl.commands[..] {
+            [Command::Compound(c, _)] => matches!(**c, Compound::Cond(..) | Compound::Arith(..)),
+            [_] => true,
+            _ => false,
+        };
+        if sets {
             self.pipestatus = vec![status];
         }
         Ok(if pl.negate {

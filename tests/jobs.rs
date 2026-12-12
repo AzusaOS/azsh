@@ -1037,3 +1037,31 @@ sh: line 10: PID Killed                     ( kill -KILL $BASHPID )
     assert_eq!(masked, expected);
     assert_eq!(o, "r\nc=138\np=141\nnext\nafter\nw=137\n");
 }
+
+#[test]
+fn dash_flags_and_pipestatus() {
+    use std::io::Write;
+    // `s` in `$-` when commands come from standard input, as bash.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .arg("--system-path")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start azsh");
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"echo $-; (echo $-)\n");
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hBs\nhBs\n");
+    assert_eq!(out("echo $-"), "hBc\n");
+    // `[[ ]]` and `(( ))` set PIPESTATUS; other compound commands leave
+    // what their last pipeline set.
+    assert_eq!(
+        out(
+            "false|false; [[ 1 == 2 ]]; echo ${PIPESTATUS[@]}; false|false; ((0)); echo ${PIPESTATUS[@]}; false|false; for i in 1; do :; done; echo ${PIPESTATUS[@]}"
+        ),
+        "1\n1\n0\n"
+    );
+}
