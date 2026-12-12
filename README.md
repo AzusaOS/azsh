@@ -82,7 +82,12 @@ goes to `~/.azsh_history`.
 ## What works
 
 Behaviour is checked against bash 5.3 by differential tests: the expected
-outputs in `tests/` come from bash.
+outputs in `tests/` come from bash. `tests/compat/*.sh` are idioms taken
+from real-world scripts (autoconf, libtool, bash-completion, profile
+files), each run under azsh and compared with the `.out` bash produced;
+`AZSH_COMPAT_BASH=/bin/bash cargo test --test compat` regenerates them.
+Autoconf `configure` runs, libtool, `eselect` and the git completion
+script give the same results under azsh as under bash.
 
 - **Grammar**: pipelines (`|`, `|&`), lists, `!`, `time [-p]`, `if`,
   `while`, `until`, `for ... in`, `for ((;;))`, `select`, `case` (`;;`,
