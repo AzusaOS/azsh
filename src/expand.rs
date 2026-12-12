@@ -267,6 +267,7 @@ impl Shell {
                     (self.opts.errexit, b'e'),
                     (self.opts.noglob, b'f'),
                     (self.opts.interactive, b'i'),
+                    (self.opts.monitor, b'm'),
                     (self.opts.noexec, b'n'),
                     (self.opts.nounset, b'u'),
                     (self.opts.xtrace, b'x'),

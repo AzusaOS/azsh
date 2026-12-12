@@ -713,6 +713,20 @@ impl Shell {
         self.release_terminal();
     }
 
+    /// On `SIGHUP`: every job is hung up (and continued, to see it),
+    /// except those of `disown -h`.
+    pub fn hangup_all_jobs(&mut self) {
+        if self.is_child {
+            return;
+        }
+        for j in &self.jobs.jobs {
+            if !j.nohup && j.state() != JobState::Done {
+                let _ = j.signal(sig::SIGHUP);
+                let _ = j.signal(sig::SIGCONT);
+            }
+        }
+    }
+
     /// Resolves a job spec (`%1`, `%+`, `%%`, `%-`, `%name`, `%?text`, or
     /// a pid of a job). Prints the error and returns `None` when none
     /// matches.

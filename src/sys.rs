@@ -454,6 +454,7 @@ pub fn strerror(e: Error) -> String {
     let msg = match e.raw_os_error() {
         errno::EPERM => "Operation not permitted",
         errno::ENOENT => "No such file or directory",
+        errno::ESRCH => "No such process",
         errno::EINTR => "Interrupted system call",
         errno::EIO => "Input/output error",
         errno::E2BIG => "Argument list too long",

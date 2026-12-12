@@ -175,6 +175,10 @@ pub fn signal_table() -> String {
     out
 }
 
+/// Signals that end the shell by default and that it catches while an
+/// `EXIT` trap is set, to run it before dying of them (as bash does).
+const FATAL: [i32; 9] = [1, 2, 3, 10, 12, 14, 15, 24, 26];
+
 /// Signals that a handler cannot be installed for.
 fn uncatchable(signal: i32) -> bool {
     matches!(signal, 9 | 19 | 32 | 33)
@@ -322,9 +326,12 @@ impl Shell {
         let interactive = self.opts.interactive && !self.is_child;
         match signal {
             sig::SIGINT => Disposition::Catch,
+            // An interactive shell hangs up its jobs before it goes.
+            sig::SIGHUP if interactive => Disposition::Catch,
             sig::SIGQUIT | sig::SIGTERM if interactive => Disposition::Ignore,
             sig::SIGTSTP | sig::SIGTTIN | sig::SIGTTOU if self.job_control() => Disposition::Ignore,
             _ if t.was_ignored(signal) => Disposition::Ignore,
+            s if FATAL.contains(&s) && t.sig[0].is_some() => Disposition::Catch,
             _ => Disposition::Default,
         }
     }
@@ -358,6 +365,7 @@ impl Shell {
             sig::SIGTSTP,
             sig::SIGTTIN,
             sig::SIGTTOU,
+            sig::SIGHUP,
         ] {
             self.sync_signal(s);
         }
@@ -433,8 +441,10 @@ impl Shell {
             }
             if let Some(cmd) = self.traps.command(s).map(<[u8]>::to_vec) {
                 self.run_trap(&cmd)?;
-            } else if s == sig::SIGINT && self.traps.sig[s as usize].is_none() {
-                if self.opts.interactive && !self.is_child {
+            } else if self.traps.sig[s as usize].is_none()
+                && (s == sig::SIGINT || FATAL.contains(&s))
+            {
+                if s == sig::SIGINT && self.opts.interactive && !self.is_child {
                     let _ = sys::write_all(2, b"\n");
                     self.status = 130;
                     return Err(Flow::Error(130));
@@ -448,8 +458,10 @@ impl Shell {
     /// Ends the shell as if `signal` had killed it: the `EXIT` trap runs,
     /// then the signal's default action.
     pub fn die_of_signal(&mut self, signal: i32) -> ! {
-        let status = self.finish(128 + signal);
-        let _ = status;
+        if signal == sig::SIGHUP {
+            self.hangup_all_jobs();
+        }
+        self.finish(128 + signal);
         sys::default_signal(signal);
         let _ = sys::kill(sys::getpid() as i32, signal);
         sys::exit(128 + signal)
@@ -545,7 +557,13 @@ impl Shell {
                     return;
                 }
                 self.traps.sig[s as usize] = action;
-                self.sync_signal(s);
+                if s == 0 {
+                    for f in FATAL {
+                        self.sync_signal(f);
+                    }
+                } else {
+                    self.sync_signal(s);
+                }
             }
         }
     }

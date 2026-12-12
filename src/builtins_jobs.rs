@@ -631,9 +631,7 @@ pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             continue;
         }
         let Ok(pid) = text.parse::<i32>() else {
-            sh.error(format!(
-                "kill: {text}: arguments must be process or job IDs"
-            ));
+            sh.error(format!("kill: `{text}': not a pid or valid job spec"));
             status = 1;
             continue;
         };
