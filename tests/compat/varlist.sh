@@ -44,3 +44,7 @@ for v in 'a b' a '' a=b a~ '~a' a:~b a# '#a' 'a!' 'a{' 'a^b' "a'b" é; do x=$v; 
 BASH_SUBSHELL=9; echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL)
 (readonly RANDOM; RANDOM=1; echo $?)
 (declare -n ca=cb cb=ca; echo "[$ca]"; unset ca; echo $?; declare -p ca cb; declare -n cc=cd cd=cc; cc=1; echo notreached)
+ea=(); eb=(1)
+cnt() { echo $#; }
+cnt "${ea[@]+set}"; cnt "${ea[@]-def}"; cnt "${ea[*]+set}"; cnt "${eu+x}"; cnt "${eb[@]+x}"; cnt "x${ea[@]+set}"; cnt "${ea[@]:+set}"
+set --; cnt "${@+x}"

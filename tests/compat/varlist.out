@@ -93,4 +93,12 @@ varlist.sh: line 46: warning: ca: circular name reference
 varlist.sh: line 46: declare: ca: not found
 declare -n cb="ca"
 varlist.sh: line 46: warning: cc: circular name reference
-[exit 1]
+0
+1
+1
+1
+1
+1
+0
+0
+[exit 0]

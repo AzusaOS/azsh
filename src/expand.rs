@@ -603,7 +603,10 @@ impl Shell {
                 if present {
                     return self.expand_operand(w, f, ctx, in_dq);
                 }
-                if in_dq {
+                // `"${a[@]+x}"` of an empty array is no word, as `"$@"`.
+                if matches!(t.index, Some(Sel::At)) || t.name == b"@" {
+                    f.at_empty = true;
+                } else if in_dq {
                     f.used = true;
                 }
                 return Ok(());
