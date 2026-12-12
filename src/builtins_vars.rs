@@ -440,6 +440,14 @@ fn print_funcs(sh: &Shell, args: &[Vec<u8>], names_only: bool) -> i32 {
             buf.extend_from_slice(b"declare -f ");
         }
         buf.extend_from_slice(&name);
+        // extdebug: where it was defined.
+        if !args.is_empty()
+            && sh.shopt.extdebug
+            && let Some((line, file)) = sh.function_definition(&name)
+        {
+            buf.extend_from_slice(format!(" {line} ").as_bytes());
+            buf.extend_from_slice(&file);
+        }
         buf.push(b'\n');
     }
     out(&buf);

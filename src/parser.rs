@@ -812,12 +812,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_body(&mut self, name: Vec<u8>) -> R<Command> {
+        let line = self.line();
         self.skip_linebreaks()?;
         let body = self.parse_command()?;
         if !matches!(body, Command::Compound(..)) {
             return self.err("syntax error: function body must be a compound command");
         }
-        Ok(Command::FuncDef(name, Rc::new(body)))
+        Ok(Command::FuncDef(name, Rc::new(body), line))
     }
 
     fn finish_compound(&mut self, c: Compound) -> R<Command> {
@@ -943,9 +944,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select(&mut self) -> R<Compound> {
+        let line = self.line();
         let (var, words) = self.parse_for_head()?;
         let body = self.parse_do_body()?;
-        Ok(Compound::Select { var, words, body })
+        Ok(Compound::Select {
+            var,
+            words,
+            body,
+            line,
+        })
     }
 
     /// `coproc [NAME] command`, after `coproc`.

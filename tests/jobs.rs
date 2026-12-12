@@ -303,6 +303,34 @@ fn debug_trap_before_each_command() {
     );
     // The DEBUG and ERR traps see the command's line.
     assert_eq!(out("trap 'echo D $LINENO' DEBUG\n\necho a"), "D 3\na\n");
+    // ...for compound commands too, and a function's definition line as
+    // it starts (set -T) and returns.
+    let (o, _, _) = run(
+        "trap 'echo \"D $LINENO\"' DEBUG\nfor i in 1; do\n :\ndone\ncase a in\n a) ;;\nesac\n\
+         [[ a ]]\n(( 1 ))\nselect x in a; do break; done <<< 1 2>/dev/null\n",
+    );
+    assert_eq!(o, "D 2\nD 3\nD 5\nD 8\nD 9\nD 10\nD 10\n");
+    assert_eq!(
+        out("set -T\ntrap 'echo \"R $LINENO\"' RETURN\nf() {\n :\n}\n\nf\n"),
+        "R 3\n"
+    );
+}
+
+#[test]
+fn declare_f_extdebug_and_subshell_level() {
+    let (o, _, _) = run_args(
+        "shopt -s extdebug; f() { :; }\ng() { :; }; declare -F f g; declare -F",
+        &[],
+    );
+    assert_eq!(o, "f 1 sh\ng 2 sh\ndeclare -f f\ndeclare -f g\n");
+    assert_eq!(
+        out(
+            "echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL)); echo $(echo $BASH_SUBSHELL); \
+             echo x | { read; echo $BASH_SUBSHELL; }; f() { echo $BASH_SUBSHELL; }; f | cat; \
+             echo $BASH_SUBSHELL | cat; { echo $BASH_SUBSHELL; } & wait"
+        ),
+        "0\n1\n2\n1\n1\n1\n0\n1\n"
+    );
 }
 
 #[test]

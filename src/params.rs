@@ -143,6 +143,7 @@ const DYNAMIC: &[&[u8]] = &[
     b"PIPESTATUS",
     b"DIRSTACK",
     b"BASH_COMMAND",
+    b"BASH_SUBSHELL",
 ];
 
 /// The version of bash azsh presents itself as.
@@ -273,6 +274,7 @@ impl Shell {
             b"BASHPID" => s(sys::getpid().to_string()),
             b"LINENO" => s(sp.lineno.to_string()),
             b"BASH_COMMAND" => s(self.bash_command.clone()),
+            b"BASH_SUBSHELL" => s(self.subshell_level.to_string()),
             b"PIPESTATUS" => list(
                 self.pipestatus
                     .iter()

@@ -250,7 +250,7 @@ impl Printer {
     fn command(&mut self, c: &Command) {
         match c {
             Command::Simple(s) => self.simple(s),
-            Command::FuncDef(name, body) => {
+            Command::FuncDef(name, body, _) => {
                 self.raw(&String::from_utf8_lossy(name));
                 self.raw(" () ");
                 if self.multiline {
@@ -466,7 +466,9 @@ impl Printer {
                 self.body(body);
                 self.raw("done");
             }
-            Compound::Select { var, words, body } => {
+            Compound::Select {
+                var, words, body, ..
+            } => {
                 self.raw("select ");
                 self.raw(&String::from_utf8_lossy(var));
                 match words {
@@ -845,7 +847,7 @@ mod tests {
         let prog = parse(
             "f() { echo hi; if true; then x; fi; case $x in a|b) y;; *) z;; esac; ( sub ); { g; } > o; }",
         );
-        let Command::FuncDef(name, body) = &prog[0].and_or.first.commands[0] else {
+        let Command::FuncDef(name, body, _) = &prog[0].and_or.first.commands[0] else {
             panic!()
         };
         assert_eq!(

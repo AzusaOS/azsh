@@ -181,6 +181,12 @@ pub struct Shell {
     /// In a forked child: the job table is the parent's, shown by `jobs`
     /// but not waited for.
     pub(crate) jobs_inherited: bool,
+    /// The line each function's definition starts on.
+    pub(crate) func_lines: HashMap<Vec<u8>, usize>,
+    /// `$BASH_SUBSHELL`: how many subshells deep this process is.
+    pub(crate) subshell_level: u32,
+    /// See [`Shell::defer_subshell_level`].
+    subshell_pending: bool,
 }
 
 /// Bytes of a value, for messages.
@@ -261,6 +267,9 @@ impl Shell {
             debug_done: false,
             bash_command: String::new(),
             jobs_inherited: false,
+            func_lines: HashMap::new(),
+            subshell_level: 0,
+            subshell_pending: false,
         };
         sh.specials.shell_name = sh.arg0.clone();
         sh.init_vars();
@@ -719,6 +728,7 @@ impl Shell {
                 // A lone command replaces the subshell, as in bash.
                 if lone {
                     self.debug_done = debug_done;
+                    self.defer_subshell_level(debug_done);
                     let status = self.run_command_last(&ao.first.commands[0]);
                     self.exit_child(status)
                 }
@@ -759,6 +769,7 @@ impl Shell {
         let was_main = !self.is_child;
         let was_jc = self.job_control();
         self.is_child = true;
+        self.subshell_level += 1;
         // The parent's jobs stay visible to `jobs` (as in `$(jobs -p)`)
         // until the child makes a job of its own or is a `( )` subshell.
         self.jobs_inherited = !self.jobs.is_empty();
@@ -769,6 +780,15 @@ impl Shell {
             self.opts.monitor = false;
         }
         self.reset_traps_in_child();
+    }
+
+    /// In a child forked for a simple command (`simple`): `$BASH_SUBSHELL`
+    /// counts it only after its words are expanded, as in bash.
+    fn defer_subshell_level(&mut self, simple: bool) {
+        if simple {
+            self.subshell_level -= 1;
+            self.subshell_pending = true;
+        }
     }
 
     /// Ends a forked subshell.
@@ -864,6 +884,7 @@ impl Shell {
                         self.exit_child(0)
                     }
                     self.debug_done = simple;
+                    self.defer_subshell_level(simple);
                     let status = self.run_command_last(cmd);
                     self.exit_child(status)
                 }
@@ -959,7 +980,7 @@ impl Shell {
     pub fn run_command(&mut self, cmd: &Command) -> Exec {
         match cmd {
             Command::Simple(s) => self.run_simple(s, false).or_else(flow_status),
-            Command::FuncDef(name, body) => {
+            Command::FuncDef(name, body, line) => {
                 if self.opts.posix && builtins::special(name).is_some() {
                     self.error(format!("`{}': is a special builtin", lossy(name)));
                     if !self.specials.interactive_shell {
@@ -970,6 +991,7 @@ impl Shell {
                 self.funcs.insert(name.clone(), body.clone());
                 let src = self.specials.source.clone();
                 self.specials.func_source.insert(name.clone(), src);
+                self.func_lines.insert(name.clone(), *line);
                 Ok(0)
             }
             Command::Compound(c, redirs) => {
@@ -1165,13 +1187,19 @@ impl Shell {
                 body,
                 line,
             } => self.run_arith_for(*line, [init, cond, step], body),
-            Compound::Select { var, words, body } => {
+            Compound::Select {
+                var,
+                words,
+                body,
+                line,
+            } => {
+                self.set_lineno(*line);
                 let items = match words {
                     Some(ws) => self.expand_words(ws)?,
                     None => self.positional.clone(),
                 };
                 let head = crate::print::for_head("select", var, words.as_deref());
-                self.run_select(var, &items, body, &head)
+                self.run_select(var, &items, body, (&head, *line))
             }
             Compound::Time { posix, pipeline } => {
                 crate::builtins_misc::time_pipeline(self, *posix, pipeline.as_deref())
@@ -1273,7 +1301,13 @@ impl Shell {
         r
     }
 
-    fn run_select(&mut self, var: &[u8], items: &[Vec<u8>], body: &Program, head: &str) -> Exec {
+    fn run_select(
+        &mut self,
+        var: &[u8],
+        items: &[Vec<u8>],
+        body: &Program,
+        (head, line): (&str, usize),
+    ) -> Exec {
         if items.is_empty() {
             return Ok(0);
         }
@@ -1281,6 +1315,7 @@ impl Shell {
         let mut show_menu = true;
         self.loop_depth += 1;
         let r = loop {
+            self.set_lineno(line);
             match self.before_command(|b| b.push_str(head)) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -1358,6 +1393,11 @@ impl Shell {
             Ok(a) => a,
             Err(f) => return flow_status(f),
         };
+        // A simple command forked in a pipeline or the background is a
+        // subshell once its words are expanded (for a function or builtin).
+        if std::mem::take(&mut self.subshell_pending) {
+            self.subshell_level += 1;
+        }
         if argv.is_empty() {
             let r = self.run_assignments_only(cmd);
             // No words: `$_` is empty, as in bash.
@@ -1943,9 +1983,12 @@ impl Shell {
         self.push_frame(&argv[0]);
         self.func_depth += 1;
         let saved_traps = self.enter_function_traps();
+        let def_line = self.func_lines.get(&argv[0]).copied().unwrap_or(0);
         // With `set -T`, the `DEBUG` trap runs again as the function starts
-        // (bash), and may skip its body (`extdebug`).
+        // (bash), at the line of its definition, and may skip its body
+        // (`extdebug`).
         let run = if self.traps.debug.is_some() {
+            self.set_lineno(def_line);
             self.run_debug_trap()
         } else {
             Ok(true)
@@ -1962,6 +2005,8 @@ impl Shell {
         let r = match (r, self.traps.ret.is_some()) {
             (Ok(st), true) => {
                 self.status = st;
+                // At the line of the definition, as bash.
+                self.set_lineno(def_line);
                 self.run_return_trap().map(|()| st)
             }
             (r, _) => r,
@@ -1979,6 +2024,18 @@ impl Shell {
             Err(Flow::Return(n)) => Ok(n),
             other => other,
         }
+    }
+
+    /// Where function `name` was defined, as `declare -F` shows it with
+    /// `shopt -s extdebug`: its line, and the file (`$0` outside one).
+    pub fn function_definition(&self, name: &[u8]) -> Option<(usize, Vec<u8>)> {
+        self.funcs.get(name)?;
+        let line = self.func_lines.get(name).copied().unwrap_or(0);
+        let file = match self.specials.func_source.get(name) {
+            Some(f) if !f.is_empty() => f.clone(),
+            _ => self.arg0.clone(),
+        };
+        Some((line, file))
     }
 
     /// `shopt -s extdebug`: pushes the arguments of a function or sourced
@@ -2159,7 +2216,10 @@ fn defers_errors(cmd: &Command) -> bool {
     match cmd {
         Command::Compound(c, _) => !matches!(
             **c,
-            Compound::Subshell(_) | Compound::Cond(..) | Compound::Arith(..) | Compound::Time { .. }
+            Compound::Subshell(_)
+                | Compound::Cond(..)
+                | Compound::Arith(..)
+                | Compound::Time { .. }
         ),
         _ => false,
     }

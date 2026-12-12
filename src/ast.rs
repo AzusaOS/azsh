@@ -221,8 +221,9 @@ pub enum Command {
     Simple(SimpleCommand),
     /// A compound command with its redirections.
     Compound(Box<Compound>, Vec<Redirect>),
-    /// `name() body`
-    FuncDef(Vec<u8>, Rc<Command>),
+    /// `name() body`, and the line the definition starts on (1-based; 0
+    /// when unknown).
+    FuncDef(Vec<u8>, Rc<Command>, usize),
 }
 
 /// `A=1 cmd arg >file`
@@ -306,6 +307,8 @@ pub enum Compound {
         words: Option<Vec<Word>>,
         /// The body.
         body: Program,
+        /// The line it starts on, for `$LINENO`.
+        line: usize,
     },
     /// `time [-p] pipeline`
     Time {
