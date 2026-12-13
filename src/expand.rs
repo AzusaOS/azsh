@@ -498,13 +498,15 @@ impl Shell {
             }
         };
         if i < 0 {
-            let end = self.with_value(name, |v| match v {
-                Some(crate::vars::Value::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
-                Some(_) => 1,
-                None => 0,
+            let (index, nonempty) = self.with_value(name, |v| match v {
+                Some(crate::vars::Value::Indexed(m)) => {
+                    (crate::vars::array_index(m, i), !m.is_empty())
+                }
+                Some(_) => (1 + i, true),
+                None => (i, false),
             });
-            if end + i < 0 {
-                if end > 0
+            if index < 0 {
+                if nonempty
                     && let Some(f) =
                         self.report_error(format!("{}: bad array subscript", lossy(name)))
                 {
@@ -831,10 +833,43 @@ impl Shell {
 
     /// `${name:off:len}`.
     fn substring(&mut self, t: &Target, off: &Word, len: Option<&Word>) -> Result<PVal, Flow> {
+        // Resolve the target before the offsets. In particular, an unset
+        // parameter does not cause side effects or errors in the offsets.
+        enum Source {
+            Args,
+            Array(bool),
+            Scalar(Vec<u8>),
+        }
+        let name = t.name.as_slice();
+        let source = match &t.index {
+            None if name == b"@" || name == b"*" => Source::Args,
+            Some(sel @ (Sel::At | Sel::Star))
+                if !self.with_value(name, |v| matches!(v, Some(crate::vars::Value::Str(_)))) =>
+            {
+                let star = matches!(sel, Sel::Star);
+                if self.with_value(name, |v| v.is_none_or(crate::vars::Value::is_empty)) {
+                    return Ok(PVal::List(Vec::new(), star));
+                }
+                Source::Array(star)
+            }
+            _ => {
+                let value = match &t.index {
+                    Some(Sel::Text(sub)) => self.element(name, sub)?,
+                    _ => self.param_value(name),
+                };
+                let Some(value) = value else {
+                    if self.opts.nounset {
+                        return Err(self.unset_error(&target_text(t), false));
+                    }
+                    return Ok(PVal::One(None));
+                };
+                Source::Scalar(value)
+            }
+        };
         let num = |sh: &mut Shell, w: &Word| -> Result<i64, Flow> {
             let text = sh.expand_string(w)?;
             sh.arith(&text).map_err(|e| {
-                let prefix = format!("{}: ", lossy(&t.name));
+                let prefix = format!("{}: ", lossy(&target_text(t)));
                 sh.arith_error(&prefix, &e).unwrap_or(sh.discard(false))
             })
         };
@@ -844,7 +879,6 @@ impl Shell {
             Some(w) => Some(num(self, w)?),
             None => None,
         };
-        let name = t.name.as_slice();
         // Named by the length as written (bash).
         let len_text = len_word.map(crate::print::raw_word).unwrap_or_default();
         let neg_len = |sh: &Shell, _: i64| {
@@ -864,12 +898,8 @@ impl Shell {
             };
             Ok(items[start as usize..end as usize].to_vec())
         };
-        // `${v[@]:1}` on a variable that is not an array: its value's.
-        let scalar = matches!(t.index, Some(Sel::At | Sel::Star))
-            && self.with_value(name, |v| matches!(v, Some(crate::vars::Value::Str(_))));
-        let index = if scalar { &None } else { &t.index };
-        match index {
-            None if name == b"@" || name == b"*" => {
+        match source {
+            Source::Args => {
                 let mut items = vec![self.arg0.clone()];
                 items.extend(self.positional.iter().cloned());
                 match list(items, off) {
@@ -877,13 +907,11 @@ impl Shell {
                     Err(l) => Err(neg_len(self, l)),
                 }
             }
-            Some(sel @ (Sel::At | Sel::Star)) => {
-                let star = matches!(sel, Sel::Star);
+            Source::Array(star) => {
                 let r = self.with_value(name, |v| match v {
                     None => Ok(Vec::new()),
                     Some(crate::vars::Value::Indexed(m)) => {
-                        let top = m.keys().next_back().map_or(0, |k| k + 1);
-                        let start = if off < 0 { top + off } else { off };
+                        let start = crate::vars::array_index(m, off);
                         if start < 0 {
                             return Ok(Vec::new());
                         }
@@ -901,21 +929,7 @@ impl Shell {
                     Err(l) => Err(neg_len(self, l)),
                 }
             }
-            _ => {
-                let plain = Target {
-                    name: t.name.clone(),
-                    index: None,
-                };
-                let t = if scalar { &plain } else { t };
-                let PVal::One(v) = self.lookup(t)? else {
-                    return Ok(PVal::One(None));
-                };
-                let Some(v) = v else {
-                    if self.opts.nounset {
-                        return Err(self.unset_error(&target_text(t), false));
-                    }
-                    return Ok(PVal::One(None));
-                };
+            Source::Scalar(v) => {
                 let bounds = char_bounds(&v);
                 let n = bounds.len() as i64 - 1;
                 let start = if off < 0 { n + off } else { off };
@@ -1469,23 +1483,10 @@ fn assignment_tildes(w: &Word) -> Option<Word> {
     if !is_name(name) || !(rest.starts_with(b"~") || rest.windows(2).any(|p| p == b":~")) {
         return None;
     }
-    // `=` reads as a `:`, so that the first tilde is found the same way.
-    let mut lit = vec![b':'];
-    lit.extend_from_slice(rest);
-    let mut tail = vec![WordPart::Lit(lit)];
+    let mut tail = vec![WordPart::Lit(rest.to_vec())];
     tail.extend_from_slice(&w[1..]);
-    let mut tail = crate::parser::colon_tildes(tail);
-    match tail.first_mut() {
-        Some(WordPart::Lit(l)) => {
-            l.remove(0);
-        }
-        _ => return None,
-    }
     let mut out = vec![WordPart::Lit(first[..=eq].to_vec())];
-    out.extend(
-        tail.into_iter()
-            .filter(|p| !matches!(p, WordPart::Lit(l) if l.is_empty())),
-    );
+    out.extend(crate::parser::colon_tildes(tail));
     Some(out)
 }
 
