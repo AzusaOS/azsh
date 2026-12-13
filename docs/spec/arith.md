@@ -49,7 +49,7 @@ they reach the evaluator and are an error there. So:
 command argument) and each is one expression: `let a = 1` evaluates
 `a`, then `=` (an error).
 
-`$((x))` with `x` unset under `set -u` is an evaluator error (section 7),
+`$((x))` with `x` unset under `set -u` is an evaluator error (section 6.3),
 but `$(( $x ))` fails in the shell's own expansion, before arithmetic.
 
 The evaluator works on bytes. Bytes outside ASCII are never part of a
@@ -99,7 +99,7 @@ there is no overflow error: `9223372036854775808` →
 A sign is never part of a number: `-10#5` is `-(10#5)`; `10#-5` is the
 token `10#` followed by `-5`.
 
-Errors (the message format for these is special, see 9.2):
+Errors (the message format for these is special, see 7.4):
 
 | Text | Message |
 |---|---|
@@ -284,7 +284,7 @@ The stored value is the decimal text of the result. It goes through the
 normal shell assignment: the variable's attributes apply (`declare -l`/
 `-u` are no-ops on digits, export updates the environment, `local`
 variables are used inside functions, namerefs are followed), a
-read-only variable is an error (section 7.3). Assigning a scalar name
+read-only variable is an error (section 7.5). Assigning a scalar name
 that is an indexed array sets element 0 (`a=(1 2); ((a=7))` → `7 2`); for
 an associative array it sets key `0`. `x[2]=7` on a scalar `x` turns it
 into an indexed array (`declare -a x=([0]="5" [2]="7")`).

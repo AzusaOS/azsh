@@ -160,6 +160,10 @@ x: line 1: x ++y: arithmetic syntax error in expression (error token is "y")
 [1]
 x: line 1: ++x++: ++: assignment requires lvalue (error token is "++")
 [1]
+x: line 1: --x--: --: assignment requires lvalue (error token is "--")
+[1]
+x: line 1: ++x--: --: assignment requires lvalue (error token is "--")
+[1]
 x: line 1: 1 ; 2: arithmetic syntax error: invalid arithmetic operator (error token is "; 2")
 [1]
 x: line 1: 1 ; : arithmetic syntax error: invalid arithmetic operator (error token is "; ")
