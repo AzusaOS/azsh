@@ -1425,7 +1425,7 @@ impl Shell {
                         }
                     }
                     self.trace_text(&head);
-                    if let Err(f) = self.set_var(var, item) {
+                    if let Err(f) = self.assign_loop_variable(var, item) {
                         // A read-only variable: POSIX mode ends the shell.
                         r = Err(match f {
                             Flow::Error(_) if self.opts.posix => self.fatal(),

@@ -302,17 +302,25 @@ impl Vars {
     /// The name `name` refers to, following namerefs. The result may be
     /// an array element (`a[1]`) when a nameref points at one.
     pub fn resolve<'a>(&'a self, name: &'a [u8]) -> &'a [u8] {
+        self.resolve_ref(name).0
+    }
+
+    /// Return the target and the last nameref on the way to it. A
+    /// declaration with `+n` clears the latter after assigning the former.
+    pub(crate) fn resolve_ref<'a>(&'a self, name: &'a [u8]) -> (&'a [u8], Option<&'a [u8]>) {
         let mut n = name;
+        let mut last = None;
         for _ in 0..NAMEREF_DEPTH {
-            match self.map.get(n) {
-                Some(v) if v.nameref => match v.scalar() {
-                    Some(t) if !t.is_empty() && t != n => n = t,
-                    _ => return n,
-                },
-                _ => return n,
+            let Some(var) = self.map.get(n).filter(|v| v.nameref) else {
+                break;
+            };
+            last = Some(n);
+            match var.scalar() {
+                Some(t) if !t.is_empty() && t != n => n = t,
+                _ => break,
             }
         }
-        n
+        (n, last)
     }
 
     /// Whether the namerefs from `name` go round in a circle (`declare

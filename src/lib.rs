@@ -293,6 +293,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     }
     sh.shopt.login_shell = startup.login;
     sh.shopt.restricted_shell = restricted;
+    startup.posix |= sh.vars.get(b"POSIXLY_CORRECT").is_some();
     if startup.posix {
         builtins::set_posix(&mut sh, true);
     }

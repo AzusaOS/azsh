@@ -381,7 +381,9 @@ pub fn set_posix(sh: &mut Shell, on: bool) {
     }
     sh.opts.posix = on;
     if on {
-        let _ = sh.vars.set(b"POSIXLY_CORRECT", b"y".to_vec());
+        if sh.vars.get(b"POSIXLY_CORRECT").is_none() {
+            let _ = sh.vars.set(b"POSIXLY_CORRECT", b"y".to_vec());
+        }
     } else {
         let _ = sh.vars.unset(b"POSIXLY_CORRECT");
     }

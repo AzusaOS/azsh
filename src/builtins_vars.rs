@@ -39,6 +39,8 @@ impl Mode {
 struct Attrs {
     indexed: bool,
     assoc: bool,
+    remove_indexed: bool,
+    remove_assoc: bool,
     integer: Option<bool>,
     lower: Option<bool>,
     upper: Option<bool>,
@@ -389,8 +391,14 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
                     func_names_only = true;
                 }
                 (Mode::Declare, b'g') => global = true,
-                (_, b'a') => attrs.indexed = true,
-                (_, b'A') => attrs.assoc = true,
+                (_, b'a') => {
+                    attrs.indexed = on;
+                    attrs.remove_indexed = !on;
+                }
+                (_, b'A') => {
+                    attrs.assoc = on;
+                    attrs.remove_assoc = !on;
+                }
                 (Mode::Declare | Mode::Local, b'i') => attrs.integer = Some(on),
                 (Mode::Declare | Mode::Local, b'l') => attrs.lower = Some(on),
                 (Mode::Declare | Mode::Local, b'u') => attrs.upper = Some(on),
@@ -448,6 +456,10 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
         }
     }
     let args = &a[i..];
+    // Array declarations take precedence over the nameref attribute.
+    if attrs.indexed || attrs.assoc {
+        attrs.nameref = None;
+    }
     let compound = std::mem::take(&mut sh.specials.compound_args);
 
     if funcs {
@@ -729,12 +741,32 @@ fn declare_one(
         return Ok(());
     }
 
-    // The variable the attributes apply to: a nameref's own variable
-    // with -n, its target otherwise.
-    let target = if attrs.nameref.is_some() {
+    // -n assigns a reference itself. +n keeps the reference active
+    // while applying the other attributes and assigning the target.
+    let (resolved, last_ref) = sh.vars.resolve_ref(name);
+    let clear_ref = last_ref
+        .filter(|_| attrs.nameref == Some(false))
+        .map(<[u8]>::to_vec);
+    if let Some(reference) = &clear_ref {
+        if sh.vars.var(reference).is_some_and(|v| v.readonly) {
+            sh.error(format!("{bname}: {}: readonly variable", lossy(name)));
+            return Err(Flow::Error(1));
+        }
+        if value.is_none()
+            && !(Attrs {
+                nameref: None,
+                ..*attrs
+            })
+            .any()
+        {
+            sh.vars.entry(reference).nameref = false;
+            return Ok(());
+        }
+    }
+    let target = if attrs.nameref == Some(true) {
         name.to_vec()
     } else {
-        sh.vars.resolve(name).to_vec()
+        resolved.to_vec()
     };
     let target = split_subscript(&target).map_or(target.clone(), |(b, _)| b.to_vec());
     {
@@ -745,8 +777,59 @@ fn declare_one(
                 Mode::Export | Mode::Readonly => String::new(),
                 _ => format!("{bname}: "),
             };
-            sh.error(format!("{prefix}{}: readonly variable", lossy(&target)));
+            let shown = if clear_ref.is_some() { name } else { &target };
+            sh.error(format!("{prefix}{}: readonly variable", lossy(shown)));
             return Err(Flow::Error(1));
+        }
+    }
+    if let Some(v) = sh.vars.var(&target)
+        && ((attrs.remove_indexed && v.is_indexed()) || (attrs.remove_assoc && v.is_assoc()))
+    {
+        sh.error(format!(
+            "{bname}: {}: cannot destroy array variables in this way",
+            lossy(name)
+        ));
+        return Err(Flow::Error(1));
+    }
+    let mut ref_value = None;
+    if attrs.nameref == Some(true) {
+        let old = sh.vars.var(name);
+        if sub.is_some() || old.is_some_and(|v| v.is_indexed() || v.is_assoc()) {
+            sh.error(format!(
+                "{bname}: {}: reference variable cannot be an array",
+                lossy(lhs)
+            ));
+            return Err(Flow::Error(1));
+        }
+        let current = old.and_then(Var::scalar);
+        ref_value = value.map(|val| {
+            let mut text = if append {
+                current.unwrap_or_default().to_vec()
+            } else {
+                Vec::new()
+            };
+            text.extend_from_slice(val);
+            text
+        });
+        if let Some(val) = ref_value.as_deref().or(current) {
+            if val.is_empty() && value.is_some() {
+                sh.error(format!("{bname}: `': not a valid identifier"));
+                return Err(Flow::Error(1));
+            }
+            if !val.is_empty() && !crate::params::valid_ref_target(val) {
+                sh.error(format!(
+                    "{bname}: `{}': invalid variable name for name reference",
+                    lossy(val)
+                ));
+                return Err(Flow::Error(1));
+            }
+            if val == name {
+                sh.error(format!(
+                    "{bname}: {}: nameref variable self references not allowed",
+                    lossy(name)
+                ));
+                return Err(Flow::Error(1));
+            }
         }
     }
 
@@ -761,6 +844,9 @@ fn declare_one(
     let attrs = &attrs;
     {
         let v = sh.vars.entry(&target);
+        if attrs.assoc || attrs.indexed {
+            v.nameref = false;
+        }
         if v.value.is_none() && value.is_none() && (attrs.assoc || attrs.indexed) {
             v.empty_decl = true;
         }
@@ -772,7 +858,11 @@ fn declare_one(
                 ));
                 return Err(Flow::Error(1));
             }
-            v.value = Some(Value::Assoc(Assoc::default()));
+            let mut a = Assoc::default();
+            if let Some(Value::Str(s)) = v.value.take() {
+                a.insert(b"0".to_vec(), s);
+            }
+            v.value = Some(Value::Assoc(a));
         } else if attrs.indexed && !v.is_indexed() {
             if v.is_assoc() {
                 sh.error(format!(
@@ -807,31 +897,11 @@ fn declare_one(
         }
     }
 
-    if let Some(on) = attrs.nameref {
-        if on {
-            if let Some(val) = value
-                && !(is_name(val) || split_subscript(val).is_some_and(|(b, _)| is_name(b)))
-            {
-                sh.error(format!(
-                    "{bname}: `{}': invalid variable name for name reference",
-                    lossy(val)
-                ));
-                return Err(Flow::Error(1));
-            }
-            if value == Some(name) {
-                sh.error(format!(
-                    "{bname}: {}: nameref variable self references not allowed",
-                    lossy(name)
-                ));
-                return Err(Flow::Error(1));
-            }
-            let v = sh.vars.entry(name);
-            v.nameref = true;
-            if let Some(val) = value {
-                v.value = Some(Value::Str(val.to_vec()));
-            }
-        } else {
-            sh.vars.entry(name).nameref = false;
+    if attrs.nameref == Some(true) {
+        let v = sh.vars.entry(name);
+        v.nameref = true;
+        if let Some(val) = ref_value {
+            v.value = Some(Value::Str(val));
         }
     } else if let Some(val) = value {
         if sub.is_none()
@@ -859,6 +929,9 @@ fn declare_one(
         })?;
     }
 
+    if let Some(reference) = clear_ref {
+        sh.vars.entry(&reference).nameref = false;
+    }
     if attrs.readonly == Some(true) {
         sh.vars.entry(&target).readonly = true;
     }

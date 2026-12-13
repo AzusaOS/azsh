@@ -348,3 +348,156 @@ f
 "#,
     );
 }
+
+#[test]
+fn nameref_command_prefix_shadows_the_target() {
+    let script = r#"
+v=one
+declare -n ref=v
+ref=two other=$ref eval 'echo "$ref $v $other"; declare -p ref v'
+declare -p ref v
+ref=three /usr/bin/printenv v
+echo "$v"
+a=(one two)
+declare -n elem='a[1]'
+elem=temp eval 'echo "$elem ${a[*]}"'
+echo "$elem ${a[*]}"
+"#;
+    assert_eq!(
+        run(script),
+        (
+            r#"two two two
+declare -n ref="v"
+declare -x v="two"
+declare -n ref="v"
+declare -- v="one"
+three
+one
+temp one two
+two one two
+"#
+            .into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn removing_nameref_applies_the_assignment_first() {
+    let script = r#"
+v=one
+declare -n ref=v
+declare +n ref=other
+echo "$ref $v"
+declare -n ref=v
+declare +n ref+=two
+echo "$ref $v"
+declare -n ref=v
+declare +n -i ref=2+5
+echo "$ref $v"
+declare -n ref=v
+readonly v
+declare +n ref=bad 2>/dev/null
+echo "$? $ref $v"
+"#;
+    assert_eq!(
+        run(script),
+        ("v other\nv othertwo\nv 7\n1 7 7\n".into(), String::new())
+    );
+}
+
+#[test]
+fn nameref_for_rebinds_without_mutating_the_old_target() {
+    let script = r#"
+readonly first=one
+second=two
+declare -n ref=first
+for ref in first second; do echo "$ref"; done
+declare -p ref first second
+for ref in /; do echo unexpected; done 2>/dev/null
+echo "$? $ref"
+"#;
+    assert_eq!(
+        run(script),
+        (
+            r#"one
+two
+declare -n ref="second"
+declare -r first="one"
+declare -- second="two"
+1 two
+"#
+            .into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn declaration_preserves_existing_values_and_rejects_invalid_attributes() {
+    let script = r#"
+x=old
+declare -A x
+echo "${x[0]}"
+declare +A x 2>/dev/null
+echo "$? ${x[0]}"
+declare -n x=y 2>/dev/null
+echo "$? ${x[0]}"
+declare -n 'r[1]=x' 2>/dev/null
+echo "$?"
+bad=/
+declare -n bad 2>/dev/null
+echo "$? $bad"
+declare -n link=foo
+declare -n link+=bar
+declare -p link
+"#;
+    assert_eq!(
+        run(script),
+        (
+            "old\n1 old\n1 old\n1\n1 /\ndeclare -n link=\"foobar\"\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn posixly_correct_activates_and_restores_posix_mode() {
+    let script = r#"
+show() { shopt -oq posix; echo "$? [${POSIXLY_CORRECT-unset}]"; }
+show
+POSIXLY_CORRECT=temp show
+show
+POSIXLY_CORRECT=custom
+show
+x=2
+x+=5 eval :
+echo "$x"
+unset POSIXLY_CORRECT
+show
+POSIXLY_CORRECT=
+show
+set +o posix
+show
+"#;
+    assert_eq!(
+        run(script),
+        (
+            "1 [unset]\n0 [temp]\n1 [unset]\n0 [custom]\n25\n1 [unset]\n0 []\n1 [unset]\n".into(),
+            String::new()
+        )
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .args([
+            "--system-path",
+            "-c",
+            r#"shopt -oq posix; echo "$? $POSIXLY_CORRECT""#,
+        ])
+        .env_clear()
+        .env("POSIXLY_CORRECT", "inherited")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"0 inherited\n");
+    assert_eq!(out.stderr, b"");
+}

@@ -418,7 +418,8 @@ impl crate::arith::Env for ShellArith<'_> {
 
 /// Whether `v` can be what a nameref names: a variable or an element.
 pub(crate) fn valid_ref_target(v: &[u8]) -> bool {
-    crate::parser::is_name(v) || split_subscript(v).is_some_and(|(b, _)| crate::parser::is_name(b))
+    crate::parser::is_name(v)
+        || split_subscript(v).is_some_and(|(b, sub)| crate::parser::is_name(b) && !sub.is_empty())
 }
 
 /// The body of `items` if it is exactly the definition of function
@@ -1086,6 +1087,25 @@ impl Shell {
     /// namerefs; reports a read-only one.
     pub fn set_var(&mut self, name: &[u8], value: impl Into<Vec<u8>>) -> Result<(), Flow> {
         self.assign_scalar(name, value.into(), false)
+    }
+
+    /// Each word in a `for` loop rebinds a nameref to that word. The
+    /// previous target, even a read-only variable, is left alone.
+    pub(crate) fn assign_loop_variable(&mut self, name: &[u8], value: Vec<u8>) -> Result<(), Flow> {
+        let Some(reference) = self.vars.resolve_ref(name).1 else {
+            return self.set_var(name, value);
+        };
+        if self.vars.var(reference).is_some_and(|v| v.readonly) {
+            return Err(self.readonly_error(reference));
+        }
+        if !valid_ref_target(&value) {
+            return Err(self
+                .report_error(format!("`{}': not a valid identifier", lossy(&value)))
+                .unwrap_or(Flow::Error(1)));
+        }
+        let reference = reference.to_vec();
+        self.vars.entry(&reference).value = Some(Value::Str(value));
+        Ok(())
     }
 
     /// `name=value` or `name+=value`.
