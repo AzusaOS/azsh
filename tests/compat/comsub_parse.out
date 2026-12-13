@@ -3,18 +3,4 @@ foobar
 []
 1
 comsub_parse.sh: line 14: nosuch1: command not found 15
-comsub_parse.sh: line 21: warning: here-document at line 19 delimited by end-of-file (wanted `EOF')
-hi
-comsub_parse.sh: line 25: warning: here-document at line 23 delimited by end-of-file (wanted `EOF')
-hi
-comsub_parse.sh: line 30: warning: here-document at line 28 delimited by end-of-file (wanted `)')
-hi
-comsub_parse.sh: line 33: warning: here-document at line 31 delimited by end-of-file (wanted `EOF')
-contents
-comsub_parse.sh: line 37: warning: here-document at line 35 delimited by end-of-file (wanted `EOF')
-[hi]
-[hi
-EOF;echo z]
-comsub_parse.sh: command substitution: line 49: unexpected EOF while looking for matching `)'
-1 [x]
 [exit 0]

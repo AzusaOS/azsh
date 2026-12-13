@@ -11,8 +11,6 @@ X=([a)b]x c); declare -p X
 
 
 a=(1 2); echo $((a[1]+1)) $((a[ (1) ]))
-# [[ ( ... at the end of the input.
-eval '[[ ( -n xx'; echo $?
 # =~: quoted text in a bracket expression goes in as is.
 [[ "\\" =~ ["."] ]] && echo bad 1
 [[ "\\" =~ [\.] ]] && echo bad 4

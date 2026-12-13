@@ -488,7 +488,7 @@ fn start_debugger(sh: &mut Shell) {
 /// with `file` and the line). `name` starts error messages.
 fn print_commands(name: &[u8], file: &[u8], src: &[u8], pretty: bool, dump: Option<bool>) -> i32 {
     let strings = locale_strings(src);
-    let mut reader = parser::Reader::new(src).final_input(true);
+    let mut reader = parser::Reader::new(src);
     let mut out = String::new();
     let mut start = 0;
     let mut status = 0;

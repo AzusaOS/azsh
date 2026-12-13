@@ -1,4 +1,0 @@
-start
-heredoc_eof.sh: line 5: warning: here-document at line 4 delimited by end-of-file (wanted `A')
-heredoc_eof.sh: line 5: warning: here-document at line 5 delimited by end-of-file (wanted `B')
-[exit 0]

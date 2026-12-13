@@ -14,37 +14,3 @@ echo `
 nosuch1 2>&1
 echo $LINENO
 `
-# In $(...), a here-document line starting with the delimiter and with
-# a `)` after it ends the here-document, with a warning.
-foo=$(cat <<EOF
-hi
-EOF)
-echo $foo
-foo=$(cat <<EOF
-hi
-EOF )
-echo $foo
-echo $(
-cat <<\)
-hi
-))
-e=$(cat <<-EOF
-	contents
-	EOF)
-echo "$e"
-foo=$(cat <<EOF
-hi
-EOF :)
-echo "[$foo]"
-foo=$(cat <<EOF
-hi
-EOF;echo z
-EOF
-)
-echo "[$foo]"
-# A here-document body that does not parse is an error when expanded.
-foo=x
-read foo <<EOF
-$(seq 10
-EOF
-echo "$? [$foo]"

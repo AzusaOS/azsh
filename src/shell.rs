@@ -465,13 +465,9 @@ impl Shell {
     /// Runs all of `src`, one complete command at a time; `kind` says
     /// what its errors end.
     pub fn run_text(&mut self, src: &[u8], kind: TextKind, first_line: usize) -> Exec {
-        let mut parser = Reader::new(src)
-            .starting_at_line(first_line)
-            .final_input(true);
+        let mut parser = Reader::new(src).starting_at_line(first_line);
         loop {
-            let r = parser.next_command(self.alias_table());
-            self.parse_warnings(&mut parser);
-            match r {
+            match parser.next_command(self.alias_table()) {
                 Ok(Some(prog)) => {
                     if self.opts.verbose {
                         verbose_echo(parser.last_text());
@@ -539,30 +535,6 @@ impl Shell {
         self.shopt.expand_aliases.then_some(&self.misc.aliases)
     }
 
-    /// Writes the messages of the parser that come before a syntax error
-    /// (as syntax errors are), and its warnings (as other errors are).
-    fn parse_warnings(&self, parser: &mut Reader) {
-        for (line, msg) in std::mem::take(&mut parser.warnings) {
-            if msg.starts_with("warning: ") {
-                let mut text = self.error_name().to_vec();
-                if self.specials.interactive_shell {
-                    text.extend_from_slice(b": ");
-                } else {
-                    text.extend_from_slice(format!(": line {line}: ").as_bytes());
-                }
-                text.extend_from_slice(msg.as_bytes());
-                text.push(b'\n');
-                let _ = sys::write_all(2, &text);
-                continue;
-            }
-            self.syntax_error(&ParseError {
-                msg,
-                incomplete: false,
-                line,
-            });
-        }
-    }
-
     /// Writes a syntax error as bash does: `name: line N: msg`, or
     /// `name: input: line N: msg` when the text read is not the script
     /// itself (`-c`, `eval`); just `name: msg` at the prompt.
@@ -593,9 +565,7 @@ impl Shell {
     /// Reports a syntax error, with the line it is on as bash does.
     fn syntax_error_in(&self, e: &ParseError, reader: &Reader) {
         self.syntax_error(e);
-        if (e.msg.contains("near unexpected token") || e.msg.starts_with("syntax error near `"))
-            && !self.opts.interactive
-        {
+        if e.msg.contains("near unexpected token") && !self.opts.interactive {
             let text = lossy(reader.line_text(e.line)).into_owned();
             let quoted = ParseError {
                 msg: format!("`{text}'"),
@@ -635,15 +605,11 @@ impl Shell {
                 }
                 break;
             }
-            let mut parser = Reader::new(&buf)
-                .starting_at_line(first_line)
-                .final_input(eof);
+            let mut parser = Reader::new(&buf).starting_at_line(first_line);
             let mut need_more = false;
             let consumed = loop {
                 let start = parser.offset();
-                let r = parser.next_command(self.alias_table());
-                self.parse_warnings(&mut parser);
-                match r {
+                match parser.next_command(self.alias_table()) {
                     Ok(Some(prog)) => {
                         if self.opts.verbose {
                             verbose_echo(parser.last_text());

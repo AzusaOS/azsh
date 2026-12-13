@@ -7,21 +7,18 @@ core_parse4.sh: eval: line 3: syntax error: `((  i=0 ; i<3;;; ))'
 core_parse4.sh: eval: line 7: unexpected EOF while looking for matching `]'
 declare -a X=([0]="[a)b]x" [1]="c")
 3 2
-core_parse4.sh: eval: line 15: unexpected token `EOF', expected `)'
-core_parse4.sh: eval: line 16: syntax error: unexpected end of file from `[[' command on line 15
-2
 ok 3
 ok 11
 ok 12
 dot
 nodot
 ok ascii
-core_parse4.sh: eval: line 29: unexpected EOF while looking for matching `]'
+core_parse4.sh: eval: line 27: unexpected EOF while looking for matching `]'
 2
-core_parse4.sh: eval: line 30: unexpected EOF while looking for matching `]'
+core_parse4.sh: eval: line 28: unexpected EOF while looking for matching `]'
 2
 declare -a x=([1]="5")
-core_parse4.sh: line 33: 1;echo hi: arithmetic syntax error: invalid arithmetic operator (error token is ";echo hi")
+core_parse4.sh: line 31: 1;echo hi: arithmetic syntax error: invalid arithmetic operator (error token is ";echo hi")
 1: [qwe/qwe]
 2: [qwe/
 3: [qwe/]
