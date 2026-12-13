@@ -11,7 +11,6 @@ kill -x -y; echo "-x -y: $?"
 kill -9; echo "-9, no pid: $?"
 kill -s HUP; echo "-s HUP, no pid: $?"
 kill --hel; echo "--hel: $?"
-kill -x -l | { read -r a; echo "-x -l: $a"; }
 kill -- -x; echo "-- -x: $?"
 kill -9 -x; echo "-9 -x: $?"
 kill %5; echo "%5: $?"

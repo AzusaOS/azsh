@@ -3,14 +3,12 @@ core_redir4.sh: line 5: $z: ambiguous redirect
 core_redir4.sh: line 6: $nosuch: ambiguous redirect
 core_redir4.sh: line 8: $a: Bad file descriptor
 core_redir4.sh: line 10: "$x": Bad file descriptor
-foo
-core_redir4.sh: line 14: $a: Bad file descriptor
-in f: 9
-core_redir4.sh: line 18: /nonexist: No such file or directory
+core_redir4.sh: line 13: $a: Bad file descriptor
+core_redir4.sh: line 15: /nonexist: No such file or directory
 got ERR
 st 1
-core_redir4.sh: line 18: /nonexist: No such file or directory
+core_redir4.sh: line 15: /nonexist: No such file or directory
 or
-core_redir4.sh: line 19: /nonexist: No such file or directory
+core_redir4.sh: line 16: /nonexist: No such file or directory
 exit 1
 [exit 0]

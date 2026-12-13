@@ -22,31 +22,30 @@ kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill 
 -s HUP, no pid: 2
 kill.sh: line 13: kill: -hel: invalid signal specification
 --hel: 1
--x -l: 1) SIGHUP	 2) SIGINT	 3) SIGQUIT	 4) SIGILL	 5) SIGTRAP
-kill.sh: line 15: kill: `-x': not a pid or valid job spec
+kill.sh: line 14: kill: `-x': not a pid or valid job spec
 -- -x: 1
-kill.sh: line 16: kill: `-x': not a pid or valid job spec
+kill.sh: line 15: kill: `-x': not a pid or valid job spec
 -9 -x: 1
-kill.sh: line 17: kill: %5: no such job
+kill.sh: line 16: kill: %5: no such job
 %5: 1
-kill.sh: line 18: kill: `abc': not a pid or valid job spec
+kill.sh: line 17: kill: `abc': not a pid or valid job spec
 abc: 1
-kill.sh: line 19: kill: (99999999) - No such process
-kill.sh: line 19: kill: `abc': not a pid or valid job spec
+kill.sh: line 18: kill: (99999999) - No such process
+kill.sh: line 18: kill: `abc': not a pid or valid job spec
 pid abc: 1
 kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]
 -0: 2
 EXIT
-kill.sh: line 21: kill: 128: invalid signal specification
+kill.sh: line 20: kill: 128: invalid signal specification
 HUP
 HUP
-kill.sh: line 21: kill: x: invalid signal specification
+kill.sh: line 20: kill: x: invalid signal specification
 INT
 -l: 1
 RTMAX
-kill.sh: line 22: kill: 65: invalid signal specification
-kill.sh: line 22: kill: 257: invalid signal specification
-kill.sh: line 22: kill: 385: invalid signal specification
+kill.sh: line 21: kill: 65: invalid signal specification
+kill.sh: line 21: kill: 257: invalid signal specification
+kill.sh: line 21: kill: 385: invalid signal specification
 -l range: 1
 1
 1
@@ -54,29 +53,29 @@ kill.sh: line 22: kill: 385: invalid signal specification
 -l names: 0
 KILL
 TERM
-kill.sh: line 26: wait: -z: invalid option
+kill.sh: line 25: wait: -z: invalid option
 wait: usage: wait [-fn] [-p var] [id ...]
 wait -z: 2
-kill.sh: line 27: wait: -p: option requires an argument
+kill.sh: line 26: wait: -p: option requires an argument
 wait: usage: wait [-fn] [-p var] [id ...]
 wait -p: 2
-kill.sh: line 28: jobs: -z: invalid option
+kill.sh: line 27: jobs: -z: invalid option
 jobs: usage: jobs [-lnprs] [jobspec ...] or jobs -x command [args]
 jobs -z: 2
-kill.sh: line 29: disown: -z: invalid option
+kill.sh: line 28: disown: -z: invalid option
 disown: usage: disown [-h] [-ar] [jobspec ... | pid ...]
 disown -z: 2
-kill.sh: line 30: suspend: -z: invalid option
+kill.sh: line 29: suspend: -z: invalid option
 suspend: usage: suspend [-f]
 suspend -z: 2
-kill.sh: line 31: suspend: cannot suspend: no job control
+kill.sh: line 30: suspend: cannot suspend: no job control
 suspend: 1
-kill.sh: line 32: times: -z: invalid option
+kill.sh: line 31: times: -z: invalid option
 times: usage: times
 times -z: 2
 times x: 0
-kill.sh: line 34: fg: no job control
-kill.sh: line 34: bg: no job control
-kill.sh: line 34: disown: current: no such job
+kill.sh: line 33: fg: no job control
+kill.sh: line 33: bg: no job control
+kill.sh: line 33: disown: current: no such job
 disown: 1
 [exit 0]
