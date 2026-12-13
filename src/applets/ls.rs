@@ -4,10 +4,9 @@
 //! (`-s -h --si -k --block-size`), times (`-c -u --time --time-style
 //! --full-time`), quoting styles (`-b -N -q -Q --quoting-style`, shell
 //! escapes on a terminal), `-i -n -g -o -G -L -H -R -d -w -T --zero`.
-//! `--color` (see [`lscolor`](super::lscolor)). Dates are in local time (`TZ`):
+//! `--color` is accepted and never colors. Dates are in local time (`TZ`):
 //! `Mon DD HH:MM` for the last six months and `Mon DD  YYYY` otherwise.
 
-use super::lscolor::{Colors, FileInfo};
 use super::{err, getenv, join, quote, usage_hint};
 use crate::sys;
 use oscall::fs::unix::MetadataExt;
@@ -106,8 +105,6 @@ struct Opts {
     width: usize,
     tabsize: usize,
     zero: bool,
-    /// `--color`, when on.
-    color: Option<Colors>,
 }
 
 /// One name to show.
@@ -503,20 +500,14 @@ fn width_of(s: &[u8]) -> usize {
 
 /// Lays cells out in columns for a line of `width`: down the columns
 /// (`across` false, `-C`) or across (`-x`). Each column is as wide as
-/// its widest cell (of `lens`) plus two. `emit` writes cell `i` that
-/// starts at a column.
-fn columns(
-    lens: &[usize],
-    width: usize,
-    across: bool,
-    tabsize: usize,
-    emit: &mut dyn FnMut(usize, usize, &mut Vec<u8>),
-    out: &mut Vec<u8>,
-) {
-    let n = lens.len();
+/// its widest cell plus two.
+fn columns(cells: &[Vec<u8>], width: usize, across: bool, tabsize: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let n = cells.len();
     if n == 0 {
-        return;
+        return out;
     }
+    let lens: Vec<usize> = cells.iter().map(|c| width_of(c)).collect();
     let mut best: (usize, Vec<usize>) = (1, vec![lens.iter().copied().max().unwrap_or(0)]);
     let max_cols = if width == 0 { n } else { n.min(width / 3 + 1) };
     for cols in (2..=max_cols).rev() {
@@ -541,10 +532,10 @@ fn columns(
         let mut pos = 0;
         for (c, &cw) in widths.iter().enumerate() {
             let i = if across { r * cols + c } else { c * rows + r };
-            if i >= n {
+            let Some(cell) = cells.get(i) else {
                 break;
-            }
-            emit(i, pos, out);
+            };
+            out.extend_from_slice(cell);
             let next = if across { i + 1 } else { i + rows };
             let last_in_row = if across {
                 c + 1 == cols || next >= n
@@ -555,73 +546,12 @@ fn columns(
                 break;
             }
             let end = pos + cw;
-            indent(out, pos + lens[i], end, tabsize);
+            indent(&mut out, pos + lens[i], end, tabsize);
             pos = end;
         }
         out.push(b'\n');
     }
-}
-
-/// What colors an entry: its mode, and for a link (when GNU looks) its
-/// target's.
-fn color_info<'a>(o: &Opts, c: &Colors, e: &Entry, name: &'a [u8]) -> FileInfo<'a> {
-    let m = e.meta.as_ref();
-    let check = c.check_links(o.format == Format::Long) || o.dirs_first;
-    let (linkok, linkmode) = if m.is_some_and(Metadata::is_symlink)
-        && (o.format == Format::Long || check)
-        && (matches!(o.indicator, Indicator::FileType | Indicator::Classify) || check)
-    {
-        match fs::metadata(&e.path[..]) {
-            Ok(t) => (Some(true), Some(t.raw_mode())),
-            Err(_) => (Some(false), None),
-        }
-    } else {
-        (None, None)
-    };
-    FileInfo {
-        name,
-        mode: m.map(Metadata::raw_mode),
-        nlink: m.map_or(1, Metadata::links),
-        linkok,
-        linkmode,
-    }
-}
-
-/// Writes a name `q` (quoted) of entry `e`, with a space first when
-/// `pad`: in its color when they are on, as GNU's
-/// `print_name_with_quoting`, `target` for the target of a link. `start`
-/// is its column, for the clear to the end of a line it may wrap.
-/// Returns its width.
-fn put_name(
-    o: &Opts,
-    e: &Entry,
-    q: &[u8],
-    pad: bool,
-    target: Option<&[u8]>,
-    start: usize,
-    out: &mut Vec<u8>,
-) -> usize {
-    if pad {
-        out.push(b' ');
-    }
-    let len = q.len() + usize::from(pad);
-    let Some(c) = &o.color else {
-        out.extend_from_slice(q);
-        return len;
-    };
-    let info = color_info(o, c, e, target.unwrap_or(&e.name));
-    let seq = c.for_file(&info, target.is_some());
-    if let Some(seq) = &seq {
-        c.start(out, seq);
-    }
-    out.extend_from_slice(q);
-    if c.resets(seq.as_deref()) {
-        c.non_filename(out);
-        if o.width != 0 && start / o.width != (start + len).saturating_sub(1) / o.width {
-            c.clear_to_eol(out);
-        }
-    }
-    len
+    out
 }
 
 /// Whether the shell styles must quote `name`.
@@ -777,7 +707,15 @@ fn print_entries(
             .iter()
             .zip(entries)
             .any(|(q, e)| q != &e.name && matches!(q.first(), Some(b'\'' | b'"')));
-    let padded = |k: usize| align && !matches!(names[k].first(), Some(b'\'' | b'"'));
+    let name_cell = |k: usize| -> Vec<u8> {
+        let q = &names[k];
+        let mut c = Vec::new();
+        if align && !matches!(q.first(), Some(b'\'' | b'"')) {
+            c.push(b' ');
+        }
+        c.extend_from_slice(q);
+        c
+    };
     let eol = if o.zero { 0 } else { b'\n' };
     if o.format == Format::Long {
         print_long(
@@ -785,7 +723,7 @@ fn print_entries(
             entries,
             &names,
             &prefix,
-            &padded,
+            &name_cell,
             ids,
             now,
             tz.as_deref(),
@@ -793,36 +731,31 @@ fn print_entries(
         );
         return;
     }
-    let ind = |e: &Entry| e.meta.as_ref().map_or("", |m| indicator(o, m));
-    // The width of each cell.
-    let lens: Vec<usize> = entries
+    let cells: Vec<Vec<u8>> = entries
         .iter()
         .enumerate()
-        .map(|(k, e)| prefix(e).len() + usize::from(padded(k)) + width_of(&names[k]) + ind(e).len())
+        .map(|(k, e)| {
+            let mut c = prefix(e).into_bytes();
+            c.extend_from_slice(&name_cell(k));
+            if let Some(m) = e.meta.as_ref() {
+                c.extend_from_slice(indicator(o, m).as_bytes());
+            }
+            c
+        })
         .collect();
-    let mut emit = |k: usize, col: usize, out: &mut Vec<u8>| {
-        let e = &entries[k];
-        if let Some(c) = &o.color {
-            c.set_normal(out);
-        }
-        out.extend_from_slice(prefix(e).as_bytes());
-        put_name(o, e, &names[k], padded(k), None, col, out);
-        out.extend_from_slice(ind(e).as_bytes());
-    };
     match o.format {
         Format::Columns | Format::Across if !o.zero => {
-            columns(
-                &lens,
+            out.extend_from_slice(&columns(
+                &cells,
                 o.width,
                 o.format == Format::Across,
                 o.tabsize,
-                &mut emit,
-                out,
-            );
+            ));
         }
         Format::Commas => {
             let mut pos = 0;
-            for (k, &len) in lens.iter().enumerate() {
+            for (k, c) in cells.iter().enumerate() {
+                let len = width_of(c);
                 if k > 0 {
                     out.push(b',');
                     if o.width == 0 || pos + len + 2 < o.width {
@@ -833,16 +766,16 @@ fn print_entries(
                         pos = 0;
                     }
                 }
-                emit(k, pos, out);
+                out.extend_from_slice(c);
                 pos += len;
             }
-            if !lens.is_empty() {
+            if !cells.is_empty() {
                 out.push(eol);
             }
         }
         _ => {
-            for k in 0..entries.len() {
-                emit(k, 0, out);
+            for c in cells {
+                out.extend_from_slice(&c);
                 out.push(eol);
             }
         }
@@ -856,12 +789,13 @@ fn print_long(
     entries: &[Entry],
     names: &[Vec<u8>],
     prefix: &dyn Fn(&Entry) -> String,
-    padded: &dyn Fn(usize) -> bool,
+    name_cell: &dyn Fn(usize) -> Vec<u8>,
     ids: &mut Vec<(bool, u32, String)>,
     now: i64,
     tz: Option<&[u8]>,
     out: &mut Vec<u8>,
 ) {
+    let _ = names;
     struct Row {
         pre: String,
         mode: String,
@@ -961,12 +895,6 @@ fn print_long(
         if o.author {
             line.push_str(&format!("{:<ow$} ", r.author));
         }
-        // GNU counts the column of the name from after the owners.
-        let owners_end = if o.show_owner || o.show_group || o.author {
-            line.len()
-        } else {
-            0
-        };
         if r.major.is_empty() {
             line.push_str(&format!("{:>sw$} ", r.size));
         } else {
@@ -978,17 +906,13 @@ fn print_long(
         } else {
             line.push_str(&format!("{:<dw$} ", r.date));
         }
-        if let Some(c) = &o.color {
-            c.set_normal(out);
-        }
         out.extend_from_slice(line.as_bytes());
-        let col = width_of(line.as_bytes()) - owners_end;
-        let w = put_name(o, e, &names[k], padded(k), None, col, out);
+        out.extend_from_slice(&name_cell(k));
         match e.meta.as_ref() {
             Some(m) if m.is_symlink() => {
                 if let Ok(t) = fs::read_link_vec(&e.path[..]) {
                     out.extend_from_slice(b" -> ");
-                    put_name(o, e, &quote_name(o, &t), false, Some(&t), col + w + 4, out);
+                    out.extend_from_slice(&quote_name(o, &t));
                     if o.indicator != Indicator::None
                         && let Ok(tm) = fs::metadata(&e.path[..])
                     {
@@ -1089,7 +1013,6 @@ fn needs_details(o: &Opts) -> bool {
         )
         || o.indicator != Indicator::None
         || o.dirs_first
-        || o.color.is_some()
 }
 
 /// Lists directory `dir`: returns the subdirectories to visit with `-R`,
@@ -1334,9 +1257,7 @@ pub fn ls(argv: &[Vec<u8>]) -> i32 {
         width: 80,
         tabsize: 8,
         zero: false,
-        color: None,
     };
-    let mut color = false;
     if let Some(q) = getenv(b"QUOTING_STYLE") {
         match parse_quoting(&q) {
             Some(style) => o.quoting = style,
@@ -1410,9 +1331,8 @@ pub fn ls(argv: &[Vec<u8>]) -> i32 {
                 time_given = true;
             }
             0x82 => match v.as_slice() {
-                b"" | b"always" | b"yes" | b"force" => color = true,
-                b"never" | b"no" | b"none" => color = false,
-                b"auto" | b"tty" | b"if-tty" => color = tty,
+                b"" | b"always" | b"yes" | b"force" | b"never" | b"no" | b"none" | b"auto"
+                | b"tty" | b"if-tty" => {}
                 _ => {
                     return bad_arg("--color", &v, WHEN);
                 }
@@ -1661,13 +1581,6 @@ pub fn ls(argv: &[Vec<u8>]) -> i32 {
         usage_hint("ls");
         return 2;
     }
-    if color {
-        o.color = Colors::from_env();
-        if o.color.is_some() {
-            // As GNU: no tabs among colors.
-            o.tabsize = 0;
-        }
-    }
     // -c/-u sort by that time unless -l shows it (or a sort was asked).
     if time_given && !o.sort_given && o.format != Format::Long {
         o.sort = Sort::Time;
@@ -1764,9 +1677,6 @@ pub fn ls(argv: &[Vec<u8>]) -> i32 {
             flush(&mut out);
         }
     }
-    if let Some(c) = &o.color {
-        c.finish(&mut out);
-    }
     if let Err(e) = sys::write_all(1, &out) {
         err("ls", format!("write error: {}", sys::strerror(e)));
         return 2;
@@ -1795,16 +1705,9 @@ mod tests {
             .iter()
             .map(|s| s.as_bytes().to_vec())
             .collect();
-        let lay = |width, across| {
-            let lens: Vec<usize> = names.iter().map(|n| n.len()).collect();
-            let mut out = Vec::new();
-            let mut emit = |i: usize, _: usize, out: &mut Vec<u8>| out.extend_from_slice(&names[i]);
-            columns(&lens, width, across, 8, &mut emit, &mut out);
-            out
-        };
-        assert_eq!(lay(80, false), b"d  dangling  f\tl\n");
-        assert_eq!(lay(80, true), b"d  dangling  f\tl\n");
-        assert_eq!(lay(4, false), b"d\ndangling\nf\nl\n");
+        assert_eq!(columns(&names, 80, false, 8), b"d  dangling  f\tl\n");
+        assert_eq!(columns(&names, 80, true, 8), b"d  dangling  f\tl\n");
+        assert_eq!(columns(&names, 4, false, 8), b"d\ndangling\nf\nl\n");
     }
 
     #[test]

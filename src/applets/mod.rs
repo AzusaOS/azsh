@@ -18,7 +18,6 @@ mod find;
 mod fs;
 mod grep;
 mod ls;
-mod lscolor;
 mod misc;
 mod od;
 mod sed;
