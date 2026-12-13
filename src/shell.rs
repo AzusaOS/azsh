@@ -1589,10 +1589,6 @@ impl Shell {
             Ok(Some(status)) => Ok(status),
             Ok(None) => {
                 self.forget_inherited_jobs();
-                // Errors are on the line of the redirections, as in bash.
-                if !redirs.is_empty() {
-                    self.set_lineno(redirs_line(redirs));
-                }
                 if let Err(f) = self.apply_redirects(redirs, false) {
                     let status = match f {
                         Flow::Error(n) | Flow::Exit(n) => n,
