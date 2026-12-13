@@ -401,8 +401,26 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
                 (Mode::Declare | Mode::Local, b't') => attrs.trace = Some(on),
                 (Mode::Declare | Mode::Local, b'I') => {}
                 _ => {
-                    let opt = format!("{}{}", arg[0] as char, c as char);
-                    crate::builtins::invalid_option(sh, &bname, &opt);
+                    sh.error(format!("{bname}: -{}: invalid option", c as char));
+                    crate::builtins::usage(&match mode {
+                        Mode::Declare => format!(
+                            "{bname}: usage: {bname} [-aAfFgiIlnrtux] {} or {bname} -p [-aAfFilnrtux] [name ...]",
+                            if bname == "typeset" {
+                                "name[=value] ..."
+                            } else {
+                                "[name[=value] ...]"
+                            }
+                        ),
+                        Mode::Local => "local: usage: local [option] name[=value] ...".into(),
+                        Mode::Export => {
+                            "export: usage: export [-fn] [name[=value] ...] or export -p [-f]"
+                                .into()
+                        }
+                        Mode::Readonly => {
+                            "readonly: usage: readonly [-aAf] [name[=value] ...] or readonly -p"
+                                .into()
+                        }
+                    });
                     return Ok(2);
                 }
             }
@@ -868,7 +886,8 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 b'v' => vars_only = true,
                 b'n' => nameref = true,
                 _ => {
-                    crate::builtins::invalid_option(sh, "unset", &format!("-{}", c as char));
+                    sh.error(format!("unset: -{}: invalid option", c as char));
+                    crate::builtins::usage("unset: usage: unset [-f] [-v] [-n] [name ...]");
                     return Ok(2);
                 }
             }
@@ -1039,7 +1058,7 @@ pub fn mapfile(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 Ok(_) | Err(_) => return Ok(1),
             },
             _ => {
-                crate::builtins::invalid_option(sh, &bname, &format!("-{}", opt as char));
+                sh.error(format!("{bname}: -{}: invalid option", opt as char));
                 return Ok(2);
             }
         }

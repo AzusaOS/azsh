@@ -160,140 +160,6 @@ pub fn regular_enabled(sh: &Shell, name: &[u8]) -> Option<Builtin> {
     regular(name).filter(|_| !sh.misc.disabled.contains(name))
 }
 
-/// Runs builtin `b`: as bash, the builtins that print report a failed
-/// write to standard output (`echo: write error: No space left on
-/// device`) and fail.
-pub fn call(sh: &mut Shell, b: Builtin, args: &[Vec<u8>]) -> Exec {
-    // The builtins that take no options, as bash's `no_options`.
-    if matches!(
-        args[0].as_slice(),
-        b"builtin" | b"caller" | b"eval" | b"getopts" | b"times"
-    ) && let Some(arg) = args.get(1)
-        && arg.len() > 1
-        && arg[0] == b'-'
-    {
-        if arg == b"--" {
-            let mut rest = args.to_vec();
-            rest.remove(1);
-            return call(sh, b, &rest);
-        }
-        invalid_option(sh, &lossy(&args[0]), &lossy(&arg[..2]));
-        return Ok(2);
-    }
-    sys::take_stdout_error();
-    let r = b(sh, args);
-    let checked = matches!(
-        args[0].as_slice(),
-        b"alias"
-            | b"bind"
-            | b"cd"
-            | b"pwd"
-            | b"complete"
-            | b"compgen"
-            | b"compopt"
-            | b"declare"
-            | b"typeset"
-            | b"local"
-            | b"echo"
-            | b"enable"
-            | b"fc"
-            | b"hash"
-            | b"help"
-            | b"history"
-            | b"printf"
-            | b"pushd"
-            | b"popd"
-            | b"dirs"
-            | b"set"
-            | b"export"
-            | b"readonly"
-            | b"shopt"
-            | b"times"
-            | b"trap"
-            | b"type"
-            | b"ulimit"
-            | b"umask"
-    );
-    match sys::take_stdout_error() {
-        Some(e) if checked => {
-            sh.error(format!(
-                "{}: write error: {}",
-                lossy(&args[0]),
-                sys::strerror(sys::Error::from_raw_os_error(e))
-            ));
-            match r {
-                Ok(_) => Ok(1),
-                r => r,
-            }
-        }
-        _ => r,
-    }
-}
-
-/// The synopsis of a builtin, as its usage line shows it.
-pub fn synopsis(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "alias" => "alias [-p] [name[=value] ... ]",
-        "unalias" => "unalias [-a] name [name ...]",
-        "eval" => "eval [arg ...]",
-        "hash" => "hash [-lr] [-p pathname] [-dt] [name ...]",
-        "caller" => "caller [expr]",
-        "command" => "command [-pVv] command [arg ...]",
-        "builtin" => "builtin [shell-builtin [arg ...]]",
-        "cd" => "cd [-L|[-P [-e]]] [-@] [dir]",
-        "pwd" => "pwd [-LP]",
-        "enable" => "enable [-a] [-dnps] [-f filename] [name ...]",
-        "mapfile" => {
-            "mapfile [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]"
-        }
-        "readarray" => {
-            "readarray [-d delim] [-n count] [-O origin] [-s count] [-t] [-u fd] [-C callback] [-c quantum] [array]"
-        }
-        "help" => "help [-dms] [pattern ...]",
-        "getopts" => "getopts optstring name [arg ...]",
-        "complete" => {
-            "complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]"
-        }
-        "compgen" => {
-            "compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]"
-        }
-        "compopt" => "compopt [-o|+o option] [-DEI] [name ...]",
-        "declare" => {
-            "declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]"
-        }
-        "typeset" => {
-            "typeset [-aAfFgiIlnrtux] name[=value] ... or typeset -p [-aAfFilnrtux] [name ...]"
-        }
-        "local" => "local [option] name[=value] ...",
-        "unset" => "unset [-f] [-v] [-n] [name ...]",
-        "export" => "export [-fn] [name[=value] ...] or export -p [-f]",
-        "readonly" => "readonly [-aAf] [name[=value] ...] or readonly -p",
-        "times" => "times",
-        "type" => "type [-afptP] name [name ...]",
-        "umask" => "umask [-p] [-S] [mode]",
-        "shopt" => "shopt [-pqsu] [-o] [optname ...]",
-        _ => {
-            return crate::builtins_misc::HELP
-                .iter()
-                .find(|h| h.0 == name)
-                .map(|h| h.1);
-        }
-    })
-}
-
-/// bash's `builtin_usage`: `name: usage: synopsis` on standard error.
-pub fn builtin_usage(name: &str) {
-    if let Some(s) = synopsis(name) {
-        usage(&format!("{name}: usage: {s}"));
-    }
-}
-
-/// `name: -x: invalid option`, then the usage line.
-pub fn invalid_option(sh: &Shell, name: &str, opt: &str) {
-    sh.error(format!("{name}: {opt}: invalid option"));
-    builtin_usage(name);
-}
-
 /// Writes a usage line to standard error, as bash does (no prefix).
 pub fn usage(s: &str) {
     let _ = sys::write_all(2, format!("{s}\n").as_bytes());
@@ -332,68 +198,38 @@ fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         return Ok(1);
     }
     sh.edit.exit_called = true;
-    match exit_status_arg(sh, "exit", a) {
-        Ok(n) => Err(Flow::Exit(n)),
-        // As bash 5.3: the error does not exit.
-        Err(e) => e,
-    }
-}
-
-/// bash's `legal_number`: a decimal integer, blanks around it allowed.
-pub fn legal_number(s: &[u8]) -> Option<i64> {
-    let t = std::str::from_utf8(s).ok()?;
-    let t = t.trim_matches([' ', '\t', '\n']);
-    let t = t.strip_prefix('+').unwrap_or(t);
-    if t.is_empty() || t.starts_with(['+', ' ']) {
-        return None;
-    }
-    t.parse().ok()
-}
-
-/// The status argument of `exit` and `return`, as bash's
-/// `get_exitstat`: `Err` after an error, with the status to use.
-fn exit_status_arg(sh: &mut Shell, name: &str, a: &[Vec<u8>]) -> Result<i32, Exec> {
+    // In a trap: `$?` from before it.
+    let status = sh.default_exit_status();
     let a = if a.get(1).is_some_and(|x| x == b"--") {
         &a[1..]
     } else {
         a
     };
-    let Some(arg) = a.get(1) else {
-        // In a trap: `$?` from before it; in a `RETURN` trap, `return`
-        // takes `$?` as it is (as bash).
-        if name == "return" && sh.traps.in_return {
-            return Ok(sh.status);
-        }
-        return Ok(sh.default_exit_status());
-    };
-    let Some(n) = legal_number(arg) else {
-        sh.error(format!("{name}: {}: numeric argument required", lossy(arg)));
-        return Err(Ok(2));
-    };
     if a.len() > 2 {
-        // bash abandons the command line, with status 2.
-        sh.error(format!("{name}: too many arguments"));
-        sh.misc.discard_status = Some(2);
-        return Err(Err(Flow::Discard(false)));
+        sh.error("exit: too many arguments");
+        return Err(Flow::Exit(1));
     }
-    Ok((n & 0xff) as i32)
+    let n = match num_arg(sh, "exit", a.get(1), status as i64) {
+        Ok(n) => n,
+        // As bash 5.3: the error does not exit.
+        Err(_) => return Ok(2),
+    };
+    Err(Flow::Exit((n & 0xff) as i32))
 }
 
 fn return_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let n = match exit_status_arg(sh, "return", a) {
-        Ok(n) => n,
-        Err(Ok(2)) if sh.func_depth > 0 || sh.source_depth > 0 => 2,
-        Err(Ok(_)) => {
-            sh.error("return: can only `return' from a function or sourced script");
-            return Ok(2);
-        }
-        Err(e) => return e,
-    };
     if sh.func_depth == 0 && sh.source_depth == 0 {
         sh.error("return: can only `return' from a function or sourced script");
         return Ok(2);
     }
-    Err(Flow::Return(n))
+    // In a `RETURN` trap, `$?` as it is (as bash; `exit` differs).
+    let status = if sh.traps.in_return {
+        sh.status
+    } else {
+        sh.default_exit_status()
+    };
+    let n = num_arg(sh, "return", a.get(1), status as i64)?;
+    Err(Flow::Return((n & 0xff) as i32))
 }
 
 fn loop_count(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
@@ -430,59 +266,25 @@ fn eval(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     r
 }
 
-/// `. [-p path] file [args]`, `source`.
 fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let name = lossy(&a[0]).into_owned();
-    let usage_line = || {
-        usage(&format!(
-            "{name}: usage: {name} [-p path] filename [arguments]"
-        ))
+    let a = if a.get(1).is_some_and(|x| x == b"--") {
+        &a[1..]
+    } else {
+        a
     };
-    let mut i = 1;
-    let mut search: Option<Vec<u8>> = None;
-    while let Some(arg) = a.get(i) {
-        if arg == b"--" {
-            i += 1;
-            break;
-        }
-        if arg.len() < 2 || arg[0] != b'-' {
-            break;
-        }
-        if arg[1] != b'p' {
-            sh.error(format!("{name}: -{}: invalid option", arg[1] as char));
-            usage_line();
-            return Ok(2);
-        }
-        if arg.len() > 2 {
-            search = Some(arg[2..].to_vec());
-        } else if let Some(p) = a.get(i + 1) {
-            search = Some(p.clone());
-            i += 1;
-        } else {
-            sh.error(format!("{name}: -p: option requires an argument"));
-            usage_line();
-            return Ok(2);
-        }
-        i += 1;
-    }
-    let a = &a[i - 1..];
     let Some(file) = a.get(1) else {
-        sh.error(format!("{name}: filename argument required"));
-        usage_line();
+        sh.error(".: filename argument required");
         return Ok(2);
     };
-    if sh.opts.restricted && (file.contains(&b'/') || search.is_some()) {
+    if sh.opts.restricted && file.contains(&b'/') {
         sh.error(format!("{name}: {}: restricted", lossy(file)));
         return Ok(1);
     }
-    let path = if file.contains(&b'/') || (search.is_none() && !sh.shopt.sourcepath) {
+    let path = if file.contains(&b'/') || !sh.shopt.sourcepath {
         file.clone()
     } else {
-        let p = match &search {
-            Some(p) if p.is_empty() => b".".to_vec(),
-            Some(p) => p.clone(),
-            None => sh.vars.get(b"PATH").unwrap_or_default().to_vec(),
-        };
+        let p = sh.vars.get(b"PATH").unwrap_or_default().to_vec();
         let found = p
             .split(|&b| b == b':')
             .filter(|d| !d.starts_with(b"@"))
@@ -498,19 +300,7 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     .is_ok_and(|m| m.is_file())
                     .then_some(full)
             });
-        match found {
-            Some(f) => f,
-            // bash looks in the current directory last, except with `-p`
-            // or in POSIX mode.
-            None if search.is_none() && !sh.opts.posix => file.clone(),
-            None => {
-                sh.error(format!("{name}: {}: file not found", lossy(file)));
-                if sh.opts.posix && !sh.specials.interactive_shell {
-                    return Err(Flow::Exit(1));
-                }
-                return Ok(1);
-            }
-        }
+        found.unwrap_or_else(|| file.clone())
     };
 
     let args = (a.len() > 2).then(|| a[2..].to_vec());
@@ -1698,7 +1488,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut i = 1;
     let usage = |_: &Shell| {
         crate::builtins::usage(
-            "read: usage: read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
+            "read: usage: read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
         );
         Ok(2)
     };
@@ -2146,7 +1936,7 @@ fn command_inner(sh: &mut Shell, args: &[Vec<u8>], short: bool, verbose: bool) -
     // Run without looking at functions.
     let name = args[0].as_slice();
     if let Some(b) = special_enabled(sh, name).or_else(|| regular_enabled(sh, name)) {
-        return call(sh, b, args);
+        return b(sh, args);
     }
     run_external(sh, args)
 }
@@ -2154,7 +1944,7 @@ fn command_inner(sh: &mut Shell, args: &[Vec<u8>], short: bool, verbose: bool) -
 fn builtin(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let Some(name) = a.get(1) else { return Ok(0) };
     match special_enabled(sh, name).or_else(|| regular_enabled(sh, name)) {
-        Some(b) => call(sh, b, &a[1..]),
+        Some(b) => b(sh, &a[1..]),
         None => {
             sh.error(format!("builtin: {}: not a shell builtin", lossy(name)));
             Ok(1)

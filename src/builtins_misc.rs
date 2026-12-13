@@ -28,9 +28,6 @@ pub struct MiscState {
     pub command_string: bool,
     /// Reading commands from standard input (`s` in `$-`).
     pub stdin_commands: bool,
-    /// The status a [`Flow::Discard`](crate::shell::Flow::Discard) leaves
-    /// when not 1 (`exit 1 2`: 2).
-    pub discard_status: Option<i32>,
 }
 
 fn out(s: &[u8]) -> i32 {
@@ -397,27 +394,6 @@ fn print_stack(sh: &Shell, long: bool, per_line: bool, numbered: bool) -> i32 {
     out(&buf)
 }
 
-/// `+x` or `-x` that is not a number: bash's "invalid number" for a stack
-/// index.
-fn bad_stack_number(arg: &[u8]) -> bool {
-    matches!(arg.first(), Some(b'+' | b'-'))
-        && arg.len() > 1
-        && !arg[1..].iter().all(u8::is_ascii_digit)
-}
-
-/// An index of the directory stack out of its range: bash's message
-/// says the stack is empty when it is.
-fn stack_range_error(sh: &Shell, name: &str, arg: &[u8]) {
-    if sh.misc.dirstack.is_empty() {
-        sh.error(format!("{name}: directory stack empty"));
-    } else {
-        sh.error(format!(
-            "{name}: {}: directory stack index out of range",
-            lossy(arg)
-        ));
-    }
-}
-
 /// `dirs [-clpv] [+N] [-N]`
 pub fn dirs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let (mut long, mut per_line, mut numbered) = (false, false, false);
@@ -427,32 +403,33 @@ pub fn dirs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             match r {
                 Ok(i) => which = Some(i),
                 Err(()) => {
-                    stack_range_error(sh, "dirs", &arg[1..]);
+                    sh.error(format!(
+                        "dirs: {}: directory stack index out of range",
+                        lossy(arg)
+                    ));
                     return Ok(1);
                 }
             }
             continue;
         }
-        // As bash: one option per argument; any other `-x` or `+x` is
-        // a bad stack index.
-        match arg.as_slice() {
-            b"-c" => sh.misc.dirstack.clear(),
-            b"-l" => long = true,
-            b"-p" => per_line = true,
-            b"-v" => {
-                per_line = true;
-                numbered = true;
-            }
-            b"--" => break,
-            _ => {
-                let what = if bad_stack_number(arg) {
-                    "invalid number"
-                } else {
-                    "invalid option"
-                };
-                sh.error(format!("dirs: {}: {what}", lossy(arg)));
-                crate::builtins::usage("dirs: usage: dirs [-clpv] [+N] [-N]");
-                return Ok(2);
+        if arg.len() < 2 || arg[0] != b'-' {
+            sh.error(format!("dirs: {}: invalid argument", lossy(arg)));
+            return Ok(1);
+        }
+        for &c in &arg[1..] {
+            match c {
+                b'c' => sh.misc.dirstack.clear(),
+                b'l' => long = true,
+                b'p' => per_line = true,
+                b'v' => {
+                    per_line = true;
+                    numbered = true;
+                }
+                _ => {
+                    sh.error(format!("dirs: -{}: invalid option", c as char));
+                    crate::builtins::usage("dirs: usage: dirs [-clpv] [+N] [-N]");
+                    return Ok(2);
+                }
             }
         }
     }
@@ -488,10 +465,6 @@ pub fn pushd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             no_cd = true;
         } else if arg == b"--" {
             continue;
-        } else if target.is_none() && bad_stack_number(arg) {
-            sh.error(format!("pushd: {}: invalid number", lossy(arg)));
-            crate::builtins::usage("pushd: usage: pushd [-n] [+N | -N | dir]");
-            return Ok(2);
         } else if target.is_none() {
             target = Some(arg);
         } else {
@@ -522,7 +495,8 @@ pub fn pushd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     match (target, rotation) {
         (_, Some(r)) => {
             let Ok(i) = r else {
-                stack_range_error(sh, "pushd", target.map_or(&[][..], |t| t));
+                let t = target.map(|t| lossy(t).into_owned()).unwrap_or_default();
+                sh.error(format!("pushd: {t}: directory stack index out of range"));
                 return Ok(1);
             };
             let mut full = full_stack(sh);
@@ -561,20 +535,17 @@ pub fn popd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     for arg in &a[1..] {
         if arg == b"-n" {
             no_cd = true;
-        } else if arg == b"--" {
-            break;
         } else if let Some(r) = stack_index(arg, len) {
             match r {
                 Ok(i) => which = Some(i),
                 Err(()) => {
-                    stack_range_error(sh, "popd", arg);
+                    sh.error(format!(
+                        "popd: {}: directory stack index out of range",
+                        lossy(arg)
+                    ));
                     return Ok(1);
                 }
             }
-        } else if bad_stack_number(arg) {
-            sh.error(format!("popd: {}: invalid number", lossy(arg)));
-            crate::builtins::usage("popd: usage: popd [-n] [+N | -N]");
-            return Ok(2);
         } else {
             sh.error(format!("popd: {}: invalid argument", lossy(arg)));
             crate::builtins::usage("popd: usage: popd [-n] [+N | -N]");
@@ -677,10 +648,6 @@ pub fn help(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             b"-s" => short = true,
             b"-d" => desc = true,
             b"-m" => {}
-            o if o.len() > 1 && o[0] == b'-' && pats.is_empty() => {
-                crate::builtins::invalid_option(sh, "help", &lossy(&o[..2]));
-                return Ok(2);
-            }
             _ => pats.push(arg.clone()),
         }
     }

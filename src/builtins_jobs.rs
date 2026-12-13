@@ -777,10 +777,6 @@ pub fn kill(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         spec_text = spec.to_vec();
         saw_signal = true;
         i += 1;
-        // As bash, a bad signal is an error before anything else.
-        if signal.is_none() && !list {
-            break;
-        }
     }
     let args = &a[i..];
     if list {

@@ -25,52 +25,50 @@ restricted.sh: line 16: x/y: restricted: cannot specify `/' in command names
 slash2: 1
 restricted.sh: line 17: .: ./nothere: restricted
 dot: 1
-restricted.sh: line 18: source: nothere: restricted
-dot -p: 1
-restricted.sh: line 19: file: restricted: cannot redirect output
+restricted.sh: line 18: file: restricted: cannot redirect output
 out: 1
-restricted.sh: line 20: file: restricted: cannot redirect output
+restricted.sh: line 19: file: restricted: cannot redirect output
 append: 1
-restricted.sh: line 21: file: restricted: cannot redirect output
+restricted.sh: line 20: file: restricted: cannot redirect output
 clobber: 1
-restricted.sh: line 22: file: restricted: cannot redirect output
+restricted.sh: line 21: file: restricted: cannot redirect output
 outerr: 1
-restricted.sh: line 23: file: restricted: cannot redirect output
+restricted.sh: line 22: file: restricted: cannot redirect output
 dupout file: 1
-restricted.sh: line 24: file: restricted: cannot redirect output
+restricted.sh: line 23: file: restricted: cannot redirect output
 stderr: 1
-restricted.sh: line 25: file: restricted: cannot redirect output
+restricted.sh: line 24: file: restricted: cannot redirect output
 readwrite: 1
-restricted.sh: line 26: fd: restricted: cannot redirect output
+restricted.sh: line 25: fd: restricted: cannot redirect output
 varfd: 1
-restricted.sh: line 27: file: restricted: cannot redirect output
+restricted.sh: line 26: file: restricted: cannot redirect output
 func: 1
 dup
 dup: 0
 input: 1
-restricted.sh: line 30: command: -p: restricted
+restricted.sh: line 29: command: -p: restricted
 command -p: 1
-restricted.sh: line 31: command: -p: restricted
+restricted.sh: line 30: command: -p: restricted
 command -pv: 1
 f
 command -v: 0
-restricted.sh: line 33: hash: /bin/sh: restricted
+restricted.sh: line 32: hash: /bin/sh: restricted
 hash -p: 1
-restricted.sh: line 34: hash: nosuchcmd: not found
+restricted.sh: line 33: hash: nosuchcmd: not found
 hash -p missing: 1
-restricted.sh: line 35: /bin/sh: restricted
+restricted.sh: line 34: /bin/sh: restricted
 BASH_CMDS: 0
-restricted.sh: line 36: nosuchcmd: not found
+restricted.sh: line 35: nosuchcmd: not found
 BASH_CMDS missing: 0
-restricted.sh: line 37: history: /tmp/h: restricted
+restricted.sh: line 36: history: /tmp/h: restricted
 history: 1
-restricted.sh: line 38: enable: restricted
+restricted.sh: line 37: enable: restricted
 enable: 1
-restricted.sh: line 38: enable: dynamic loading not available
+restricted.sh: line 37: enable: dynamic loading not available
 enable -f: 2
 enable: usage: enable [-a] [-dnps] [-f filename] [name ...]
 enable -d: 2
-restricted.sh: line 39: exec: restricted
+restricted.sh: line 38: exec: restricted
 exec: 1
 exec alone: 0
 [exit 0]
