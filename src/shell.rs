@@ -516,12 +516,9 @@ impl Shell {
         let mut parser = Reader::new(src)
             .starting_at_line(first_line)
             .final_input(true);
-        // Where `parser` started in `src` (it restarts after a line
-        // discarded).
-        let mut base = 0;
         loop {
             if by_lines && !self.opts.interactive && self.edit.history_on {
-                let at = (base + parser.offset()).min(src.len());
+                let at = parser.offset().min(src.len());
                 let line = first_line + src[..at].iter().filter(|&&c| c == b'\n').count();
                 return self.run_script_lines(&src[at..], line);
             }
@@ -540,7 +537,7 @@ impl Shell {
                     // The last command of `-c` may replace the shell.
                     let ending = kind == TextKind::CommandString
                         && !self.is_child
-                        && src[(base + parser.offset()).min(src.len())..]
+                        && src[parser.offset().min(src.len())..]
                             .iter()
                             .all(u8::is_ascii_whitespace);
                     let r = if ending {
@@ -573,32 +570,18 @@ impl Shell {
                     }
                 }
                 Ok(None) => return Ok(self.status),
+                Err(e) if e.discard_line && !e.incomplete => {
+                    // In `name=(...)`: status 1, and on to the next line
+                    // (the end, in POSIX mode).
+                    self.syntax_error_in(&e, &parser);
+                    self.status = 1;
+                    if self.opts.posix && !self.opts.interactive {
+                        return Err(Flow::Exit(1));
+                    }
+                }
                 Err(e) => {
                     self.syntax_error_in(&e, &parser);
-                    // A bad `name=(...)` in a script: the rest of its line
-                    // is dropped (status 1; the end in POSIX mode).
-                    if e.discard_line && kind == TextKind::Script && !self.opts.interactive {
-                        self.status = 1;
-                        if self.opts.posix {
-                            return Err(Flow::Exit(1));
-                        }
-                        let skip = e.line.saturating_sub(first_line) + 1;
-                        let Some(end) = src
-                            .iter()
-                            .enumerate()
-                            .filter(|&(_, &c)| c == b'\n')
-                            .nth(skip - 1)
-                            .map(|(i, _)| i + 1)
-                        else {
-                            return Ok(1);
-                        };
-                        base = end;
-                        parser = Reader::new(&src[end..])
-                            .starting_at_line(e.line + 1)
-                            .final_input(true);
-                        continue;
-                    }
-                    self.status = 2;
+                    self.status = if e.discard_line { 1 } else { 2 };
                     // One in a command substitution ends a non-interactive
                     // shell, as in bash (with its statuses).
                     if e.msg.starts_with("syntax error near unexpected token")
@@ -615,9 +598,9 @@ impl Shell {
                     let ends_shell = kind != TextKind::Nested
                         || (self.opts.posix && !self.specials.interactive_shell);
                     if !ends_shell || self.opts.interactive {
-                        return Ok(2);
+                        return Ok(self.status);
                     }
-                    return Err(Flow::Exit(2));
+                    return Err(Flow::Exit(self.status));
                 }
             }
         }
@@ -708,8 +691,15 @@ impl Shell {
             }
             line.extend_from_slice(format!("line {}: ", e.line).as_bytes());
         }
-        line.extend_from_slice(e.msg.as_bytes());
-        line.push(b'\n');
+        // A message of several lines: each with the prefix.
+        let prefix = line.clone();
+        for (i, part) in e.msg.split('\n').enumerate() {
+            if i > 0 {
+                line.extend_from_slice(&prefix);
+            }
+            line.extend_from_slice(part.as_bytes());
+            line.push(b'\n');
+        }
         let _ = sys::write_all(2, &line);
     }
 
@@ -800,18 +790,19 @@ impl Shell {
                         need_more = true;
                         break start;
                     }
+                    Err(e) if e.discard_line && !e.incomplete => {
+                        self.syntax_error_in(&e, &parser);
+                        self.status = 1;
+                        if self.opts.posix && !self.opts.interactive {
+                            return self.finish(1);
+                        }
+                    }
                     Err(e) => {
                         self.syntax_error_in(&e, &parser);
-                        if e.discard_line {
-                            self.status = 1;
-                            if self.opts.posix && !self.opts.interactive {
-                                return self.finish(1);
-                            }
-                            break buf.len();
-                        }
-                        self.status = 2;
+                        let status = if e.discard_line { 1 } else { 2 };
+                        self.status = status;
                         if !self.opts.interactive {
-                            return self.finish(2);
+                            return self.finish(status);
                         }
                         break buf.len();
                     }

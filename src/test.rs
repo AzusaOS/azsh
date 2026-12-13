@@ -625,10 +625,19 @@ fn regex_text(sh: &mut Shell, w: &Word) -> Result<Vec<u8>, Flow> {
     for part in w {
         match part {
             WordPart::Lit(s) => re.extend_from_slice(s),
+            // As bash, quoted text inside a bracket expression goes in
+            // as is: a backslash is not special there.
+            WordPart::Quoted(s) | WordPart::Escaped(s) if in_bracket(&re) => {
+                re.extend_from_slice(s)
+            }
             WordPart::Quoted(s) | WordPart::Escaped(s) => regex::escape(s, &mut re),
             WordPart::DQuote(_) => {
                 let text = sh.expand_string(&vec![part.clone()])?;
-                regex::escape(&text, &mut re);
+                if in_bracket(&re) {
+                    re.extend_from_slice(&text);
+                } else {
+                    regex::escape(&text, &mut re);
+                }
             }
             _ => {
                 let text = sh.expand_string(&vec![part.clone()])?;
@@ -637,6 +646,44 @@ fn regex_text(sh: &mut Shell, w: &Word) -> Result<Vec<u8>, Flow> {
         }
     }
     Ok(re)
+}
+
+/// Whether the regular expression `re` ends inside a bracket
+/// expression.
+fn in_bracket(re: &[u8]) -> bool {
+    let mut i = 0;
+    let mut inside = false;
+    while i < re.len() {
+        if !inside {
+            match re[i] {
+                b'\\' => i += 2,
+                b'[' => {
+                    inside = true;
+                    i += 1;
+                    if re.get(i) == Some(&b'^') {
+                        i += 1;
+                    }
+                    if re.get(i) == Some(&b']') {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        } else if re[i] == b'['
+            && let Some(&k @ (b':' | b'.' | b'=')) = re.get(i + 1)
+            && let Some(end) = re[i + 2..]
+                .windows(2)
+                .position(|w| w[0] == k && w[1] == b']')
+        {
+            i += 2 + end + 2;
+        } else {
+            if re[i] == b']' {
+                inside = false;
+            }
+            i += 1;
+        }
+    }
+    inside
 }
 
 /// `lhs =~ rhs`: sets the array `BASH_REMATCH` (and [`Shell::rematch`])

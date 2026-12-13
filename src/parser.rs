@@ -23,8 +23,9 @@ pub struct ParseError {
     pub msg: String,
     /// The input ended inside a construct: more input could complete it.
     pub incomplete: bool,
-    /// A bad word in `name=(...)`: a script goes on with its next line
-    /// (bash discards the line read, outside POSIX mode).
+    /// An error inside `name=(...)`: as bash, it gives status 1 and the
+    /// rest of its line is skipped, but reading goes on (outside POSIX
+    /// mode).
     pub discard_line: bool,
     /// 1-based line of the error.
     pub line: usize,
@@ -1116,10 +1117,20 @@ impl<'a> Parser<'a> {
     /// `for (( init; cond; step ))`, after the `((`.
     fn parse_arith_for(&mut self) -> R<Compound> {
         let line = self.line();
+        let start = self.pos;
         let expr = self.parse_word(Mode::Arith)?;
         let mut parts = split_word(expr, b';');
         if parts.len() != 3 {
-            return self.err("syntax error: arithmetic expression required");
+            // Bash's two lines: the error, then the text.
+            let what = if parts.len() < 3 {
+                "arithmetic expression required"
+            } else {
+                "`;' unexpected"
+            };
+            return self.err(format!(
+                "syntax error: {what}\nsyntax error: `(({}'",
+                String::from_utf8_lossy(&self.src[start..self.pos])
+            ));
         }
         let step = parts.pop().unwrap_or_default();
         let cond = parts.pop().unwrap_or_default();
@@ -1499,9 +1510,10 @@ impl<'a> Parser<'a> {
                 let r = self.cond_or(st);
                 if r.is_err() || st.cur != CondTok::Close {
                     let msg = match (&r, &st.cur) {
-                        (Ok(()), CondTok::Eof | CondTok::Other) | (Err(_), _) => {
-                            "expected `)'".to_string()
+                        (Ok(()), CondTok::Eof) => {
+                            "unexpected token `EOF', expected `)'".to_string()
                         }
+                        (Ok(()), CondTok::Other) | (Err(_), _) => "expected `)'".to_string(),
                         (Ok(()), _) => format!("unexpected token `{}', expected `)'", st.cur_text),
                     };
                     if r.as_ref().is_err_and(|e| e.incomplete && !self.final_input) {
@@ -1761,6 +1773,13 @@ impl<'a> Parser<'a> {
 
     /// `name=(...)rest` (or `name+=(`) as one word, for `eval` and `let`.
     fn try_paren_assignment_word(&mut self) -> R<Option<Word>> {
+        self.try_paren_assignment_word_inner().map_err(|mut e| {
+            e.discard_line = true;
+            e
+        })
+    }
+
+    fn try_paren_assignment_word_inner(&mut self) -> R<Option<Word>> {
         let rest = &self.src[self.pos..];
         let n = match rest.first() {
             Some(c) if c.is_ascii_alphabetic() || *c == b'_' => rest
@@ -1809,6 +1828,13 @@ impl<'a> Parser<'a> {
 
     /// The elements of `name=(...)`, after the `(`; consumes the `)`.
     fn parse_array_items(&mut self) -> R<Vec<ArrayItem>> {
+        self.parse_array_items_inner().map_err(|mut e| {
+            e.discard_line = true;
+            e
+        })
+    }
+
+    fn parse_array_items_inner(&mut self) -> R<Vec<ArrayItem>> {
         let mut items = Vec::new();
         let line = self.line();
         loop {
@@ -1835,12 +1861,44 @@ impl<'a> Parser<'a> {
                 self.pos += 1; // `=`
                 key = Some(k);
             }
-            let value = self.parse_word(Mode::Normal)?;
-            if value.is_empty() && key.is_none() {
-                return self.unexpected().map_err(|e| ParseError {
-                    discard_line: true,
-                    ..e
+            // As bash, a `)` in a `[...]` that starts an element is text.
+            let mut head = Vec::new();
+            if key.is_none() && rest.first() == Some(&b'[') {
+                let end = rest.iter().position(|&b| {
+                    matches!(
+                        b,
+                        b']' | b' '
+                            | b'\t'
+                            | b'\n'
+                            | b';'
+                            | b'&'
+                            | b'|'
+                            | b'<'
+                            | b'>'
+                            | b'\''
+                            | b'"'
+                            | b'\\'
+                            | b'$'
+                            | b'`'
+                    )
                 });
+                let paren = rest[..end.unwrap_or(rest.len())].contains(&b')');
+                match end {
+                    None if paren => return self.eof_err("matching `]'"),
+                    Some(i) if paren && rest[i] == b']' => {
+                        head.push(WordPart::Lit(rest[..=i].to_vec()));
+                        self.pos += i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            let mut value = self.parse_word(Mode::Normal)?;
+            if !head.is_empty() {
+                head.append(&mut value);
+                value = head;
+            }
+            if value.is_empty() && key.is_none() {
+                return self.unexpected();
             }
             let value = if key.is_some() {
                 colon_tildes(value)
@@ -3074,6 +3132,21 @@ impl Reader {
                     self.last = self.pos;
                     self.pos = p.pos;
                     self.line_at = (p.pos, p.line());
+                    self.spans.retain(|s| s.end > self.pos);
+                } else if let Err(e) = &r
+                    && e.discard_line
+                    && !(e.incomplete && !self.final_input)
+                {
+                    // As bash, reading goes on after the line.
+                    let at = p.pos.min(self.buf.len());
+                    let next = self.buf[at..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(self.buf.len(), |i| at + i + 1);
+                    p.pos = next;
+                    self.last = self.pos;
+                    self.pos = next;
+                    self.line_at = (next, p.line());
                     self.spans.retain(|s| s.end > self.pos);
                 }
                 return r;

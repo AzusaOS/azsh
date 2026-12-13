@@ -135,6 +135,8 @@ pub(crate) enum Named {
     Print,
     Graph,
     Word,
+    /// `[:ascii:]` (bash's own).
+    Ascii,
     /// An unknown name: matches nothing.
     Invalid,
 }
@@ -155,11 +157,15 @@ impl Named {
             b"print" => Named::Print,
             b"graph" => Named::Graph,
             b"word" => Named::Word,
+            b"ascii" => Named::Ascii,
             _ => Named::Invalid,
         }
     }
 
     pub(crate) fn matches(self, c: u32) -> bool {
+        if self == Named::Ascii {
+            return c < 128;
+        }
         let Some(ch) = as_char(c) else {
             return false;
         };
@@ -177,7 +183,7 @@ impl Named {
             Named::Print => !ch.is_control(),
             Named::Graph => !ch.is_control() && !ch.is_whitespace(),
             Named::Word => ch.is_alphanumeric() || ch == '_',
-            Named::Invalid => false,
+            Named::Invalid | Named::Ascii => false,
         }
     }
 }
@@ -422,9 +428,14 @@ fn range_or_char(pat: &[u8], lo: u32, next: usize, items: &mut Vec<Item>) -> Opt
             && let Some(end) = pat[next + 3..]
                 .windows(2)
                 .position(|w| w[0] == kind && w[1] == b']')
-            && let Some(c) = collating(&pat[next + 3..next + 3 + end], kind)
         {
-            (c, next + 3 + end + 2)
+            let after = next + 3 + end + 2;
+            match collating(&pat[next + 3..next + 3 + end], kind) {
+                Some(c) => (c, after),
+                // As bash: a range to an invalid collating element is
+                // left out, the rest of the bracket still counts.
+                None => return Some(after),
+            }
         } else {
             let (c, n) = decode_at(pat, next + 1);
             (c, next + 1 + n)
