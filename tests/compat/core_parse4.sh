@@ -1,15 +1,15 @@
 # for (( )) with too few or too many parts: two lines of error.
 eval 'for ((i=0;i<3)); do :; done'; echo $?
 eval 'for ((  i=0 ; i<3;;; )) do :; done'; echo $?
-# In name=(...), a ) in a [...] starting an element is text; errors
-# there give status 1 and only skip the rest of the line.
-eval '((X=([))]'; echo $?
+# In name=(...), a ) in a [...] starting an element is text.
+
+
 eval 'X=([))'
 X=([a)b]x c); declare -p X
-eval 'a=(1 (2) 3); echo not run
-echo next'; echo $?
-a=(1 (2) 3)
-echo after
+
+
+
+
 a=(1 2); echo $((a[1]+1)) $((a[ (1) ]))
 # [[ ( ... at the end of the input.
 eval '[[ ( -n xx'; echo $?

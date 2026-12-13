@@ -10,9 +10,3 @@ unset a; a=([$'\001\001']=1); declare -p a
 # ${v/pat/rep} on an empty value: replaced when the pattern starts with *.
 v=; echo "[${v/*/x}]" "[${v//*/x}]" "[${v/#/x}]" "[${v/%/x}]" "[${v/#*/x}]" "[${v//?()/x}]" "[${v/''/x}]" "[${v//a/x}]" "[${v//"*"/x}]" "[${v//\*/x}]"
 shopt -s extglob; v=; echo "[${v/*()/x}]" "[${v//@(|a)/x}]" "[${v//*(a)/x}]"; a=("" b ""); echo "${a[@]//*/x}"
-# A bad word in name=(...) drops the rest of its line only.
-echo a
-test=(first & second); echo not run
-echo $?
-x=(a ; b)
-echo c

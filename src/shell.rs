@@ -570,21 +570,12 @@ impl Shell {
                     }
                 }
                 Ok(None) => return Ok(self.status),
-                Err(e) if e.discard_line && !e.incomplete => {
-                    // In `name=(...)`: status 1, and on to the next line
-                    // (the end, in POSIX mode).
-                    self.syntax_error_in(&e, &parser);
-                    self.status = 1;
-                    if self.opts.posix && !self.opts.interactive {
-                        return Err(Flow::Exit(1));
-                    }
-                }
                 Err(e) => {
                     self.syntax_error_in(&e, &parser);
                     if e.msg == crate::parser::HEREDOC_MAX_MSG {
                         return Err(Flow::Exit(if kind == TextKind::Nested { 1 } else { 2 }));
                     }
-                    self.status = if e.discard_line { 1 } else { 2 };
+                    self.status = 2;
                     // One in a command substitution ends a non-interactive
                     // shell, as in bash (with its statuses).
                     if e.msg.starts_with("syntax error near unexpected token")
@@ -673,7 +664,6 @@ impl Shell {
             self.syntax_error(&ParseError {
                 msg,
                 incomplete: false,
-                discard_line: false,
                 line,
             });
         }
@@ -716,7 +706,6 @@ impl Shell {
             let quoted = ParseError {
                 msg: format!("`{text}'"),
                 incomplete: false,
-                discard_line: false,
                 line: e.line,
             };
             self.syntax_error(&quoted);
@@ -793,19 +782,11 @@ impl Shell {
                         need_more = true;
                         break start;
                     }
-                    Err(e) if e.discard_line && !e.incomplete => {
-                        self.syntax_error_in(&e, &parser);
-                        self.status = 1;
-                        if self.opts.posix && !self.opts.interactive {
-                            return self.finish(1);
-                        }
-                    }
                     Err(e) => {
                         self.syntax_error_in(&e, &parser);
-                        let status = if e.discard_line { 1 } else { 2 };
-                        self.status = status;
+                        self.status = 2;
                         if !self.opts.interactive || e.msg == crate::parser::HEREDOC_MAX_MSG {
-                            return self.finish(status);
+                            return self.finish(2);
                         }
                         break buf.len();
                     }

@@ -23,10 +23,6 @@ pub struct ParseError {
     pub msg: String,
     /// The input ended inside a construct: more input could complete it.
     pub incomplete: bool,
-    /// An error inside `name=(...)`: as bash, it gives status 1 and the
-    /// rest of its line is skipped, but reading goes on (outside POSIX
-    /// mode).
-    pub discard_line: bool,
     /// 1-based line of the error.
     pub line: usize,
 }
@@ -290,7 +286,6 @@ impl<'a> Parser<'a> {
         Err(ParseError {
             msg: msg.into(),
             incomplete: false,
-            discard_line: false,
             line: self.line(),
         })
     }
@@ -320,7 +315,6 @@ impl<'a> Parser<'a> {
         Err(ParseError {
             msg,
             incomplete: true,
-            discard_line: false,
             line,
         })
     }
@@ -1393,7 +1387,6 @@ impl<'a> Parser<'a> {
         Err(ParseError {
             msg: format!("syntax error near `{}'", String::from_utf8_lossy(text)),
             incomplete: false,
-            discard_line: false,
             line: st.cur_line,
         })
     }
@@ -1456,7 +1449,6 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         msg: "unexpected argument to conditional binary operator".into(),
                         incomplete: false,
-                        discard_line: false,
                         line: self.line() + usize::from(!self.src.ends_with(b"\n")),
                     });
                 }
@@ -1801,13 +1793,6 @@ impl<'a> Parser<'a> {
 
     /// `name=(...)rest` (or `name+=(`) as one word, for `eval` and `let`.
     fn try_paren_assignment_word(&mut self) -> R<Option<Word>> {
-        self.try_paren_assignment_word_inner().map_err(|mut e| {
-            e.discard_line = true;
-            e
-        })
-    }
-
-    fn try_paren_assignment_word_inner(&mut self) -> R<Option<Word>> {
         let rest = &self.src[self.pos..];
         let n = match rest.first() {
             Some(c) if c.is_ascii_alphabetic() || *c == b'_' => rest
@@ -1856,13 +1841,6 @@ impl<'a> Parser<'a> {
 
     /// The elements of `name=(...)`, after the `(`; consumes the `)`.
     fn parse_array_items(&mut self) -> R<Vec<ArrayItem>> {
-        self.parse_array_items_inner().map_err(|mut e| {
-            e.discard_line = true;
-            e
-        })
-    }
-
-    fn parse_array_items_inner(&mut self) -> R<Vec<ArrayItem>> {
         let mut items = Vec::new();
         let line = self.line();
         loop {
@@ -2464,7 +2442,6 @@ impl<'a> Parser<'a> {
                                 ParseError {
                                     msg: "unexpected EOF while looking for matching `)'".into(),
                                     incomplete: true,
-                                    discard_line: false,
                                     line,
                                 }
                             } else {
@@ -2720,7 +2697,6 @@ impl<'a> Parser<'a> {
                     let bad = || ParseError {
                         msg: "bad substitution".into(),
                         incomplete: false,
-                        discard_line: false,
                         line: 0,
                     };
                     let w = match self.parse_word(Mode::Index) {
@@ -3250,21 +3226,6 @@ impl Reader {
                     self.pos = p.pos;
                     self.line_at = (p.pos, p.line());
                     self.spans.retain(|s| s.end > self.pos);
-                } else if let Err(e) = &r
-                    && e.discard_line
-                    && !(e.incomplete && !self.final_input)
-                {
-                    // As bash, reading goes on after the line.
-                    let at = p.pos.min(self.buf.len());
-                    let next = self.buf[at..]
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .map_or(self.buf.len(), |i| at + i + 1);
-                    p.pos = next;
-                    self.last = self.pos;
-                    self.pos = next;
-                    self.line_at = (next, p.line());
-                    self.spans.retain(|s| s.end > self.pos);
                 }
                 return r;
             };
@@ -3274,7 +3235,6 @@ impl Reader {
                 return Err(ParseError {
                     msg: "alias expansion loops".into(),
                     incomplete: false,
-                    discard_line: false,
                     line: 1,
                 });
             }
