@@ -605,6 +605,69 @@ mod pty {
             Some(t)
         }
 
+        /// The shell's pid (and session).
+        pub fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
+        /// Waits (up to a minute) for the shell to end.
+        pub fn wait_exit(&mut self) -> bool {
+            let end = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < end {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        }
+
+        /// Waits (up to a minute) until a process named `name` of the
+        /// shell's session runs in the terminal's foreground: keys like
+        /// Ctrl-Z then go to it, not to the line editor.
+        pub fn wait_foreground(&self, name: &str) -> bool {
+            let end = Instant::now() + Duration::from_secs(60);
+            let session = self.pid().to_string();
+            while Instant::now() < end {
+                for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                    let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+                        continue;
+                    };
+                    let Some((head, rest)) = stat.rsplit_once(") ") else {
+                        continue;
+                    };
+                    let comm = head.split_once(" (").map_or("", |(_, c)| c);
+                    // state ppid pgrp session tty_nr tpgid
+                    let f: Vec<&str> = rest.split(' ').collect();
+                    if comm == name && f.len() > 5 && f[3] == session && f[2] == f[5] {
+                        return true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        }
+
+        /// Waits (up to a minute) until the shell itself keeps running
+        /// (a loop of builtins), not reading a line.
+        pub fn wait_busy(&self) -> bool {
+            let end = Instant::now() + Duration::from_secs(60);
+            let path = format!("/proc/{}/stat", self.pid());
+            let mut running = 0;
+            while Instant::now() < end {
+                let st = std::fs::read_to_string(&path).unwrap_or_default();
+                let r = st
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, r)| r.starts_with('R'));
+                running = if r { running + 1 } else { 0 };
+                if running >= 5 {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        }
+
         pub fn send(&mut self, s: &str) {
             use std::io::Write;
             let _ = self.master.write_all(s.as_bytes());
@@ -655,7 +718,12 @@ mod pty {
 
         /// Reads until `pat` shows up in what was not matched yet.
         pub fn expect(&mut self, pat: &str) -> bool {
-            let end = Instant::now() + Duration::from_secs(10);
+            self.expect_for(pat, Duration::from_secs(10))
+        }
+
+        /// [`Term::expect`], giving up after `wait`.
+        pub fn expect_for(&mut self, pat: &str, wait: Duration) -> bool {
+            let end = Instant::now() + wait;
             let mut buf = [0u8; 4096];
             loop {
                 if let Some(i) = self.seen.find(pat) {
@@ -693,48 +761,47 @@ fn job_control_stop_bg_fg() {
         eprintln!("no pseudo-terminal: skipped");
         return;
     };
-    t.send("sleep 5\n");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    t.send("sleep 50\n");
+    assert!(t.wait_foreground("sleep"), "{}", t.seen);
     t.send("\x1a");
     assert!(
-        t.expect("[1]+  Stopped                    sleep 5\n"),
+        t.expect("[1]+  Stopped                    sleep 50\n"),
         "{}",
         t.seen
     );
     t.send("jobs\n");
     assert!(
-        t.expect("[1]+  Stopped                    sleep 5\n"),
+        t.expect("[1]+  Stopped                    sleep 50\n"),
         "{}",
         t.seen
     );
     t.send("bg\n");
-    assert!(t.expect("[1]+ sleep 5 &\n"), "{}", t.seen);
+    assert!(t.expect("[1]+ sleep 50 &\n"), "{}", t.seen);
     t.send("jobs\n");
     assert!(
-        t.expect("[1]+  Running                    sleep 5 &\n"),
+        t.expect("[1]+  Running                    sleep 50 &\n"),
         "{}",
         t.seen
     );
     t.send("fg\n");
-    assert!(t.expect("sleep 5\n"), "{}", t.seen);
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(t.expect("sleep 50\n"), "{}", t.seen);
+    assert!(t.wait_foreground("sleep"), "{}", t.seen);
     t.send("\x03");
     t.send("echo st=$?\n");
     assert!(t.expect("st=130\n"), "{}", t.seen);
     // A stopped pipeline, killed.
-    t.send("sleep 5 | cat\n");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    t.send("sleep 50 | cat\n");
+    assert!(t.wait_foreground("cat"), "{}", t.seen);
+    assert!(t.wait_foreground("sleep"), "{}", t.seen);
     t.send("\x1a");
     assert!(
-        t.expect("[1]+  Stopped                    sleep 5 | cat\n"),
+        t.expect("[1]+  Stopped                    sleep 50 | cat\n"),
         "{}",
         t.seen
     );
     t.send("kill %1\n");
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    t.send("echo x\n");
     assert!(
-        t.expect("Terminated                 sleep 5 | cat\n"),
+        prompt_until(&mut t, &["Terminated                 sleep 50 | cat\n"]),
         "{}",
         t.seen
     );
@@ -749,30 +816,30 @@ fn job_control_interrupt_and_exit() {
     };
     // Ctrl-C ends a loop of builtins, and a loop whose command dies of it.
     t.send("while :; do :; done\n");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(t.wait_busy(), "{}", t.seen);
     t.send("\x03");
     t.send("echo st=$?\n");
     assert!(t.expect("st=130\n"), "{}", t.seen);
-    t.send("for i in 1 2 3; do sleep 5; echo i=$i; done\n");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    t.send("for i in 1 2 3; do sleep 50; echo i=$i; done\n");
+    assert!(t.wait_foreground("sleep"), "{}", t.seen);
     t.send("\x03");
     t.send("echo done=$?\n");
     assert!(t.expect("done=130\n"), "{}", t.seen);
     assert!(!t.seen.contains("i=1"), "{}", t.seen);
     // A subshell stops and continues as one job.
-    t.send("(sleep 0.5; echo sub-done)\n");
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    t.send("(sleep 2; echo sub-done)\n");
+    assert!(t.wait_foreground("sleep"), "{}", t.seen);
     t.send("\x1a");
     assert!(
-        t.expect("Stopped                    ( sleep 0.5; echo sub-done )\n"),
+        t.expect("Stopped                    ( sleep 2; echo sub-done )\n"),
         "{}",
         t.seen
     );
     t.send("fg\n");
     assert!(t.expect("sub-done\n"), "{}", t.seen);
     // The first exit with a stopped job only warns.
-    t.send("sleep 5\n");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    t.send("sleep 50\n");
+    assert!(t.wait_foreground("sleep"), "{}", t.seen);
     t.send("\x1a");
     assert!(t.expect("Stopped"), "{}", t.seen);
     t.send("exit\n");
@@ -788,6 +855,44 @@ fn line(t: &mut pty::Term, line: &str) {
     std::thread::sleep(std::time::Duration::from_millis(250));
 }
 
+/// Runs `cmd` again until its output holds `want` (the jobs it lists
+/// reach a state, which takes the time the machine takes), for up to a
+/// minute. Each run's output ends with a mark the typed line does not
+/// echo, so no stale output is taken for the new one.
+fn settle(t: &mut pty::Term, cmd: &str, want: &str) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for n in 0.. {
+        t.send(&format!("{cmd}; echo __set''tled{n}__\n"));
+        let Some(block) = t.read_until(&format!("__settled{n}__\n")) else {
+            return false;
+        };
+        if block.contains(want) {
+            return true;
+        }
+        if std::time::Instant::now() > end {
+            eprintln!("last output: {block}");
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    false
+}
+
+/// Sends empty lines (a prompt each, where the shell reports jobs) until
+/// every line of `want` shows up, in any order, for up to a minute.
+fn prompt_until(t: &mut pty::Term, want: &[&str]) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < end {
+        // Nothing matches: this only reads into `seen` for a while.
+        t.expect_for("\u{0}", std::time::Duration::from_secs(1));
+        if want.iter().all(|w| t.seen.contains(w)) {
+            return true;
+        }
+        t.send("\n");
+    }
+    false
+}
+
 #[test]
 fn job_control_current_and_previous() {
     let Some(mut t) = pty::Term::start() else {
@@ -796,21 +901,24 @@ fn job_control_current_and_previous() {
     };
     // As bash: a job that stops becomes current; one continued with bg
     // gives way to a stopped one; new background jobs do not displace a
-    // stopped current job.
+    // stopped current job. Each state is waited for: a stop or an end
+    // is seen only once the shell collects it.
     line(&mut t, "sleep 50 & sleep 50 & sleep 50 &");
     line(&mut t, "kill -STOP %1");
-    // The stop is reported before a prompt only if it arrived before
-    // the shell drew one, which is a race (in bash too): ask for it.
-    line(&mut t, "jobs %1");
     assert!(
-        t.expect("[1]+  Stopped                    sleep 50\n"),
+        settle(
+            &mut t,
+            "jobs %1",
+            "[1]+  Stopped                    sleep 50\n"
+        ),
         "{}",
         t.seen
     );
     line(&mut t, "kill -STOP %2");
-    line(&mut t, "jobs");
     assert!(
-        t.expect(
+        settle(
+            &mut t,
+            "jobs",
             "[1]-  Stopped                    sleep 50\n[2]+  Stopped                    sleep 50\n\
              [3]   Running                    sleep 50 &\n"
         ),
@@ -819,9 +927,10 @@ fn job_control_current_and_previous() {
     );
     line(&mut t, "bg %1");
     assert!(t.expect("[1]- sleep 50 &\n"), "{}", t.seen);
-    line(&mut t, "jobs");
     assert!(
-        t.expect(
+        settle(
+            &mut t,
+            "jobs",
             "[1]   Running                    sleep 50 &\n[2]+  Stopped                    sleep 50\n\
              [3]-  Running                    sleep 50 &\n"
         ),
@@ -829,25 +938,23 @@ fn job_control_current_and_previous() {
         t.seen
     );
     line(&mut t, "sleep 0.1 &");
-    line(&mut t, "jobs %+ %-");
     assert!(
-        t.expect(
+        settle(
+            &mut t,
+            "jobs %+ %-",
             "[2]+  Stopped                    sleep 50\n[4]-  Done                       sleep 0.1\n"
         ),
         "{}",
         t.seen
     );
-    // Reported done all at once, with their marks.
+    // Reported done with their marks (at the prompts after they die).
     line(&mut t, "kill -9 %1 %2 %3");
-    line(&mut t, "echo x");
-    assert!(
-        t.expect(
-            "[1]   Killed                     sleep 50\n[2]+  Killed                     sleep 50\n\
-             [3]-  Killed                     sleep 50\n"
-        ),
-        "{}",
-        t.seen
-    );
+    let killed = [
+        "[1]   Killed                     sleep 50\n",
+        "[2]+  Killed                     sleep 50\n",
+        "[3]-  Killed                     sleep 50\n",
+    ];
+    assert!(prompt_until(&mut t, &killed), "{}", t.seen);
     t.send("exit\n");
 }
 
@@ -858,29 +965,31 @@ fn job_control_working_directory() {
         return;
     };
     line(&mut t, "cd /dev");
-    line(&mut t, "sleep 1 | sleep 1 &");
+    line(&mut t, "sleep 3 | sleep 3 &");
     line(&mut t, "cd /");
     line(&mut t, "jobs");
     assert!(
-        t.expect("[1]+  Running                    sleep 1 | sleep 1 &  (wd: /dev)\n"),
+        t.expect("[1]+  Running                    sleep 3 | sleep 3 &  (wd: /dev)\n"),
         "{}",
         t.seen
     );
     line(&mut t, "jobs -l");
-    assert!(t.expect("| sleep 1 &  (wd: /dev)\n"), "{}", t.seen);
-    std::thread::sleep(std::time::Duration::from_millis(900));
-    line(&mut t, "echo x");
+    assert!(t.expect("| sleep 3 &  (wd: /dev)\n"), "{}", t.seen);
     assert!(
-        t.expect("[1]+  Done                       sleep 1 | sleep 1  (wd: /dev)\n(wd now: /)\n"),
+        prompt_until(
+            &mut t,
+            &["[1]+  Done                       sleep 3 | sleep 3  (wd: /dev)\n(wd now: /)\n"]
+        ),
         "{}",
         t.seen
     );
-    line(&mut t, "cd /dev; sleep 5");
+    t.send("cd /dev; sleep 50\n");
+    assert!(t.wait_foreground("sleep"), "{}", t.seen);
     t.send("\x1a");
     assert!(t.expect("Stopped"), "{}", t.seen);
     line(&mut t, "cd /");
     line(&mut t, "fg");
-    assert!(t.expect("sleep 5\t(wd: /dev)\n"), "{}", t.seen);
+    assert!(t.expect("sleep 50\t(wd: /dev)\n"), "{}", t.seen);
     t.send("\x03");
     t.send("exit\n");
 }
@@ -893,7 +1002,7 @@ fn job_control_notify() {
     };
     // set -b: reported while a foreground command runs.
     line(&mut t, "set -b");
-    t.send("sleep 0.2 & sleep 1; echo fg-done\n");
+    t.send("sleep 0.2 & sleep 5; echo fg-done\n");
     assert!(
         t.expect("[1]+  Done                       sleep 0.2\nfg-done\n"),
         "{}",
@@ -932,11 +1041,16 @@ fn huponexit_and_disown() {
     assert_eq!(pids.len(), 3, "{shown:?} {}", t.seen);
     let (a, b, c) = (pids[0], pids[1], pids[2]);
     line(&mut t, "exit");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(t.wait_exit(), "{}", t.seen);
     let alive = |p: u32| {
         std::fs::read_to_string(format!("/proc/{p}/stat"))
             .is_ok_and(|s| s.rsplit(") ").next().is_some_and(|r| !r.starts_with('Z')))
     };
+    // The hung-up job takes its time to die on a busy machine.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while alive(b) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let states = (alive(a), alive(b), alive(c));
     for p in [a, b, c] {
         if alive(p) {
@@ -954,7 +1068,7 @@ fn kill_stopped_job() {
         return;
     };
     t.send("sleep 50\n");
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(t.wait_foreground("sleep"), "{}", t.seen);
     t.send("\x1a");
     assert!(t.expect("Stopped"), "{}", t.seen);
     // As bash: a stopped job signalled is shown again once the command
@@ -966,16 +1080,23 @@ fn kill_stopped_job() {
         t.seen
     );
     // Continued, it is a background job.
-    line(&mut t, "kill -CONT %1; jobs");
+    line(&mut t, "kill -CONT %1");
     assert!(
-        t.expect("[1]+  Running                    sleep 50 &\n"),
+        settle(
+            &mut t,
+            "jobs",
+            "[1]+  Running                    sleep 50 &\n"
+        ),
         "{}",
         t.seen
     );
     line(&mut t, "kill -STOP %1");
-    line(&mut t, "jobs %1");
     assert!(
-        t.expect("[1]+  Stopped                    sleep 50\n"),
+        settle(
+            &mut t,
+            "jobs %1",
+            "[1]+  Stopped                    sleep 50\n"
+        ),
         "{}",
         t.seen
     );
@@ -1073,5 +1194,27 @@ fn dash_flags_and_pipestatus() {
             "false|false; [[ 1 == 2 ]]; echo ${PIPESTATUS[@]}; false|false; ((0)); echo ${PIPESTATUS[@]}; false|false; for i in 1; do :; done; echo ${PIPESTATUS[@]}"
         ),
         "1\n1\n0\n"
+    );
+}
+
+/// A script without `#!` runs as a fresh shell, as in bash: default
+/// options, no aliases, only exported variables and functions, no traps
+/// but ignored ones, its own `$$`.
+#[test]
+fn script_without_shebang_is_a_fresh_shell() {
+    let script = r#"d=$(mktemp -d)
+printf '%s\n' 'shopt -p extglob nullglob' alias 'echo $- $#' \
+  'f 2>/dev/null || echo nofunc' g 'echo "v=$v w=$w"' trap \
+  'kill -USR1 $$; echo alive' > "$d/s"
+chmod +x "$d/s"
+shopt -s extglob nullglob; alias a=b; f() { :; }; g() { echo exported g; }
+export -f g; v=1; export w=2; set -u -o posix
+trap 'echo exit' EXIT; trap '' INT; trap 'echo usr' USR1
+"$d/s" a b 2>/dev/null; echo "status $?"
+rm -r "$d""#;
+    assert_eq!(
+        out(script),
+        "shopt -u extglob\nshopt -u nullglob\nhB 2\nnofunc\nexported g\nv= w=2\n\
+         trap -- '' SIGINT\nstatus 138\nexit\n"
     );
 }
