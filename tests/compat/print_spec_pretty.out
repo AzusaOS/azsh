@@ -190,6 +190,32 @@ A
  b c)
 
 [0]
+{ cat <<A
+1
+A
+ }; b; c
+if :; then
+    cat <<A
+1
+A
+
+fi b; c
+while cat <<A
+1
+A
+do
+    x;
+done; y; z
+case x in 
+    a)
+        cat <<A
+1
+A
+
+    ;;
+esac b; c
+
+[0]
 in.sh: line 1: syntax error near unexpected token `newline'
 in.sh: line 1: `a ('
 [1]

@@ -91,6 +91,18 @@ echo $(cat <<A; b; c
 1
 A
 )'
+pp '{ cat <<A; }; b; c
+1
+A
+if :; then cat <<A; fi; b; c
+1
+A
+while cat <<A; do x; done; y; z
+1
+A
+case x in a) cat <<A;; esac; b; c
+1
+A'
 pp 'a ('
 pp 'echo $x
 exit 3
