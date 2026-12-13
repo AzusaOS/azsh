@@ -93,35 +93,6 @@ pub(super) fn bre_to_ere(p: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A Perl pattern (`-P`) as an extended one, as far as they agree:
-/// `\d`, `\D` and `(?:` are rewritten, the rest is taken as it is.
-fn perl_to_ere(p: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(p.len());
-    let mut i = 0;
-    while i < p.len() {
-        if p[i] == b'\\' && i + 1 < p.len() {
-            match p[i + 1] {
-                b'd' => out.extend_from_slice(b"[0-9]"),
-                b'D' => out.extend_from_slice(b"[^0-9]"),
-                c => {
-                    out.push(b'\\');
-                    out.push(c);
-                }
-            }
-            i += 2;
-            continue;
-        }
-        if p[i..].starts_with(b"(?:") {
-            out.push(b'(');
-            i += 3;
-            continue;
-        }
-        out.push(p[i]);
-        i += 1;
-    }
-    out
-}
-
 /// How binary files are handled.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binary {
@@ -1021,6 +992,37 @@ pub fn grep(argv: &[Vec<u8>]) -> i32 {
     }
     let mut res = Vec::new();
     for p in &patterns {
+        if mode == b'P' {
+            if let Err(e) = Regex::new_perl(p, icase) {
+                err("grep", e);
+                return 2;
+            }
+            // As GNU grep: -x and -w become part of the pattern.
+            let mut q = Vec::new();
+            q.extend_from_slice(if whole_line {
+                b"^(?:"
+            } else if word {
+                b"(?<!\\w)(?:"
+            } else {
+                b"(?:"
+            });
+            q.extend_from_slice(p);
+            q.extend_from_slice(if whole_line {
+                b")$"
+            } else if word {
+                b")(?!\\w)"
+            } else {
+                b")"
+            });
+            match Regex::new_perl(&q, icase) {
+                Ok(r) => res.push(r),
+                Err(e) => {
+                    err("grep", e);
+                    return 2;
+                }
+            }
+            continue;
+        }
         let ere = match mode {
             b'F' => {
                 let mut e = Vec::new();
@@ -1028,7 +1030,6 @@ pub fn grep(argv: &[Vec<u8>]) -> i32 {
                 e
             }
             b'E' => p.clone(),
-            b'P' => perl_to_ere(p),
             _ => bre_to_ere(p),
         };
         match Regex::new(&ere, icase) {
@@ -1042,8 +1043,8 @@ pub fn grep(argv: &[Vec<u8>]) -> i32 {
     let m = Matcher {
         none: patterns.is_empty(),
         res,
-        word,
-        line: whole_line,
+        word: word && mode != b'P',
+        line: whole_line && mode != b'P',
     };
     if ops.is_empty() {
         if o.recursive {
