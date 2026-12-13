@@ -1,0 +1,352 @@
+f1 () 
+{ 
+    echo a;
+    echo b
+}
+f2 () 
+{ 
+    if a; then
+        b;
+    else
+        if c; then
+            d;
+        else
+            e;
+        fi;
+    fi;
+    if a;
+    b;
+    c; then
+        :;
+    fi
+}
+f3 () 
+{ 
+    while a; do
+        b;
+    done;
+    until c; do
+        d;
+        e;
+    done;
+    while a & b; do
+        :;
+    done
+}
+f4 () 
+{ 
+    for x in a b c;
+    do
+        echo $x;
+    done;
+    for y in "$@";
+    do
+        :;
+    done;
+    for z in ;
+    do
+        :;
+    done
+}
+f5 () 
+{ 
+    for ((i=0; i<3; i++))
+    do
+        :;
+    done;
+    for ((1; 1; 1))
+    do
+        break;
+    done;
+    for ((1; 1; i++ ))
+    do
+        :;
+    done;
+    for ((i = 0 ; i<2 ; i ++ ))
+    do
+        :;
+    done
+}
+f6 () 
+{ 
+    select s in a b;
+    do
+        break;
+    done;
+    select t in "$@";
+    do
+        :;
+    done
+}
+f7 () 
+{ 
+    case $x in 
+        a)
+            echo a
+        ;;
+        b | c)
+            echo b;
+            echo c
+        ;&
+        d)
+
+        ;;&
+        *)
+
+        ;;
+    esac;
+    case y in 
+    esac
+}
+f8 () 
+{ 
+    case x in 
+        a)
+            case y in 
+                b)
+                    c
+                ;;
+            esac
+        ;;
+    esac;
+    case "$x" in 
+        "a b" | 'c' | d\ e)
+
+        ;;
+        *\)*)
+            x
+        ;;
+    esac
+}
+f9 () 
+{ 
+    ( a;
+    b );
+    { 
+        c
+    };
+    ( if a; then
+        b;
+    fi;
+    c );
+    ( e ) & ( f;
+    g ) | h
+}
+f10 () 
+{ 
+    (( x = 1 + 2 ));
+    ((y++));
+    (( a
++ b ))
+}
+f11 () 
+{ 
+    a | b 2>&1 | c;
+    ! d | e;
+    time f;
+    time -p g | h;
+    time ;
+    time ! i;
+    time ! j;
+    time -p 
+}
+f12 () 
+{ 
+    a & b;
+    c && d || e;
+    f & g;
+    h && i
+}
+f13 () 
+{ 
+    while a; do
+        b &
+    done;
+    if a & then
+        b &
+    fi;
+    { 
+        c &
+    }
+}
+f14 () 
+{ 
+    if { 
+        a;
+        b
+    }; then
+        :;
+    fi;
+    if ( a ); then
+        :;
+    fi;
+    if if a; then
+        b;
+    fi; then
+        c;
+    fi
+}
+f15 () 
+{ 
+    function inner () 
+    { 
+        echo in
+    };
+    function inner2 () 
+    { 
+        :
+    };
+    function inner3 () 
+    { 
+        ( : )
+    }
+}
+f16 () 
+{ 
+    coproc cat;
+    coproc NAME { 
+        cat
+    };
+    coproc W ( a );
+    coproc COPROC while :; do
+        :;
+    done;
+    coproc C { 
+        a
+    } > x 2>&1
+}
+f17 () 
+{ 
+    ( :;
+    x )
+}
+f18 () 
+{ 
+    [[ -n a ]]
+}
+f19 () 
+{ 
+    (( 1 ))
+}
+f20 () 
+{ 
+    if a; then
+        b;
+    fi > /dev/null 2>&1
+}
+f21 () 
+{ 
+    :
+} 3> x
+f22 () 
+{ 
+    ( : ) > x
+}
+f23 () 
+{ 
+    x
+}
+f24 () 
+{ 
+    a
+}
+f25 () 
+{ 
+    a
+}
+== type
+f1 is a function
+f1 () 
+{ 
+    echo a;
+    echo b
+}
+f17 is a function
+f17 () 
+{ 
+    ( :;
+    x )
+}
+== typeset
+f21 () 
+{ 
+    :
+} 3> x
+== posix
+p () 
+{ 
+    a;
+    function g () 
+    { 
+        b
+    };
+    function h () 
+    { 
+        c
+    };
+    time -p ! a | b;
+    time -p a;
+    time -p 
+}
+f15 () 
+{ 
+    function inner () 
+    { 
+        echo in
+    };
+    function inner2 () 
+    { 
+        :
+    };
+    function inner3 () 
+    { 
+        ( : )
+    }
+}
+p () 
+{ 
+    a;
+    g () 
+    { 
+        b
+    };
+    h () 
+    { 
+        c
+    };
+    time -p ! a | b;
+    time -p a;
+    time -p 
+}
+f15 () 
+{ 
+    inner () 
+    { 
+        echo in
+    };
+    inner2 () 
+    { 
+        :
+    };
+    inner3 () 
+    { 
+        ( : )
+    }
+}
+p is a function
+p () 
+{ 
+    a;
+    g () 
+    { 
+        b
+    };
+    h () 
+    { 
+        c
+    };
+    time -p ! a | b;
+    time -p a;
+    time -p 
+}
+[exit 0]

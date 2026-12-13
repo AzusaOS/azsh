@@ -1,0 +1,44 @@
+[1]   Running                    coproc G { read -t 10 -r x; } &
+[2]   Running                    R 'a	b' "q  $x" 'z' > /dev/null 2>&1 <<< "x  y" &
+[3]   Running                    x=1 R &
+[4]   Running                    a=(1 2) R 3>&- &
+[5]   Running                    R | R 2> /dev/null 2>&1 | R &
+[6]   Running                    R | R &
+[7]   Running                    R &
+[8]   Running                    ! { R; } &
+[9]   Running                    ! R && R &
+[10]   Running                    R && R || R &
+[11]   Running                    R 2>&1 | { R; R; } > /dev/null &
+[12]   Running                    time R | R &
+[13]   Running                    time -p R 2> /dev/null &
+[14]   Running                    ( R; R ) &
+[15]   Running                    { R; R; } &
+[16]   Running                    while R; do
+    R; R;
+done &
+[17]   Running                    if R; then
+    R;
+fi | R &
+[18]   Running                    for i in 1;
+do
+    R | R;
+done | R &
+[19]   Running                    case x in 
+    x)
+        R
+    ;;
+esac &
+[20]   Running                    [[ -n x ]] && R &
+[21]   Running                    (( 1 )) && R &
+[22]   Running                    R $(echo x) "$(R; R)" &
+[23]   Running                    R <<E
+body
+E
+ &
+[24]-  Running                    function f () 
+{ 
+    R
+} &
+[25]+  Running                    coproc R &
+done
+[exit 0]

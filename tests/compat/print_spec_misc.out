@@ -1,0 +1,35 @@
+sh: line 1: PID Killed                     ( kill -9 $BASHPID )
+sh: line 2: PID Killed                     ( kill -9 $BASHPID; echo "x" ) > /dev/null
+sh: line 3: PID Killed                     if :; then
+    kill -9 $BASHPID;
+fi
+PID | { kill -9 $BASHPID; }
+print_spec_misc.sh: line 13: $a: ambiguous redirect
+print_spec_misc.sh: line 14: $a: ambiguous redirect
+print_spec_misc.sh: line 15: "${a}"x$a: ambiguous redirect
+print_spec_misc.sh: line 16: $b: Bad file descriptor
+== xtrace
++ for i in a "b  c" $x
++ :
++ for i in a "b  c" $x
++ :
++ for i in a "b  c" $x
++ :
++ (( i=0 ))
++ (( i<1  ))
++ :
++ (( i++ ))
++ (( i<1  ))
++ case $x in
++ :
++ select s in a $x
+1) a
+2) 1
+#? + break
++ [[ 1 == 1 ]]
++ [[ -n 1 ]]
++ ((  x  + 1  ))
++ y=(1 $x)
++ z[1]=2
++ set +x
+[exit 0]

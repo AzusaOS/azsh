@@ -1,0 +1,96 @@
+7 [echo "a  b" 'c	d' > /dev/null 2>&1]
+8 [x=1 y=(1 2)]
+9 [for i in a "b  c" $x]
+9 [:]
+9 [for i in a "b  c" $x]
+9 [:]
+9 [for i in a "b  c" $x]
+9 [:]
+10 [for i in "$@"]
+10 [:]
+10 [for i in "$@"]
+10 [:]
+12 [((i=0))]
+12 [((i<1 ))]
+12 [:]
+12 [((i++))]
+12 [((i<1 ))]
+13 [((1))]
+13 [((1))]
+13 [break]
+14 [((i = 0 ))]
+14 [((i < 1 ))]
+14 [:]
+14 [((i ++ ))]
+14 [((i < 1 ))]
+15 [case $x in ]
+15 [:]
+16 [case "a"'b' in ]
+17 [select s in a]
+1) a
+#? 17 [break]
+18 [[[ $x == 1 ]]]
+18 [(( x  + 1 ))]
+19 [false]
+20 [:]
+22 [:]
+22 [true]
+23 [:]
+24 [:]
+25 [true]
+25 [false]
+25 [:]
+27 [true 2>&1]
+27 [: 2>&1]
+27 [:]
+28 [f]
+x
+29 [: <<E
+body
+E
+]
+32 [: <<< "$x" 1>&2 3<&0 {v}>&2]
+33 [x=$(a; b) y=`c  d` 2> /dev/null]
+print_spec_debug.sh: line 33: a: command not found
+print_spec_debug.sh: line 33: b: command not found
+print_spec_debug.sh: line 33: c: command not found
+34 [echo '
+' > /dev/null]
+35 [[ -n x ]]
+36 [eval 'echo  e']
+36 [echo e]
+e
+37 [set -T]
+38 [:]
+38 [true]
+39 [f]
+5 [f]
+5 [:]
+5 [echo "x"]
+x
+40 [trap - DEBUG]
+== ERR
+print_spec_debug.sh: line 43: /nonexistent: No such file or directory
+err [( : ) < /nonexistent 2> /dev/null]
+err [( a=1; false )]
+print_spec_debug.sh: line 45: /nonexistent: No such file or directory
+err [( a=1; false )]
+err [( ( exit 4 ) )]
+err [( if :; then
+    :;
+fi; false )]
+err [( function k () 
+{ 
+    :
+}; while false; do
+    :;
+done; case a in 
+    b)
+
+    ;;
+esac; false )]
+err [x=$(exit 6)]
+err [x=$( ( if :; then
+    :;
+fi; false ))]
+[exit 1]

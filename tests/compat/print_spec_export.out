@@ -1,0 +1,58 @@
+BASH_FUNC_f%%=() {  a;
+ if b; then
+ c;
+ fi;
+ { 
+ d
+ };
+ ( e;
+ f );
+ cat <<E
+x
+E
+
+ echo $(g; h
+i) &
+}
+BASH_FUNC_g%%=() {  ( y )
+}
+BASH_FUNC_h%%=() {  if a; then
+ b;
+ fi > /dev/null
+}
+BASH_FUNC_k%%=() {  :
+} 2> /dev/null
+BASH_FUNC_m%%=() {  case a in 
+ x)
+ if b; then
+ c;
+ fi
+ ;;
+ esac;
+ echo $(if a; then
+    b;
+fi) $(function g () 
+{ 
+    x
+});
+ for ((1; 1; 1))
+ do
+ :;
+ done;
+ cat <<-E |
+y
+E
+  x
+ z
+}
+BASH_FUNC_n%%=() {  function n2 () 
+ { 
+ :
+ }
+}
+BASH_FUNC_n%%=() {  n2 () 
+ { 
+ :
+ }
+}
+[exit 0]

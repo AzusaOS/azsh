@@ -1,0 +1,201 @@
+a; b
+c
+{ d; e; }
+{ f; g; }
+if x; then
+    y;
+fi
+( h; i )
+j & k
+f () 
+{ 
+    x
+}
+
+for i in 1;
+do
+    :;
+done; echo $({ a
+b; })
+l &
+
+[0]
+if a; then
+    b; c;
+else
+    if d; then
+        e;
+    else
+        f; g;
+    fi;
+fi
+if a; then
+    { b; c; }; ( d; e );
+fi
+case x in 
+    a)
+        b; c
+    ;;
+    d)
+
+    ;;
+esac
+for ((i=0; i<1; i++))
+do
+    a; b;
+done
+select x in a;
+do
+    b;
+done
+until a; do
+    if b; then
+        c;
+    fi; d;
+done
+{ if a; then
+    b;
+fi; c; }
+( while a; do
+    b;
+done )
+a | while b; do
+    c;
+done | d
+coproc COPROC { a; b; }
+time { a; }
+[[ -n a ]] && (( b ))
+f () 
+{ 
+    a
+} > x
+g () 
+{ 
+    a
+}
+a=(1 2) b=3
+
+[0]
+while a; do
+    b; c;
+done
+while a; do
+    b; c; d; e;
+done
+echo $(while a; do
+    b; c;
+done)
+echo $(while a; do
+    b
+c; d
+e;
+done)
+echo "$(a; b
+c; d
+e)"
+
+[0]
+a
+
+b
+
+c
+
+d
+if x; then
+    z;
+fi
+
+[0]
+
+[0]
+
+[0]
+a
+
+[0]
+f () 
+{ 
+    g () 
+    { 
+        :
+    }
+}
+echo $(function h () 
+{ 
+    :
+})
+{ i () 
+{ 
+    :
+}; }
+j () 
+{ 
+    ( k () 
+    { 
+        :
+    } )
+}
+
+[0]
+f () 
+{ 
+    g () 
+    { 
+        :
+    }
+}
+
+[0]
+cat <<A
+1
+A
+ b c
+{ cat <<A
+1
+A
+ b c; }; d
+if cat <<A
+1
+A
+    then
+    b; c;
+fi
+while :; do
+    cat <<A
+1
+A
+ b c;
+done
+( cat <<A
+1
+A
+ ); x
+cat <<A && 
+1
+A
+ b c
+cat <<A |
+1
+A
+  b
+cat <<A &
+1
+A
+ 
+x
+echo $(cat <<A
+1
+A
+ b c)
+
+[0]
+in.sh: line 1: syntax error near unexpected token `newline'
+in.sh: line 1: `a ('
+[1]
+echo $x
+exit 3
+b
+
+[0]
+[exit 0]

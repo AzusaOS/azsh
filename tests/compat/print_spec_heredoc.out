@@ -1,0 +1,569 @@
+a1 () 
+{ 
+    if cat <<A
+1
+A
+
+    b
+    c; then
+        :;
+    fi;
+    d;
+    e
+}
+a2 () 
+{ 
+    { 
+        cat <<A
+1
+A
+
+        b
+    };
+    c;
+    d
+}
+a3 () 
+{ 
+    ( cat <<A
+1
+A
+
+    b );
+    c;
+    d
+}
+a4 () 
+{ 
+    if :; then
+        cat <<A
+1
+A
+
+    else
+        x
+        y;
+    fi;
+    c;
+    d
+}
+a5 () 
+{ 
+    if :; then
+        cat <<A
+1
+A
+
+    else
+        if x;    then
+            y;
+            z;
+        fi;
+    fi;
+    c;
+    d
+}
+a6 () 
+{ 
+    until :; do
+        cat <<A
+1
+A
+
+    done
+    c;
+    d
+}
+a7 () 
+{ 
+    cat <<A && 
+1
+A
+ { 
+        x
+        y
+    };
+    c;
+    d
+}
+a8 () 
+{ 
+    cat <<A |
+1
+A
+  while x;    do
+        y;
+        z;
+    done;
+    c;
+    d
+}
+b1 () 
+{ 
+    case x in 
+        a)
+            cat <<A
+1
+A
+
+            b
+            c
+        ;;
+        d)
+            e;
+            f
+        ;;
+    esac;
+    g;
+    h
+}
+b2 () 
+{ 
+    cat <<A
+1
+A
+
+    x && y
+    z;
+    w
+}
+b3 () 
+{ 
+    cat <<A
+1
+A
+
+    x | y
+    z;
+    w
+}
+b4 () 
+{ 
+    cat <<A
+1
+A
+
+    x & y
+    z;
+    w
+}
+b5 () 
+{ 
+    cat <<A
+1
+A
+
+    for i in 1;
+    do
+        y;
+    done
+    z;
+    w
+}
+b6 () 
+{ 
+    cat <<A
+1
+A
+
+    case a in 
+        b)
+
+        ;;
+    esac
+    z;
+    w
+}
+e1 () 
+{ 
+    { 
+        cat <<A
+1
+A
+
+    };
+    b;
+    c;
+    d
+}
+e2 () 
+{ 
+    case x in 
+        a)
+            cat <<A
+1
+A
+
+        ;;
+    esac
+    b;
+    c;
+    d
+}
+e3 () 
+{ 
+    if cat <<A
+1
+A
+    then
+        :;
+    fi;
+    b;
+    c;
+    d
+}
+e5 () 
+{ 
+    if :; then
+        cat <<A
+1
+A
+
+    fi
+    b;
+    c;
+    d
+}
+e6 () 
+{ 
+    while :; do
+        cat <<A
+1
+A
+
+        x;
+    done
+    b;
+    c;
+    d
+}
+e7 () 
+{ 
+    ( cat <<A
+1
+A
+ );
+    b;
+    c;
+    d
+}
+e8 () 
+{ 
+    x=$(cat <<A
+1
+A
+);
+    b;
+    c;
+    d
+}
+e9 () 
+{ 
+    cat <<A
+1
+A
+
+    cat <<B
+2
+B
+
+    b
+    c;
+    d
+}
+h1 () 
+{ 
+    cat <<A
+1
+A
+
+    a
+    b;
+    c
+}
+h2 () 
+{ 
+    cat <<A
+1
+A
+
+    a
+    b;
+    c
+}
+h3 () 
+{ 
+    cat <<A && 
+1
+A
+ a
+    b
+}
+h4 () 
+{ 
+    a;
+    cat <<A
+1
+A
+
+    b
+}
+h5 () 
+{ 
+    cat <<A || 
+1
+A
+ x
+    b
+}
+h6 () 
+{ 
+    while cat <<A
+1
+A
+    do
+        b;
+    done;
+    c
+}
+h7 () 
+{ 
+    { 
+        cat <<A
+1
+A
+
+    };
+    b
+}
+h8 () 
+{ 
+    cat <<A |
+1
+A
+  b | c
+    d
+}
+i1 () 
+{ 
+    cat <<A &
+1
+A
+ 
+}
+i2 () 
+{ 
+    cat <<A |
+1
+A
+  b
+}
+i3 () 
+{ 
+    cat <<A &
+1
+A
+  b
+    c;
+    d
+}
+i4 () 
+{ 
+    cat <<A |
+1
+A
+  b
+    c;
+    d
+}
+i5 () 
+{ 
+    cat <<A && 
+1
+A
+ b
+    c;
+    d
+}
+i6 () 
+{ 
+    cat <<A
+1
+A
+
+    c
+    d
+}
+i7 () 
+{ 
+    cat <<A > x
+1
+A
+
+    c
+}
+i8 () 
+{ 
+    cat <<A 2>&1
+1
+A
+
+    c
+}
+m1 () 
+{ 
+    cat <<E |
+a
+E
+  grep x && echo ok
+    cat <<A <<B
+1
+A
+2
+B
+
+    echo two
+    if cat <<C
+c
+C
+    then
+        echo y;
+    fi;
+    cat <<D &
+d
+D
+  cat 3<<'E1' <<'Ex' <<'a b' <<$v
+1
+E1
+2
+Ex
+3
+a b
+4
+$v
+
+}
+m2 () 
+{ 
+    cat <<E
+last
+E
+
+}
+m3 () 
+{ 
+    x=$(cat <<E
+in
+E
+)
+}
+m4 () 
+{ 
+    if :; then
+        if :; then
+            if cat <<A
+1
+A
+    then
+                cat <<B |
+2
+B
+  x
+                y;
+                z;
+            fi;
+        fi;
+    fi
+}
+q1 () 
+{ 
+    cat <<''
+x
+
+
+    cat <<-E
+a
+b
+E
+
+    cat <<E
+$x `y` $(z) \$ \\ "q"
+E
+
+    cat <<'E'
+$x `y` $(z)
+E
+
+    cat <<E
+E
+
+    cat 3<<'E1' <<'Ex' <<$v <<'a'\''b' <<'E F'
+1
+E1
+2
+Ex
+3
+$v
+4
+a'b
+5
+E F
+
+}
+q2 () 
+{ 
+    case x in 
+        a)
+            cat <<E
+1
+E
+
+        ;;
+        b)
+            cat <<E
+2
+E
+
+        ;;
+    esac
+    for i in 1;
+    do
+        cat <<E
+3
+E
+
+    done
+}
+q3 () 
+{ 
+    if :; then
+        cat <<A |
+1
+A
+  b
+        cat <<A && 
+1
+A
+ b
+        cat <<A &
+1
+A
+  cat <<A
+1
+A
+
+        cat <<A 2>&1 |
+1
+A
+  b
+        c;
+    fi
+}
+q4 () 
+{ 
+    cat <<A &
+1
+A
+ 
+}
+[exit 0]
