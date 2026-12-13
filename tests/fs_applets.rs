@@ -283,3 +283,43 @@ fn output_failures_set_status_and_report_an_error() {
     }
     d.run(&["find", ".", "-fprint", "/dev/full"], 1);
 }
+
+#[test]
+fn install_uses_simple_and_numbered_backups() {
+    let d = Scratch::new();
+    fs::write(d.path("src"), b"new").unwrap();
+    fs::write(d.path("out"), b"old").unwrap();
+    let out = d.run(&["install", "-vb", "src", "out"], 0);
+    assert_eq!(out.stdout, b"'src' -> 'out' (backup: 'out~')\n");
+    assert_eq!(fs::read(d.path("out~")).unwrap(), b"old");
+    assert_eq!(fs::read(d.path("out")).unwrap(), b"new");
+    d.run(&["install", "-C", "-b", "src", "out"], 0);
+    assert_eq!(fs::read(d.path("out~")).unwrap(), b"old");
+    d.run(&["install", "-S", ".saved", "src", "out"], 0);
+    assert_eq!(fs::read(d.path("out.saved")).unwrap(), b"new");
+    d.run(&["install", "--backup=numbered", "src", "out"], 0);
+    assert_eq!(fs::read(d.path("out.~1~")).unwrap(), b"new");
+    fs::write(d.path("out.~7~"), b"previous").unwrap();
+    fs::write(d.path("out"), b"changed").unwrap();
+    d.run(&["install", "-b", "src", "out"], 0);
+    assert_eq!(fs::read(d.path("out.~7~")).unwrap(), b"previous");
+    assert_eq!(fs::read(d.path("out.~8~")).unwrap(), b"changed");
+    d.run(&["install", "--backup=none", "src", "out"], 0);
+    assert!(!d.path("out.~9~").exists());
+}
+
+#[test]
+fn failed_install_preserves_original_destination_and_backup() {
+    let d = Scratch::new();
+    fs::write(d.path("src"), vec![b'x'; 4096]).unwrap();
+    fs::write(d.path("out"), b"old").unwrap();
+    fs::write(d.path("out~"), b"prior").unwrap();
+    let out = limited_output(&d, &["install", "-b", "src", "out"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("File too large"));
+    d.run(&["install", "-b", "out~", "out"], 1);
+    d.run(&["install", "--backup=invalid", "src", "out"], 1);
+    assert_eq!(fs::read(d.path("out")).unwrap(), b"old");
+    assert_eq!(fs::read(d.path("out~")).unwrap(), b"prior");
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 3);
+}

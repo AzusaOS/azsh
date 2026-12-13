@@ -815,6 +815,12 @@ fn copy_bytes(name: &str, src: &[u8], dst: &[u8], mode: u32, force: bool) -> boo
             return false;
         }
     };
+    transfer(name, src, dst, input, out)
+}
+
+/// Copy and close both descriptors, attributing errors to the caller's
+/// original paths even when writing to a temporary file.
+fn transfer(name: &str, src: &[u8], dst: &[u8], input: i32, out: i32) -> bool {
     let mut buf = vec![0u8; 64 * 1024];
     let mut ok = true;
     loop {
@@ -1500,6 +1506,110 @@ pub fn mv(argv: &[Vec<u8>]) -> i32 {
     status
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackupKind {
+    Disabled,
+    Simple,
+    Existing,
+    Numbered,
+}
+
+struct Backups {
+    kind: BackupKind,
+    suffix: Vec<u8>,
+}
+
+impl Backups {
+    fn parse(name: &str, opts: &[(u8, Option<Vec<u8>>)]) -> Option<Self> {
+        let mut enabled = false;
+        let mut control = None;
+        let mut suffix = None;
+        for (c, arg) in opts {
+            match c {
+                b'b' | b'B' => {
+                    enabled = true;
+                    if arg.is_some() {
+                        control = arg.clone();
+                    }
+                }
+                b'S' => {
+                    enabled = true;
+                    suffix = arg.clone();
+                }
+                _ => {}
+            }
+        }
+        let suffix = suffix
+            .or_else(|| super::getenv(b"SIMPLE_BACKUP_SUFFIX"))
+            .filter(|s| !s.is_empty() && !s.contains(&b'/'))
+            .unwrap_or_else(|| b"~".to_vec());
+        let control = control
+            .or_else(|| super::getenv(b"VERSION_CONTROL"))
+            .unwrap_or_default();
+        let kind = if !enabled {
+            BackupKind::Disabled
+        } else if control.is_empty() {
+            BackupKind::Existing
+        } else {
+            let mut choices = [
+                ("none", BackupKind::Disabled),
+                ("off", BackupKind::Disabled),
+                ("simple", BackupKind::Simple),
+                ("never", BackupKind::Simple),
+                ("existing", BackupKind::Existing),
+                ("nil", BackupKind::Existing),
+                ("numbered", BackupKind::Numbered),
+                ("t", BackupKind::Numbered),
+            ]
+            .into_iter()
+            .filter(|(key, _)| key.as_bytes().starts_with(&control));
+            match (choices.next(), choices.next()) {
+                (Some((_, kind)), None) => kind,
+                _ => {
+                    usage(
+                        name,
+                        format!("invalid argument {} for 'backup type'", qf(&control)),
+                    );
+                    return None;
+                }
+            }
+        };
+        Some(Self { kind, suffix })
+    }
+
+    fn path(&self, dst: &[u8]) -> Result<Option<Vec<u8>>, sys::Error> {
+        if self.kind == BackupKind::Disabled {
+            return Ok(None);
+        }
+        let mut path = dst.to_vec();
+        if self.kind != BackupKind::Simple {
+            let mut prefix = base(dst).to_vec();
+            prefix.extend_from_slice(b".~");
+            let mut dir = fs::Dir::open(parent_dir(dst))?;
+            let mut last = 0u64;
+            while let Some(entry) = dir.next()? {
+                if let Some(digits) = entry
+                    .name()
+                    .strip_prefix(&prefix[..])
+                    .and_then(|s| s.strip_suffix(b"~"))
+                    && !digits.starts_with(b"0")
+                    && digits.iter().all(u8::is_ascii_digit)
+                    && let Some(n) = super::number::<u64>(digits)
+                {
+                    last = last.max(n);
+                }
+            }
+            if last != 0 || self.kind == BackupKind::Numbered {
+                let next = last.checked_add(1).ok_or_else(|| errno(EEXIST))?;
+                path.extend_from_slice(format!(".~{next}~").as_bytes());
+                return Ok(Some(path));
+            }
+        }
+        path.extend_from_slice(&self.suffix);
+        Ok(Some(path))
+    }
+}
+
 // ---- ln ---------------------------------------------------------------------------
 
 /// The path from directory `from` to `to`, both absolute and canonical.
@@ -1545,7 +1655,9 @@ pub fn ln(argv: &[Vec<u8>]) -> i32 {
     let has = |c: u8| opts.iter().any(|o| o.0 == c);
     let symbolic = has(b's');
     let (mut force, mut interactive) = (false, false);
-    let mut suffix = super::getenv(b"SIMPLE_BACKUP_SUFFIX").unwrap_or_else(|| b"~".to_vec());
+    let Some(backups) = Backups::parse("ln", &opts) else {
+        return 1;
+    };
     let mut target = None;
     for (c, v) in &opts {
         match c {
@@ -1557,12 +1669,11 @@ pub fn ln(argv: &[Vec<u8>]) -> i32 {
                 interactive = true;
                 force = false;
             }
-            b'S' => suffix = v.clone().unwrap_or_default(),
             b't' => target = v.clone(),
             _ => {}
         }
     }
-    let backup = has(b'b') || has(b'B') || has(b'S');
+    let backup = backups.kind != BackupKind::Disabled;
     let (verbose, relative_links, no_deref, logical) = (has(b'v'), has(b'r'), has(b'n'), has(b'L'));
     let list = if ops.len() == 1 && target.is_none() && !has(b'T') {
         vec![(ops[0].clone(), base(&ops[0]).to_vec())]
@@ -1634,8 +1745,23 @@ pub fn ln(argv: &[Vec<u8>]) -> i32 {
                 continue;
             }
             if backup {
-                let mut b = d.clone();
-                b.extend_from_slice(&suffix);
+                let b = match backups.path(&d) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => unreachable!(),
+                    Err(e) => {
+                        fail("ln", &d, e);
+                        status = 1;
+                        continue;
+                    }
+                };
+                if same_entry(&s, &b) {
+                    err(
+                        "ln",
+                        format!("backing up {} might destroy source {}", qf(&d), qf(&s)),
+                    );
+                    status = 1;
+                    continue;
+                }
                 if let Err(e) = fs::rename(&d[..], &b[..]) {
                     err(
                         "ln",
@@ -3357,7 +3483,7 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
     matches!((read(a), read(b)), (Ok(x), Ok(y)) if x == y)
 }
 
-/// `install [-CDdpsv] [-m MODE] [-o OWNER] [-g GROUP] [-t DIR] [-T]
+/// `install [-bCDdpsv] [-S SUFFIX] [-m MODE] [-o OWNER] [-g GROUP] [-t DIR] [-T]
 /// SRC... DST`, or `install -d DIR...`
 pub fn install(argv: &[Vec<u8>]) -> i32 {
     const LONG: &[LongOpt] = &[
@@ -3391,6 +3517,9 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
             .rev()
             .find(|o| o.0 == c)
             .and_then(|o| o.1.clone())
+    };
+    let Some(backups) = Backups::parse("install", &opts) else {
+        return 1;
     };
     let (dirs, verbose, compare, parents) = (has(b'd'), has(b'v'), has(b'C'), has(b'D'));
     let mut mode = 0o755;
@@ -3526,7 +3655,16 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
             status = 1;
             continue;
         }
-        if fs::symlink_metadata(&dst[..]).is_ok_and(|d| removes_source(&src, &dst, &m, &d)) {
+        let existing = match fs::symlink_metadata(&dst[..]) {
+            Ok(d) => Some(d),
+            Err(e) if e.raw_os_error() == ENOENT => None,
+            Err(e) => {
+                fail("install", &dst, e);
+                status = 1;
+                continue;
+            }
+        };
+        if existing.is_some_and(|d| removes_source(&src, &dst, &m, &d)) {
             err(
                 "install",
                 format!("{} and {} are the same file", qf(&src), qf(&dst)),
@@ -3535,21 +3673,70 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
             continue;
         }
         if compare
-            && fs::metadata(&dst[..]).is_ok_and(|d| d.raw_mode() & 0o7777 == mode)
+            && existing.is_some_and(|d| {
+                d.is_file()
+                    && d.raw_mode() & 0o7777 == mode
+                    && owner.is_none_or(|id| d.uid() == id)
+                    && group.is_none_or(|id| d.gid() == id)
+            })
             && same_bytes(&src, &dst)
         {
             continue;
         }
-        // A new file: what was there goes first (busy executables).
-        let _ = fs::remove_file(&dst[..]);
-        if !copy_bytes("install", &src, &dst, 0o600, false) {
+        let backup = if existing.is_some() {
+            match backups.path(&dst) {
+                Ok(b) => b,
+                Err(e) => {
+                    fail("install", &dst, e);
+                    status = 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(b) = &backup
+            && fs::symlink_metadata(&b[..]).is_ok_and(|d| removes_source(&src, b, &m, &d))
+        {
+            err(
+                "install",
+                format!(
+                    "backing up {} might destroy source;  {} not copied",
+                    qf(&dst),
+                    qf(&src)
+                ),
+            );
+            status = 1;
+            continue;
+        }
+
+        // Keep the current destination and its backup until all operations
+        // on the new file have succeeded.
+        let input = match sys::open(&src, sys::OpenMode::Read) {
+            Ok(fd) => fd,
+            Err(e) => {
+                fail("install", &src, e);
+                status = 1;
+                continue;
+            }
+        };
+        let (pending, output) = match PendingFile::create(&dst, backup.as_deref()) {
+            Ok(f) => f,
+            Err(e) => {
+                sys::close(input);
+                fail("install", &dst, e);
+                status = 1;
+                continue;
+            }
+        };
+        if !transfer("install", &src, &dst, input, output) {
             status = 1;
             continue;
         }
         if has(b's') {
             let strip = value(0x80).unwrap_or_else(|| b"strip".to_vec());
             let env = super::environ();
-            if super::spawn("install", &[strip, dst.clone()], &env) != 0 {
+            if super::spawn("install", &[strip, pending.0.clone()], &env) != 0 {
                 err("install", "strip process terminated abnormally");
                 status = 1;
                 continue;
@@ -3559,13 +3746,30 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
             let t = fs::FileTimes::new()
                 .accessed(m.accessed())
                 .modified(m.modified());
-            let _ = fs::set_times(&dst[..], t);
+            if let Err(e) = fs::set_times(&pending.0[..], t) {
+                fail("install", &dst, e);
+                status = 1;
+                continue;
+            }
+        }
+        if !finish(&pending.0) || !pending.replace("install", &dst, backup.as_deref()) {
+            status = 1;
+            continue;
         }
         if verbose {
-            say(&format!("{} -> {}", qf(&src), qf(&dst)));
-        }
-        if !finish(&dst) {
-            status = 1;
+            if let Some(b) = backup {
+                say(&format!(
+                    "{} -> {} (backup: {})",
+                    qf(&src),
+                    qf(&dst),
+                    qf(&b)
+                ));
+            } else {
+                if existing.is_some() {
+                    say(&format!("removed {}", qf(&dst)));
+                }
+                say(&format!("{} -> {}", qf(&src), qf(&dst)));
+            }
         }
     }
     status
