@@ -699,11 +699,45 @@ fn usage_hint(name: &str) {
     let _ = sys::write_all(2, line.as_bytes());
 }
 
-/// A short `--help` text.
+/// The applet reference is also the source of the installed help text.
+fn reference(name: &str) -> Option<(&'static str, &'static str)> {
+    let table = include_str!("../../docs/applets.md");
+    table.lines().find_map(|row| {
+        row.strip_prefix("| `")?
+            .strip_prefix(name)?
+            .strip_prefix("` | ")?
+            .strip_suffix(" |")?
+            .split_once(" | ")
+    })
+}
+
+fn help_text(name: &str, usage: &str) -> String {
+    let mut text = format!("Usage: {name} {usage}\n");
+    if let Some((options, details)) = reference(name) {
+        for paragraph in [details, options] {
+            text.push('\n');
+            let mut width = 0;
+            let paragraph = paragraph.replace('`', "");
+            for word in paragraph.split_ascii_whitespace() {
+                if width + 1 + word.len() > 78 {
+                    text.push('\n');
+                    width = 0;
+                } else if width != 0 {
+                    text.push(' ');
+                    width += 1;
+                }
+                text.push_str(word);
+                width += word.len();
+            }
+            text.push('\n');
+        }
+    }
+    text.push_str("\nSee docs/applets.md in the azsh source tree for the full applet reference.\n");
+    text
+}
+
 fn help(name: &str, usage: &str) -> i32 {
-    let text = format!(
-        "Usage: {name} {usage}\nazsh's built-in {name}; see the GNU {name} manual for its options.\n"
-    );
+    let text = help_text(name, usage);
     i32::from(!write_output(name, text.as_bytes()))
 }
 
@@ -771,6 +805,22 @@ mod tests {
         assert_eq!(n, sorted, "keep LIST sorted");
         n.dedup();
         assert_eq!(n.len(), LIST.len());
+    }
+
+    #[test]
+    fn installed_help() {
+        for name in names() {
+            assert!(
+                reference(name).is_some(),
+                "missing applet reference for {name}"
+            );
+        }
+        let text = help_text("cut", "OPTION... [FILE]...");
+        assert!(text.starts_with("Usage: cut OPTION... [FILE]...\n"));
+        assert!(text.contains("--complement"));
+        assert!(text.contains("docs/applets.md"));
+        assert!(!text.contains('`'));
+        assert!(text.lines().all(|line| line.len() <= 78));
     }
 
     #[test]
