@@ -6,18 +6,6 @@ use crate::ast::*;
 use crate::shell::{Flow, Shell, lossy};
 use crate::sys::{self, OpenMode};
 
-/// Puts back the standard output a function substitution replaced.
-fn restore_stdout(file: i32, saved: Option<i32>) {
-    match saved {
-        Some(s) => {
-            let _ = sys::dup2(s, 1);
-            sys::close(s);
-        }
-        None => sys::close(1),
-    }
-    let _ = file;
-}
-
 /// What to restore: a descriptor, and the copy of what it was (`None`:
 /// it was closed).
 pub type Saved = Vec<(i32, Option<i32>)>;
@@ -27,72 +15,6 @@ pub type Saved = Vec<(i32, Option<i32>)>;
 const PIPE_INLINE: usize = 60 * 1024;
 
 impl Shell {
-    /// `${ list; }` (`reply` false): runs `prog` in the shell as a function
-    /// body (`local`, `return`), its standard output going to an
-    /// anonymous file; the output without its final newlines. With
-    /// `reply`, `${| list; }`: the value `prog` leaves in its own `REPLY`.
-    pub(crate) fn function_substitution(
-        &mut self,
-        prog: &Program,
-        reply: bool,
-    ) -> Result<Vec<u8>, Flow> {
-        let mut capture = None;
-        if !reply {
-            let file = match sys::memfd() {
-                Ok(fd) => fd,
-                Err(e) => {
-                    self.error(format!("memfd: {}", sys::strerror(e)));
-                    return Ok(Vec::new());
-                }
-            };
-            let saved = sys::dup_above(1, sys::SAVE_FD_BASE).ok();
-            let _ = sys::dup2(file, 1);
-            capture = Some((file, saved));
-        }
-        self.vars.push_scope();
-        self.func_depth += 1;
-        if reply {
-            self.vars.make_local(b"REPLY");
-        }
-        let r = self.run_program(prog);
-        let value = if reply {
-            self.vars
-                .get(b"REPLY")
-                .map(<[u8]>::to_vec)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        self.func_depth -= 1;
-        self.vars.pop_scope();
-        let status = match r {
-            Ok(s) | Err(Flow::Return(s)) => s,
-            Err(f) => {
-                if let Some((file, saved)) = capture {
-                    restore_stdout(file, saved);
-                }
-                return Err(f);
-            }
-        };
-        self.subst_status = status;
-        if !self.opts.posix {
-            self.status = status;
-        }
-        self.substs_run += 1;
-        let Some((file, saved)) = capture else {
-            return Ok(value);
-        };
-        restore_stdout(file, saved);
-        let mut out = Vec::new();
-        let _ = sys::rewind(file);
-        let _ = sys::read_to_end(file, &mut out);
-        sys::close(file);
-        while out.last() == Some(&b'\n') {
-            out.pop();
-        }
-        Ok(out)
-    }
-
     /// Applies `redirs`. With `save`, returns what
     /// [`restore_redirects`](Self::restore_redirects) needs to undo them.
     /// On failure, what was applied is undone and the error reported.

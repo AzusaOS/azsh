@@ -260,7 +260,6 @@ impl Shell {
                             p,
                             WordPart::Param(_)
                                 | WordPart::CmdSub(_)
-                                | WordPart::FunSub(..)
                                 | WordPart::Arith(_)
                                 | WordPart::OldArith(_)
                         )
@@ -307,10 +306,6 @@ impl Shell {
                 }
                 WordPart::CmdSub(prog) | WordPart::Backquote(prog, _) => {
                     let out = self.command_substitution(prog);
-                    self.emit(f, &out, ctx, in_dq);
-                }
-                WordPart::FunSub(prog, reply) => {
-                    let out = self.function_substitution(prog, *reply)?;
                     self.emit(f, &out, ctx, in_dq);
                 }
                 WordPart::ProcSub(write, prog) => {

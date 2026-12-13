@@ -63,19 +63,6 @@ pub fn write_all(fd: i32, mut buf: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// A new anonymous file (close-on-exec), read back with [`rewind`].
-pub fn memfd() -> Result<i32> {
-    const MFD_CLOEXEC: usize = 1;
-    // SAFETY: the name is a valid C string; the call makes a descriptor.
-    unsafe { syscall!(MEMFD_CREATE, c"azsh".as_ptr(), MFD_CLOEXEC) }.map(|r| r as i32)
-}
-
-/// Moves the offset of `fd` back to its start.
-pub fn rewind(fd: i32) -> Result<()> {
-    // SAFETY: lseek only moves the offset of the descriptor.
-    unsafe { syscall!(LSEEK, fd, 0usize, 0usize) }.map(drop)
-}
-
 /// Reads from `fd`, retrying on `EINTR`.
 pub fn read(fd: i32, buf: &mut [u8]) -> Result<usize> {
     loop {

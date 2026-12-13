@@ -543,7 +543,7 @@ impl Shell {
                     // One in a command substitution ends a non-interactive
                     // shell, as in bash (with its statuses).
                     if e.msg.starts_with("syntax error near unexpected token")
-                        && e.msg.contains(" while looking for matching `")
+                        && e.msg.ends_with("while looking for matching `)'")
                         && !self.specials.interactive_shell
                     {
                         return Err(match kind {

@@ -14,10 +14,6 @@ echo `
 nosuch1 2>&1
 echo $LINENO
 `
-# ${ } with only blanks and newlines: no command.
-echo blank --${ 
-}--
-echo blank --${  }--
 # In $(...), a here-document line starting with the delimiter and with
 # a `)` after it ends the here-document, with a warning.
 foo=$(cat <<EOF
