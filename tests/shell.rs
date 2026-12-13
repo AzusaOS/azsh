@@ -457,3 +457,36 @@ fn redirection_expands_before_temporary_assignment() {
         run(r#"x=1; f(){ echo "$x"; }; x=2 echo builtin >&"$x"; x=2 f >&"$x"; echo "$x""#);
     assert_eq!((o.as_str(), e.as_str(), s), ("builtin\n2\n1\n", "", 0));
 }
+
+#[test]
+fn temporary_and_local_command_search_paths() {
+    let script = r#"
+d=$(/bin/mktemp -d) || exit 1
+trap '/bin/rm -rf "$d"' EXIT
+cd "$d" && /bin/mkdir a b || exit 1
+for i in a b; do printf '#!/bin/sh\necho %s\n' "$i" >"$i/probe"; done
+/bin/chmod +x a/probe b/probe || exit 1
+PATH=a; probe; PATH=b probe; probe
+f(){ local PATH=b; probe; }; f; probe
+g(){ probe; }; PATH=b g; probe
+hash -p b/probe probe; PATH=a probe; probe
+(PATH=a exec probe)
+: >a/denied; denied; echo $?
+: >a/second; /bin/cp b/probe b/second; PATH=a:b second
+"#;
+    let (o, e, s) = run(script);
+    assert_eq!(
+        (o.as_str(), s),
+        ("a\nb\na\nb\na\nb\na\na\nb\na\n126\nb\n", 0),
+        "{e}"
+    );
+    assert!(e.contains("Permission denied"), "{e}");
+}
+
+#[test]
+fn functions_override_special_builtins_outside_posix_mode() {
+    assert_eq!(
+        out("eval(){ echo func; }; eval echo builtin; set -o posix; eval echo builtin"),
+        "func\nbuiltin\n"
+    );
+}

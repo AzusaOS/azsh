@@ -1802,11 +1802,11 @@ impl Shell {
                 self.run_assignment(a).map(drop)
             };
             if let Err(f) = r {
-                self.pop_temp_assigns(visible);
+                self.restore_vars(visible);
                 return flow_status(f);
             }
         }
-        self.pop_temp_assigns(visible);
+        self.restore_vars(visible);
         if self.opts.xtrace {
             self.trace(&assigns, &argv);
         }
@@ -1814,6 +1814,11 @@ impl Shell {
         let special = name == b"exec" || builtins::special_enabled(self, name).is_some();
         let assigns = self.drop_readonly_assigns(assigns, special)?;
 
+        if !(self.opts.posix && special)
+            && let Some(body) = self.funcs.get(name).cloned()
+        {
+            return self.with_command_env(cmd, &assigns, |sh| sh.call_function(&body, &argv));
+        }
         if name == b"exec" {
             return self.run_exec(cmd, &assigns, &argv[1..]);
         }
@@ -1850,9 +1855,6 @@ impl Shell {
             }
             return self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
         }
-        if let Some(body) = self.funcs.get(name).cloned() {
-            return self.with_command_env(cmd, &assigns, |sh| sh.call_function(&body, &argv));
-        }
         if let Some(b) = builtins::regular_enabled(self, name) {
             return self.with_command_env(cmd, &assigns, |sh| b(sh, &argv));
         }
@@ -1867,7 +1869,7 @@ impl Shell {
             }
             Some(name.to_vec())
         } else {
-            self.find_command(name)
+            self.resolve_for_exec(name, &assigns)
         };
         let Some(path) = path else {
             if let Some(applet) = applets::find(name) {
@@ -1914,6 +1916,16 @@ impl Shell {
                 }
             }
         }
+    }
+
+    fn resolve_for_exec(&mut self, name: &[u8], assigns: &[NameValue]) -> Option<Vec<u8>> {
+        let temporary = assigns.iter().rev().find(|(k, _)| k == b"PATH");
+        let path = temporary
+            .map(|(_, v)| v.as_slice())
+            .or_else(|| self.vars.get(b"PATH"))
+            .unwrap_or(path::DEFAULT_PATH);
+        self.resolver
+            .lookup(name, path, temporary.is_none() && self.opts.hashall, true)
     }
 
     /// Finds command `name` (which has no `/`) in `$PATH`: remembered
@@ -2180,7 +2192,7 @@ impl Shell {
         let path = if name.contains(&b'/') {
             Some(name.clone())
         } else {
-            self.find_command(name)
+            self.resolve_for_exec(name, assigns)
         };
         let Some(path) = path else {
             if let Some(applet) = applets::find(name) {
@@ -2415,6 +2427,13 @@ impl Shell {
     }
 
     fn pop_temp_assigns(&mut self, saved: Vec<(Vec<u8>, Option<crate::vars::Var>)>) {
+        if saved.iter().any(|(name, _)| name == b"PATH") {
+            self.resolver.clear();
+        }
+        self.restore_vars(saved);
+    }
+
+    fn restore_vars(&mut self, saved: Vec<(Vec<u8>, Option<crate::vars::Var>)>) {
         for (k, old) in saved.into_iter().rev() {
             match old {
                 Some(var) => *self.vars.entry(&k) = var,
@@ -2523,6 +2542,9 @@ impl Shell {
         }
         self.func_depth -= 1;
         self.pop_frame();
+        if self.vars.is_local(b"PATH") {
+            self.resolver.clear();
+        }
         self.vars.pop_scope();
         if pushed {
             self.pop_bash_argv();

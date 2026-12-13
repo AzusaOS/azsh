@@ -206,21 +206,33 @@ impl Resolver {
 
     /// Finds `name` (which has no `/`) in `path`.
     pub fn find(&mut self, name: &[u8], path: &[u8]) -> Option<Vec<u8>> {
-        if let Some(p) = self.hash.get(name) {
+        self.lookup(name, path, true, false)
+    }
+
+    /// Finds `name` in `path` without the cache.
+    pub fn search(&mut self, name: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+        self.lookup(name, path, false, false)
+    }
+
+    /// Lookups for execution remember the first regular file without
+    /// execute permission. Try it only if no later executable exists, so
+    /// execve can report the error. Never cache a denied candidate.
+    pub(crate) fn lookup(
+        &mut self,
+        name: &[u8],
+        path: &[u8],
+        cache: bool,
+        for_exec: bool,
+    ) -> Option<Vec<u8>> {
+        if cache && let Some(p) = self.hash.get(name) {
             if sys::is_executable(p) {
                 *self.hits.entry(name.to_vec()).or_default() += 1;
                 return Some(p.clone());
             }
             self.hash.remove(name);
         }
-        let found = self.search(name, path)?;
-        self.hash.insert(name.to_vec(), found.clone());
-        self.hits.insert(name.to_vec(), 1);
-        Some(found)
-    }
-
-    /// Finds `name` in `path` without the cache.
-    pub fn search(&mut self, name: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+        let mut denied = None;
+        let mut found = None;
         for dir in path.split(|&b| b == b':') {
             if let Some(sub) = dir.strip_prefix(b"@/") {
                 let mut query = sub.to_vec();
@@ -228,8 +240,9 @@ impl Resolver {
                     query.push(b'/');
                 }
                 query.extend_from_slice(name);
-                if let Some(found) = self.mount().and_then(|m| m.which(&query)) {
-                    return Some(found);
+                if let Some(p) = self.mount().and_then(|m| m.which(&query)) {
+                    found = Some(p);
+                    break;
                 }
                 continue;
             }
@@ -242,10 +255,21 @@ impl Resolver {
             full.push(b'/');
             full.extend_from_slice(name);
             if sys::is_executable(&full) {
-                return Some(full);
+                found = Some(full);
+                break;
+            }
+            if for_exec
+                && denied.is_none()
+                && oscall::fs::metadata(&full[..]).is_ok_and(|m| m.is_file())
+            {
+                denied = Some(full);
             }
         }
-        None
+        if cache && let Some(p) = &found {
+            self.hash.insert(name.to_vec(), p.clone());
+            self.hits.insert(name.to_vec(), 1);
+        }
+        found.or(denied)
     }
 }
 
