@@ -253,7 +253,7 @@ fn all_functions(sh: &Shell, buf: &mut Vec<u8>) {
     }
     for f in func_names(sh) {
         if let Some(body) = sh.funcs.get(&f) {
-            buf.extend_from_slice(crate::print::function(&f, body).as_bytes());
+            buf.extend_from_slice(crate::print::function_in(&f, body, sh.opts.posix).as_bytes());
         }
     }
 }
@@ -627,7 +627,7 @@ fn print_funcs(sh: &Shell, args: &[Vec<u8>], names_only: bool, attrs: &Attrs) ->
             continue;
         }
         if !names_only {
-            buf.extend_from_slice(crate::print::function(&name, body).as_bytes());
+            buf.extend_from_slice(crate::print::function_in(&name, body, sh.opts.posix).as_bytes());
             // A listing says which have attributes.
             if args.is_empty() && !fa.is_empty() {
                 buf.extend_from_slice(format!("declare -{} ", fa.flags()).as_bytes());

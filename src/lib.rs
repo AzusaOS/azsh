@@ -388,7 +388,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             return 126;
         }
         if pretty || dump.is_some() {
-            return print_commands(&script, &script, &src, pretty, dump);
+            return print_commands(&sh, &script, &script, &src, pretty, dump);
         }
         sh.specials.source = script.clone();
         sh.arg0 = script;
@@ -438,7 +438,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         } else {
             sh.arg0.clone()
         };
-        return print_commands(&sh.arg0, &file, &src, pretty, dump);
+        return print_commands(&sh, &sh.arg0, &file, &src, pretty, dump);
     }
     if debugger {
         start_debugger(&mut sh);
@@ -487,7 +487,14 @@ fn start_debugger(sh: &mut Shell) {
 /// and prints each (as `declare -f` lays out a function body), or the
 /// `$"..."` strings in it (`po`: as `--dump-po-strings`, for gettext,
 /// with `file` and the line). `name` starts error messages.
-fn print_commands(name: &[u8], file: &[u8], src: &[u8], pretty: bool, dump: Option<bool>) -> i32 {
+fn print_commands(
+    sh: &Shell,
+    name: &[u8],
+    file: &[u8],
+    src: &[u8],
+    pretty: bool,
+    dump: Option<bool>,
+) -> i32 {
     let strings = locale_strings(src);
     let mut reader = parser::Reader::new(src);
     let mut out = String::new();
@@ -499,7 +506,7 @@ fn print_commands(name: &[u8], file: &[u8], src: &[u8], pretty: bool, dump: Opti
         if pretty && blank_line(&src[start.min(src.len())..]) {
             out.push('\n');
         }
-        let cmd = match reader.next_command(None) {
+        let cmd = match reader.next_command_with_extglob(None, sh.shopt.extglob) {
             Ok(Some(c)) => c,
             Ok(None) => break,
             Err(e) => {
@@ -532,7 +539,7 @@ fn print_commands(name: &[u8], file: &[u8], src: &[u8], pretty: bool, dump: Opti
             }
         }
         if pretty {
-            out.push_str(&print::pretty(&cmd));
+            out.push_str(&print::pretty_in(&cmd, sh.opts.posix));
             out.push('\n');
         }
         start = end;

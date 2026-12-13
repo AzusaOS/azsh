@@ -526,7 +526,7 @@ impl Shell {
             let mut e = b"BASH_FUNC_".to_vec();
             e.extend_from_slice(name);
             e.extend_from_slice(b"%%=");
-            e.extend_from_slice(crate::print::function_export(body).as_bytes());
+            e.extend_from_slice(crate::print::function_export_in(body, self.opts.posix).as_bytes());
             e.push(0);
             env.push(e);
         }

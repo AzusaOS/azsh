@@ -328,7 +328,6 @@ type ShellOption = (&'static str, u8, fn(&Shell) -> bool, fn(&mut Shell, bool));
 /// it), as bash does.
 pub fn set_posix(sh: &mut Shell, on: bool) {
     sh.opts.posix = on;
-    crate::print::set_posix(on);
     if on {
         let _ = sh.vars.set(b"POSIXLY_CORRECT", b"y".to_vec());
     } else {
@@ -1151,7 +1150,7 @@ fn type_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     Kind::Function => {
                         let mut t = format!("{n} is a function\n");
                         if let Some(b) = sh.funcs.get(name.as_slice()).cloned() {
-                            t.push_str(&crate::print::function(name, &b));
+                            t.push_str(&crate::print::function_in(name, &b, sh.opts.posix));
                         }
                         t
                     }
@@ -1910,7 +1909,7 @@ fn command_inner(sh: &mut Shell, args: &[Vec<u8>], short: bool, verbose: bool) -
                     Kind::Function => {
                         let mut t = format!("{n} is a function\n");
                         if let Some(b) = sh.funcs.get(name.as_slice()).cloned() {
-                            t.push_str(&crate::print::function(name, &b));
+                            t.push_str(&crate::print::function_in(name, &b, sh.opts.posix));
                         }
                         t
                     }

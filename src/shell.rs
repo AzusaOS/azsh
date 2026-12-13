@@ -467,7 +467,7 @@ impl Shell {
     pub fn run_text(&mut self, src: &[u8], kind: TextKind, first_line: usize) -> Exec {
         let mut parser = Reader::new(src).starting_at_line(first_line);
         loop {
-            match parser.next_command(self.alias_table()) {
+            match parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob) {
                 Ok(Some(prog)) => {
                     if self.opts.verbose {
                         verbose_echo(parser.last_text());
@@ -617,7 +617,7 @@ impl Shell {
             let mut need_more = false;
             let consumed = loop {
                 let start = parser.offset();
-                match parser.next_command(self.alias_table()) {
+                match parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob) {
                     Ok(Some(prog)) => {
                         if self.opts.verbose {
                             verbose_echo(parser.last_text());
