@@ -155,12 +155,6 @@ pub struct Parser<'a> {
     /// Reading a `"..."` inside the word of a `"${x-word}"`: there a
     /// backslash quotes any character, as outside double quotes.
     dq_unescape: bool,
-    /// `shopt -s extglob`: `@(...)` and the like are patterns (else `(`
-    /// there is a syntax error, as in bash).
-    extglob: bool,
-    /// Reading the pattern right of `==` in `[[ ]]`, where extended
-    /// patterns are always allowed.
-    cond_pattern: bool,
     /// `$(...)` being read: a here-document line that starts with the
     /// delimiter and has a `)` after it ends the here-document there.
     comsub: usize,
@@ -213,8 +207,6 @@ impl<'a> Parser<'a> {
             in_dq_param: false,
             dq_default: false,
             dq_unescape: false,
-            extglob: true,
-            cond_pattern: false,
             comsub: 0,
             sq_span: false,
             heredoc: false,
@@ -1340,15 +1332,13 @@ impl<'a> Parser<'a> {
             CondTok::Close
         } else if !(self.starts_with(b"!(") && rhs == Some(false)) && self.eat_reserved(b"!") {
             CondTok::Bang
-        } else if matches!(self.peek(), Some(b'<' | b'>')) && !self.at_procsub() {
+        } else if matches!(self.peek(), Some(b'<' | b'>')) {
             self.pos += 1;
             CondTok::Word(vec![WordPart::Lit(self.src[start..self.pos].to_vec())])
         } else {
             self.regex = regex;
-            self.cond_pattern = rhs == Some(false);
             let w = self.parse_word(Mode::Cond);
             self.regex = false;
-            self.cond_pattern = false;
             let w = w?;
             if w.is_empty() {
                 // An operator that has no place here (`;`, `|`...).
@@ -1968,8 +1958,7 @@ impl<'a> Parser<'a> {
                 let opens = b == b'('
                     && (group_depth > 0
                         || regex
-                        || ((self.extglob || self.cond_pattern)
-                            && matches!(lit.last(), Some(b'?' | b'*' | b'+' | b'@' | b'!'))));
+                        || matches!(lit.last(), Some(b'?' | b'*' | b'+' | b'@' | b'!')));
                 let inside = group_depth > 0 && is_meta(b);
                 if opens {
                     group_depth += 1;
@@ -1981,7 +1970,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     continue;
                 }
-                if matches!(mode, Mode::Normal | Mode::Cond) && !regex && self.at_procsub() {
+                if mode == Mode::Normal && !regex && self.at_procsub() {
                     flush(&mut parts, &mut lit, text_quoted);
                     let write = b == b'>';
                     self.pos += 2;
@@ -2069,7 +2058,6 @@ impl<'a> Parser<'a> {
                     let span = &rest[..end];
                     let mut sub = Parser::new(span).starting_at_line(self.line());
                     (sub.dq_default, sub.in_dq_param, sub.sq_span) = (true, true, true);
-                    sub.extglob = self.extglob;
                     lit.push(b'\'');
                     match sub.parse_word(Mode::Brace) {
                         Ok(inner) => {
@@ -2422,8 +2410,7 @@ impl<'a> Parser<'a> {
                 let mut src = name;
                 src.extend_from_slice(&self.src[self.pos..]);
                 let mut sub = Parser::new(&src).starting_at_line(self.line());
-                (sub.in_dq_param, sub.heredoc, sub.extglob, sub.posix) =
-                    (true, self.heredoc, self.extglob, self.posix);
+                (sub.in_dq_param, sub.heredoc, sub.posix) = (true, self.heredoc, self.posix);
                 let consumed = src.len() - (self.src.len() - self.pos);
                 let r = sub.parse_braced_param();
                 // Map the position back to this input.
@@ -2887,8 +2874,6 @@ pub struct Reader {
     pub warnings: Vec<(usize, String)>,
     /// Parse as in POSIX mode (see [`Parser`]'s differences).
     pub posix: bool,
-    /// `shopt -s extglob`: extended patterns are read (on by default).
-    pub extglob: bool,
 }
 
 impl Reader {
@@ -2906,7 +2891,6 @@ impl Reader {
             final_input: false,
             warnings: Vec::new(),
             posix: false,
-            extglob: true,
         }
     }
 
@@ -2952,7 +2936,6 @@ impl Reader {
             p.pos = self.pos;
             p.final_input = self.final_input;
             p.posix = self.posix;
-            p.extglob = self.extglob;
             if let Some(map) = aliases.filter(|m| !m.is_empty()) {
                 p.aliases = Some(map);
                 p.spans = self.spans.clone();

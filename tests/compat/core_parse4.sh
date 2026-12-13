@@ -23,10 +23,8 @@ eval '[[ ( -n xx'; echo $?
 [[ "\\" =~ [^]"."] ]] || echo unexpected
 [[ a.b =~ a"."b ]] && echo dot
 [[ axb =~ a"."b ]] || echo nodot
-# Patterns: [:ascii:], and a range to an invalid collating element.
+# Patterns: [:ascii:].
 case abc in [[:alpha:]][[=b=]][[:ascii:]]) echo ok ascii;; esac
-case p in [[.a.]-[.zz.]p]) echo ok 12;; *) echo bad range 2;; esac
-case p in [[.aa.]-[.z.]p]) echo ok 13;; *) echo bad range 3;; esac
 # A subscript at the start of a command goes on to its `]`.
 eval 'x[1'; echo $?
 eval 'a=1 x[1'; echo $?

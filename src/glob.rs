@@ -359,23 +359,17 @@ fn parse_bracket(pat: &[u8], mut i: usize) -> Option<(Bracket, usize)> {
             let rest = &pat[i + 2..];
             if let Some(end) = rest.windows(2).position(|w| w[0] == kind && w[1] == b']') {
                 let inner = &rest[..end];
-                let after = i + 2 + end + 2;
+                i += 2 + end + 2;
                 if kind == b':' {
                     items.push(Item::Class(Named::parse(inner)));
-                    i = after;
-                    continue;
-                }
-                match collating(inner, kind) {
-                    // A collating element: a character, maybe the start
-                    // of a range.
-                    Some(c) => i = range_or_char(pat, c, after, &mut items)?,
-                    None => {
+                } else if !inner.is_empty() {
+                    let (c, n) = decode_at(inner, 0);
+                    if n == inner.len() {
+                        items.push(Item::Char(c));
+                    } else {
                         // A multi-character collating element: matches
                         // nothing here.
-                        if !inner.is_empty() {
-                            items.push(Item::Class(Named::Invalid));
-                        }
-                        i = after;
+                        items.push(Item::Class(Named::Invalid));
                     }
                 }
                 continue;
@@ -389,53 +383,29 @@ fn parse_bracket(pat: &[u8], mut i: usize) -> Option<(Bracket, usize)> {
             let (c, n) = decode_at(pat, i);
             (c, i + n)
         };
-        i = range_or_char(pat, lo, next, &mut items)?;
-    }
-}
-
-/// The character of a collating element `[.x.]` or `[=x=]` (`inner` is
-/// `x`): a single character.
-fn collating(inner: &[u8], kind: u8) -> Option<u32> {
-    if inner.is_empty() {
-        return None;
-    }
-    let (c, n) = decode_at(inner, 0);
-    let _ = kind;
-    // Named collating symbols (`[.space.]`) are not supported.
-    (n == inner.len()).then_some(c)
-}
-
-/// After the character `lo` of a bracket expression, ending at
-/// `pat[next]`: `lo-hi` (a range) or `lo` alone. Returns where the
-/// next item starts.
-fn range_or_char(pat: &[u8], lo: u32, next: usize, items: &mut Vec<Item>) -> Option<usize> {
-    if pat.get(next) == Some(&b'-') && pat.get(next + 1).is_some_and(|&x| x != b']') {
-        let (hi, after) = if pat[next + 1] == b'\\' {
-            pat.get(next + 2)?;
-            let (c, n) = decode_at(pat, next + 2);
-            (c, next + 2 + n)
-        } else if pat[next + 1] == b'['
-            && let Some(&kind @ (b'.' | b'=')) = pat.get(next + 2)
-            && let Some(end) = pat[next + 3..]
-                .windows(2)
-                .position(|w| w[0] == kind && w[1] == b']')
-        {
-            let after = next + 3 + end + 2;
-            match collating(&pat[next + 3..next + 3 + end], kind) {
-                Some(c) => (c, after),
-                // As bash: a range to an invalid collating element is
-                // left out, the rest of the bracket still counts.
-                None => return Some(after),
-            }
+        if pat.get(next) == Some(&b'-') && pat.get(next + 1).is_some_and(|&x| x != b']') {
+            let (hi, after) = if pat[next + 1] == b'\\' {
+                pat.get(next + 2)?;
+                let (c, n) = decode_at(pat, next + 2);
+                (c, next + 2 + n)
+            } else if pat[next + 1] == b'['
+                && matches!(pat.get(next + 2), Some(b'.' | b'='))
+                && let Some(end) = pat[next + 3..]
+                    .windows(2)
+                    .position(|w| w[0] == pat[next + 2] && w[1] == b']')
+                && end > 0
+            {
+                (decode_at(pat, next + 3).0, next + 3 + end + 2)
+            } else {
+                let (c, n) = decode_at(pat, next + 1);
+                (c, next + 1 + n)
+            };
+            items.push(Item::Range(lo, hi));
+            i = after;
         } else {
-            let (c, n) = decode_at(pat, next + 1);
-            (c, next + 1 + n)
-        };
-        items.push(Item::Range(lo, hi));
-        Some(after)
-    } else {
-        items.push(Item::Char(lo));
-        Some(next)
+            items.push(Item::Char(lo));
+            i = next;
+        }
     }
 }
 
