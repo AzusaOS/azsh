@@ -485,7 +485,13 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             sh.error(format!("wait: `{}': not a valid identifier", lossy(v)));
             return Ok(1);
         }
-        let _ = sh.vars.unset(v);
+        if sh.vars.unset(v).is_err() {
+            sh.error(format!(
+                "wait: {}: cannot unset: readonly variable",
+                lossy(v)
+            ));
+            return Ok(1);
+        }
     }
     if let Some(st) = wait_inherited(sh, any, &a[i..], pvar.as_deref()) {
         return st;

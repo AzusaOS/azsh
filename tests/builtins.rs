@@ -979,3 +979,20 @@ cd project && echo "${PWD##*/}"; shift 3"#,
     assert_eq!((o.as_str(), s), ("1\n1\ntarget\ntarget\n", 1), "{e}");
     assert!(e.contains("shift count out of range"), "{e}");
 }
+
+#[test]
+fn wait_checks_the_destination_before_consuming_a_child() {
+    let (out, err, status) = run_full(
+        &[
+            "-c",
+            r#"readonly v; (exit 3) & pid=$!; wait -n -p v; echo "$?"; wait "$pid""#,
+        ],
+        "",
+    );
+    assert_eq!(out, "1\n");
+    assert_eq!(
+        err,
+        "azsh: line 1: wait: v: cannot unset: readonly variable\n"
+    );
+    assert_eq!(status, 3);
+}
