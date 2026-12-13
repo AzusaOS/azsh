@@ -469,6 +469,7 @@ for i in a b; do printf '#!/bin/sh\necho %s\n' "$i" >"$i/probe"; done
 PATH=a; probe; PATH=b probe; probe
 f(){ local PATH=b; probe; }; f; probe
 g(){ probe; }; PATH=b g; probe
+result=${ local PATH=b; probe; }; echo "$result"; probe
 hash -p b/probe probe; PATH=a probe; probe
 (PATH=a exec probe)
 : >a/denied; denied; echo $?
@@ -477,7 +478,7 @@ hash -p b/probe probe; PATH=a probe; probe
     let (o, e, s) = run(script);
     assert_eq!(
         (o.as_str(), s),
-        ("a\nb\na\nb\na\nb\na\na\nb\na\n126\nb\n", 0),
+        ("a\nb\na\nb\na\nb\na\nb\na\na\nb\na\n126\nb\n", 0),
         "{e}"
     );
     assert!(e.contains("Permission denied"), "{e}");

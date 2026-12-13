@@ -115,7 +115,7 @@ echo "$? <$x>"
 printf 'x\0y\0\n\0' > language-nuls
 y=$(<language-nuls)
 echo "$? <$y>"
-/usr/bin/printf '<%s> <%s>\n' "$x" "$y""#);
+/bin/sh -c 'printf "<%s> <%s>\n" "$1" "$2"' sh "$x" "$y""#);
     assert_eq!(code, 0);
     assert_eq!(out, "1 <ab>\n0 <xy>\n<ab> <xy>\n");
     assert_eq!(
@@ -166,13 +166,13 @@ echo "$value $inner $REPLY"
 #[test]
 fn function_substitutions_capture_long_output_and_filter_nulls() {
     let (out, err, code) = run(r#"
-x=${ /usr/bin/printf '%0200000d' 123; }
+x=${ printf '%0200000d' 123 | /bin/cat; }
 echo "${#x} ${x: -3}"
 x=${ printf 'a\0b\n\0'; false; }
 echo "$? <$x>"
 "#);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out, "200000 123\n1 <ab>\n");
+    assert_eq!(out, "200000 123\n1 <ab>\n", "{err}");
     assert_eq!(
         err.matches("ignored null byte in input").count(),
         1,
@@ -223,4 +223,11 @@ echo skipped"#);
         "{err}"
     );
     assert_eq!(run("set -e\nx=${ echo hi; | }").2, 2);
+}
+
+#[test]
+fn posix_inherit_errexit_can_be_disabled() {
+    let (o, e, s) = run(r#"set -o posix; shopt -u inherit_errexit; set -e
+x=$(false; echo subshell); y=${ false; echo current; }; echo "$x:$y""#);
+    assert_eq!((o.as_str(), s), ("subshell:current\n", 0), "{e}");
 }

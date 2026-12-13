@@ -1142,7 +1142,7 @@ impl Shell {
 
         let lineno = self.specials.lineno;
         let errexit = self.opts.errexit;
-        if !self.shopt.inherit_errexit && !self.opts.posix {
+        if !self.shopt.inherit_errexit {
             self.opts.errexit = false;
         }
         let getopts = (self.misc.getopts_char, self.misc.getopts_optind);
@@ -1172,6 +1172,9 @@ impl Shell {
         }
         self.trace_level -= 1;
         self.func_depth -= 1;
+        if self.vars.is_local(b"PATH") {
+            self.resolver.clear();
+        }
         self.vars.pop_scope();
         self.opts.errexit = errexit;
         self.specials.lineno = lineno;
@@ -1215,9 +1218,9 @@ impl Shell {
                 self.in_comsub = true;
                 self.under_comsub = true;
                 self.trace_level += 1;
-                // `set -e` is not inherited, unless `inherit_errexit` or
-                // POSIX mode says so.
-                if !self.shopt.inherit_errexit && !self.opts.posix {
+                // POSIX mode enables inherit_errexit by default. A script
+                // can still explicitly turn the option off.
+                if !self.shopt.inherit_errexit {
                     self.opts.errexit = false;
                 }
                 sys::close(r);
