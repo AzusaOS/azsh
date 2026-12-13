@@ -1018,3 +1018,29 @@ set +o posix; echo "${POSIXLY_CORRECT-unset}"; set -o posix; echo "$POSIXLY_CORR
         0,
     );
 }
+
+#[test]
+fn printf_n_counts_bytes_per_format_pass() {
+    check(
+        r#"printf 'abc%n' len; echo "<$len>"
+printf -v out '%s:%n' abc x é y; echo "$x $y <$out>"
+printf 'a%n%%b%nc' first last; echo " <$first><$last>"
+printf '%n_'; printf '%n_' ''; echo"#,
+        "abc<3>\n4 3 <abc:é:>\na%bc <1><3>\n__\n",
+        0,
+    );
+    let (out, err, status) = run_full(
+        &[
+            "-c",
+            r#"printf 'ab\n%d%n' bad n; echo ":$? $n"; printf 'abc%nmore' 'bad-name'"#,
+        ],
+        "",
+    );
+    assert_eq!(out, "ab\n0:1 4\nabc");
+    assert!(err.contains("bad: invalid number"), "{err}");
+    assert!(
+        err.contains("bad-name") && err.contains("not a valid identifier"),
+        "{err}"
+    );
+    assert_eq!(status, 1);
+}

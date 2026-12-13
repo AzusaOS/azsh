@@ -5,6 +5,7 @@
 use crate::shell::{Exec, Shell, lossy};
 use crate::sys;
 use crate::vars::split_subscript;
+use std::cell::Cell;
 
 mod ext;
 
@@ -656,10 +657,13 @@ pub fn format(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>) -
 
 /// Writes an error message. With `stream`, the complete lines formatted
 /// so far are written first: bash's standard output is line-buffered.
-fn perr(sh: &Shell, buf: &mut Vec<u8>, stream: bool, msg: impl AsRef<str>) {
-    if stream && let Some(nl) = buf.iter().rposition(|&c| c == b'\n') {
+fn perr(sh: &Shell, buf: &mut Vec<u8>, stream: Option<&Cell<usize>>, msg: impl AsRef<str>) {
+    if let Some(flushed) = stream
+        && let Some(nl) = buf.iter().rposition(|&c| c == b'\n')
+    {
         let _ = sys::write_all(1, &buf[..=nl]);
         buf.drain(..=nl);
+        flushed.set(flushed.get() + nl + 1);
     }
     sh.error(msg);
 }
@@ -670,8 +674,13 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
     let mut ai = 0;
     let mut status = 0;
     let mut warnings: Vec<String> = Vec::new();
+    // %n starts over on every pass through the format. A diagnostic can
+    // flush complete lines before the count is requested.
+    let flushed = Cell::new(0);
+    let stream = stream.then_some(&flushed);
     'outer: loop {
         let start_ai = ai;
+        let start_bytes = flushed.get() + buf.len();
         let mut i = 0;
         while i < fmt.len() {
             let c = fmt[i];
@@ -690,6 +699,7 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
                 i += 1;
                 continue;
             }
+            let spec_start = i;
             i += 1;
             if fmt.get(i) == Some(&b'%') {
                 buf.push(b'%');
@@ -829,7 +839,15 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
                 }
             }
             let Some(&conv) = fmt.get(i) else {
-                perr(sh, buf, stream, "printf: `%': missing format character");
+                perr(
+                    sh,
+                    buf,
+                    stream,
+                    format!(
+                        "printf: `{}': missing format character",
+                        lossy(&fmt[spec_start..])
+                    ),
+                );
                 status = 1;
                 break 'outer;
             };
@@ -886,8 +904,26 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
                     };
                     pad_str(&spec, &q)
                 }
-                // `%n` stores nothing here.
-                b'n' => continue,
+                b'n' => {
+                    ai += 1;
+                    if let Some(name) = arg.filter(|v| !v.is_empty()) {
+                        if !crate::parser::is_name(name) {
+                            perr(
+                                sh,
+                                buf,
+                                stream,
+                                format!("printf: `{}': not a valid identifier", lossy(name)),
+                            );
+                            status = 1;
+                            break 'outer;
+                        }
+                        let count = flushed.get() + buf.len() - start_bytes;
+                        // Bash diagnoses a readonly destination but keeps
+                        // formatting and does not change printf's status.
+                        let _ = sh.set_var(name, count.to_string());
+                    }
+                    continue;
+                }
                 b'c' => {
                     ai += 1;
                     // An empty or missing argument is a NUL byte, as C's.
