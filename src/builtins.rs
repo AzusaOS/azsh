@@ -228,17 +228,26 @@ fn return_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     } else {
         sh.default_exit_status()
     };
-    let n = num_arg(sh, "return", a.get(1), status as i64)?;
+    let n = num_arg(sh, "return", after_options(a).first(), status as i64)?;
     Err(Flow::Return((n & 0xff) as i32))
 }
 
+/// Builtins with a single optional number accept an explicit end of options.
+fn after_options(a: &[Vec<u8>]) -> &[Vec<u8>] {
+    if a.get(1).is_some_and(|arg| arg == b"--") {
+        &a[2..]
+    } else {
+        &a[1..]
+    }
+}
+
 fn loop_count(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
-    let n = num_arg(sh, name, a.get(1), 1)?;
+    let n = num_arg(sh, name, after_options(a).first(), 1)?;
     if n < 1 {
         sh.error(format!("{name}: {n}: loop count out of range"));
         return Err(Flow::Error(1));
     }
-    Ok((n as u32).min(sh.loop_depth.max(1)))
+    Ok(n.min(i64::from(sh.loop_depth.max(1))) as u32)
 }
 
 fn break_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {

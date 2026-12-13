@@ -996,3 +996,25 @@ fn wait_checks_the_destination_before_consuming_a_child() {
     );
     assert_eq!(status, 3);
 }
+
+#[test]
+fn control_builtins_accept_end_of_options_before_a_count() {
+    check(
+        r#"for i in a b; do echo "$i"; break --; done
+for i in a b; do for j in 1 2; do echo "$i$j"; continue -- 2; done; done
+for i in a b; do for j in 1 2; do echo "$i$j"; break -- 2; done; done
+f() { return -- 7; }; f; echo $?"#,
+        "a\na1\nb1\na1\n7\n",
+        0,
+    );
+}
+
+#[test]
+fn explicit_posix_mode_keeps_an_existing_variable_value() {
+    check(
+        r#"POSIXLY_CORRECT=custom; set -o posix; echo "$POSIXLY_CORRECT"
+set +o posix; echo "${POSIXLY_CORRECT-unset}"; set -o posix; echo "$POSIXLY_CORRECT""#,
+        "custom\nunset\ny\n",
+        0,
+    );
+}
