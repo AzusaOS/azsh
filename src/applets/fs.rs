@@ -26,8 +26,10 @@ fn usage(name: &str, msg: impl AsRef<str>) -> i32 {
 }
 
 /// Writes `line` and a newline to standard output (verbose reports).
-fn say(line: &str) {
-    let _ = sys::write_all(1, format!("{line}\n").as_bytes());
+#[must_use]
+fn say(name: &str, mut line: String) -> i32 {
+    line.push('\n');
+    i32::from(!super::write_output(name, line.as_bytes()))
 }
 
 /// Handles `--help` and `--version` (options `h` and `V`).
@@ -130,7 +132,8 @@ pub fn mkdir(argv: &[Vec<u8>]) -> i32 {
                     Ok(()) => {
                         let _ = fs::set_permissions(&cur[..], fs::Permissions::from_mode(anc_mode));
                         if verbose {
-                            say(&format!("mkdir: created directory {}", qf(&cur)));
+                            status |=
+                                say("mkdir", format!("mkdir: created directory {}", qf(&cur)));
                         }
                     }
                     Err(e) if e.raw_os_error() == EEXIST => {}
@@ -145,7 +148,7 @@ pub fn mkdir(argv: &[Vec<u8>]) -> i32 {
         match fs::create_dir(&d[..]) {
             Ok(()) => {
                 if verbose {
-                    say(&format!("mkdir: created directory {}", qf(&d)));
+                    status |= say("mkdir", format!("mkdir: created directory {}", qf(&d)));
                 }
                 if let Some(m) = mode
                     && let Err(e) = fs::set_permissions(&d[..], fs::Permissions::from_mode(m))
@@ -191,7 +194,7 @@ pub fn rmdir(argv: &[Vec<u8>]) -> i32 {
     let mut status = 0;
     for d in ops {
         if verbose {
-            say(&format!("rmdir: removing directory, {}", qf(&d)));
+            status |= say("rmdir", format!("rmdir: removing directory, {}", qf(&d)));
         }
         if let Err(e) = fs::remove_dir(&d[..]) {
             if !(ignore && not_empty(&e)) {
@@ -215,7 +218,7 @@ pub fn rmdir(argv: &[Vec<u8>]) -> i32 {
                 break;
             }
             if verbose {
-                say(&format!("rmdir: removing directory, {}", qf(&p)));
+                status |= say("rmdir", format!("rmdir: removing directory, {}", qf(&p)));
             }
             if let Err(e) = fs::remove_dir(&p[..]) {
                 if !(ignore && not_empty(&e)) {
@@ -287,24 +290,23 @@ fn kind_name(m: &fs::Metadata) -> &'static str {
     }
 }
 
-/// Removes a non-directory. False when it was kept.
-fn rm_file(o: &RmOpts, p: &[u8], m: &fs::Metadata) -> bool {
+/// Removes a non-directory. Returns (removed, failed) so a reporting
+/// error does not prevent removal of the now-empty parent.
+fn rm_file(o: &RmOpts, p: &[u8], m: &fs::Metadata) -> (bool, bool) {
     if o.interactive && !ask(&format!("rm: remove {} {}? ", kind_name(m), qf(p))) {
-        return false;
+        return (false, false);
     }
     match fs::remove_file(p) {
-        Ok(()) => {
-            if o.verbose {
-                say(&format!("removed {}", qf(p)));
-            }
-            true
-        }
+        Ok(()) => (
+            true,
+            o.verbose && say("rm", format!("removed {}", qf(p))) != 0,
+        ),
         Err(e) => {
             err(
                 "rm",
                 format!("cannot remove {}: {}", qf(p), sys::strerror(e)),
             );
-            false
+            (false, true)
         }
     }
 }
@@ -359,8 +361,7 @@ fn rm_tree(o: &RmOpts, p: &[u8], device: u64) -> (bool, bool) {
         } else if m.is_dir() {
             rm_tree(o, &c, device)
         } else {
-            let g = rm_file(o, &c, &m);
-            (g, !g && !o.interactive)
+            rm_file(o, &c, &m)
         };
         all &= gone;
         failed |= bad;
@@ -374,7 +375,7 @@ fn rm_tree(o: &RmOpts, p: &[u8], device: u64) -> (bool, bool) {
     match fs::remove_dir(p) {
         Ok(()) => {
             if o.verbose {
-                say(&format!("removed directory {}", qf(p)));
+                failed |= say("rm", format!("removed directory {}", qf(p))) != 0;
             }
             (true, failed)
         }
@@ -556,7 +557,7 @@ pub fn rm(argv: &[Vec<u8>]) -> i32 {
                 match fs::remove_dir(&p[..]) {
                     Ok(()) => {
                         if o.verbose {
-                            say(&format!("removed directory {}", qf(&p)));
+                            status |= say("rm", format!("removed directory {}", qf(&p)));
                         }
                     }
                     Err(e) => {
@@ -571,7 +572,7 @@ pub fn rm(argv: &[Vec<u8>]) -> i32 {
                 err("rm", format!("cannot remove {}: Is a directory", qf(&p)));
                 status = 1;
             }
-        } else if !rm_file(&o, &p, &m) && !o.interactive {
+        } else if rm_file(&o, &p, &m).1 {
             status = 1;
         }
     }
@@ -1038,10 +1039,7 @@ fn copy_one(o: &mut CpOpts, src: &[u8], dst: &[u8]) -> bool {
         if looping && let Ok(m) = fs::metadata(dst) {
             o.guard = Some((m.device(), m.inode(), src.to_vec(), dst.to_vec()));
         }
-        if o.verbose {
-            say(&format!("{} -> {}", qf(src), qf(dst)));
-        }
-        let mut ok = true;
+        let mut ok = !o.verbose || say(name, format!("{} -> {}", qf(src), qf(dst))) == 0;
         // -x still creates the mount point, without copying its contents.
         if !o.one_file_system || o.ancestors.last().is_none_or(|p| p.0 == sm.device()) {
             let mut names = Vec::new();
@@ -1134,6 +1132,7 @@ fn copy_one(o: &mut CpOpts, src: &[u8], dst: &[u8]) -> bool {
     {
         return true;
     }
+    let mut report_status = 0;
     if let Some(d) = &dm {
         let unlink = o.remove_destination
             || previous.is_some()
@@ -1151,7 +1150,7 @@ fn copy_one(o: &mut CpOpts, src: &[u8], dst: &[u8]) -> bool {
                 return false;
             }
             if o.verbose {
-                say(&format!("removed {}", qf(dst)));
+                report_status = say(name, format!("removed {}", qf(dst)));
             }
         } else if d.is_symlink() && dm_follow.is_none() && !o.hard && !o.soft {
             err(
@@ -1223,10 +1222,10 @@ fn copy_one(o: &mut CpOpts, src: &[u8], dst: &[u8]) -> bool {
             o.links.insert(id, dst.to_vec());
         }
     }
-    if ok && o.verbose {
-        say(&format!("{} -> {}", qf(src), qf(dst)));
+    if ok && o.verbose && report_status == 0 {
+        report_status = say(name, format!("{} -> {}", qf(src), qf(dst)));
     }
-    ok
+    ok && report_status == 0
 }
 
 /// `cp [-RrapdLPHfinuvlsTx] [-t DIR] SRC... DST`
@@ -1553,7 +1552,7 @@ pub fn mv(argv: &[Vec<u8>]) -> i32 {
             }
         }
         if verbose {
-            say(&format!("renamed {} -> {}", qf(&s), qf(&d)));
+            status |= say("mv", format!("renamed {} -> {}", qf(&s), qf(&d)));
         }
     }
     status
@@ -1841,7 +1840,7 @@ pub fn ln(argv: &[Vec<u8>]) -> i32 {
             Ok(()) => {
                 if verbose {
                     let arrow = if symbolic { "->" } else { "=>" };
-                    say(&format!("{} {arrow} {}", qf(&d), qf(&link_target)));
+                    status |= say("ln", format!("{} {arrow} {}", qf(&d), qf(&link_target)));
                 }
             }
             Err(e) => {
@@ -2209,18 +2208,20 @@ fn chmod_one(o: &ChmodOpts, path: &[u8], spec: &ModeSpec, top: bool) -> i32 {
         Ok(()) => {
             if o.verbose || (o.changes && old != new) {
                 if old == new {
-                    say(&format!(
-                        "mode of {} retained as {}",
-                        qf(path),
-                        mode_desc(new)
-                    ));
+                    status |= say(
+                        "chmod",
+                        format!("mode of {} retained as {}", qf(path), mode_desc(new)),
+                    );
                 } else {
-                    say(&format!(
-                        "mode of {} changed from {} to {}",
-                        qf(path),
-                        mode_desc(old),
-                        mode_desc(new)
-                    ));
+                    status |= say(
+                        "chmod",
+                        format!(
+                            "mode of {} changed from {} to {}",
+                            qf(path),
+                            mode_desc(old),
+                            mode_desc(new)
+                        ),
+                    );
                 }
             }
         }
@@ -3489,6 +3490,15 @@ pub fn mktemp(argv: &[Vec<u8>]) -> i32 {
         let mut out = path;
         out.push(b'\n');
         if !super::write_output("mktemp", &out) {
+            // An unreported temporary path is useless to the caller.
+            out.pop();
+            if !dry {
+                if dir_mode {
+                    let _ = fs::remove_dir(&out[..]);
+                } else {
+                    let _ = fs::remove_file(&out[..]);
+                }
+            }
             return 1;
         }
         return 0;
@@ -3515,7 +3525,7 @@ fn id_by_name(name: &[u8], group: bool) -> Option<u32> {
 
 /// Creates `dir` and its missing parents, mode 0755 (`install -d`,
 /// `-D`); `verbose` reports each.
-fn install_dirs(dir: &[u8], verbose: bool) -> Result<(), (Vec<u8>, sys::Error)> {
+fn install_dirs(dir: &[u8], verbose: bool, status: &mut i32) -> Result<(), (Vec<u8>, sys::Error)> {
     let trimmed = trim_slashes(dir);
     let mut cur = Vec::new();
     for (i, comp) in trimmed.split(|&b| b == b'/').enumerate() {
@@ -3530,7 +3540,10 @@ fn install_dirs(dir: &[u8], verbose: bool) -> Result<(), (Vec<u8>, sys::Error)> 
             Ok(()) => {
                 let _ = fs::set_permissions(&cur[..], fs::Permissions::from_mode(0o755));
                 if verbose {
-                    say(&format!("install: creating directory {}", qf(&cur)));
+                    *status |= say(
+                        "install",
+                        format!("install: creating directory {}", qf(&cur)),
+                    );
                 }
             }
             Err(e)
@@ -3648,7 +3661,7 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
         }
         let mut status = 0;
         for d in &ops {
-            match install_dirs(d, verbose) {
+            match install_dirs(d, verbose, &mut status) {
                 Ok(()) => {
                     if !finish(d) {
                         status = 1;
@@ -3665,6 +3678,7 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
         }
         return status;
     }
+    let mut status = 0;
     let target = value(b't');
     if parents {
         // -D: the leading directories of the destination.
@@ -3679,7 +3693,7 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
             _ => None,
         };
         if let Some(dir) = dir
-            && let Err((p, e)) = install_dirs(&dir, verbose)
+            && let Err((p, e)) = install_dirs(&dir, verbose, &mut status)
         {
             err(
                 "install",
@@ -3691,7 +3705,6 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
     let Some(list) = pairs("install", &ops, target.as_deref(), has(b'T'), true) else {
         return 1;
     };
-    let mut status = 0;
     for (src, dst) in list {
         let m = match fs::metadata(&src[..]) {
             Ok(m) => m,
@@ -3824,17 +3837,15 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
         }
         if verbose {
             if let Some(b) = backup {
-                say(&format!(
-                    "{} -> {} (backup: {})",
-                    qf(&src),
-                    qf(&dst),
-                    qf(&b)
-                ));
+                status |= say(
+                    "install",
+                    format!("{} -> {} (backup: {})", qf(&src), qf(&dst), qf(&b)),
+                );
             } else {
                 if existing.is_some() {
-                    say(&format!("removed {}", qf(&dst)));
+                    status |= say("install", format!("removed {}", qf(&dst)));
                 }
-                say(&format!("{} -> {}", qf(&src), qf(&dst)));
+                status |= say("install", format!("{} -> {}", qf(&src), qf(&dst)));
             }
         }
     }

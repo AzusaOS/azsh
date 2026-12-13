@@ -263,6 +263,15 @@ fn output_failures_set_status_and_report_an_error() {
         &["wc", "f"],
         &["cat", "f"],
         &["sed", "s/a/x/", "f"],
+        &["mktemp", "file.XXX"],
+        &["mktemp", "-d", "dir.XXX"],
+        &["mkdir", "-v", "dir"],
+        &["cp", "-v", "f", "copy"],
+        &["mv", "-v", "copy", "dir"],
+        &["install", "-v", "f", "installed"],
+        &["ln", "-v", "installed", "another"],
+        &["chmod", "-v", "600", "another"],
+        &["rm", "-rv", "dir"],
     ] {
         let out = d
             .command(args)
@@ -281,6 +290,9 @@ fn output_failures_set_status_and_report_an_error() {
             "{args:?}: {out:?}"
         );
     }
+    assert!(!d.path("dir").exists());
+    assert_eq!(fs::read(d.path("another")).unwrap(), b"data\n");
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 3);
     d.run(&["find", ".", "-fprint", "/dev/full"], 1);
 }
 
