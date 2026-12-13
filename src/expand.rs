@@ -772,9 +772,7 @@ impl Shell {
             let piece = self.expand_string(&vec![part.clone()])?;
             if matches!(
                 part,
-                WordPart::Quoted(_)
-                    | WordPart::DQuote(_)
-                    | WordPart::Tilde(_)
+                WordPart::Quoted(_) | WordPart::DQuote(_) | WordPart::Tilde(_)
             ) {
                 for c in piece {
                     if matches!(c, b'&' | b'\\') {
