@@ -1992,8 +1992,9 @@ mod tests {
             eof: false,
         });
         let mut out = Vec::new();
+        // `run` closes `r` at end of input: closing it again here could
+        // close a descriptor another test thread has just opened.
         run(&cmds, &mut st, &mut input, &mut out);
-        sys::close(r);
         String::from_utf8(out).unwrap()
     }
 
