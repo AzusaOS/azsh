@@ -136,6 +136,8 @@ pub struct Parser<'a> {
     extglob: bool,
     /// A syntax error occurred within a current-shell substitution.
     substitution_error: bool,
+    /// An operator where an array element should have been.
+    invalid_array_item: bool,
     /// Reading the right side of `[[ =~ ]]`: `(`, `)` and `|` are text.
     regex: bool,
     /// The last line number computed, and where: lines are counted from
@@ -186,6 +188,7 @@ impl<'a> Parser<'a> {
             pending: Vec::new(),
             extglob: false,
             substitution_error: false,
+            invalid_array_item: false,
             regex: false,
             line_cache: Cell::new((0, 1)),
             aliases: None,
@@ -1688,6 +1691,7 @@ impl<'a> Parser<'a> {
                 value = head;
             }
             if value.is_empty() && key.is_none() {
+                self.invalid_array_item = true;
                 return self.unexpected();
             }
             let value = if key.is_some() {
@@ -2798,6 +2802,8 @@ pub struct Reader {
     last: usize,
     splices: usize,
     substitution_error: bool,
+    /// Position and line after a malformed compound assignment.
+    array_recovery: Option<(usize, usize)>,
     first_line: usize,
     /// A position and its line number, so that lines are not counted
     /// from the start for every command.
@@ -2815,6 +2821,7 @@ impl Reader {
             last: 0,
             splices: 0,
             substitution_error: false,
+            array_recovery: None,
             first_line: 1,
             line_at: (0, 1),
         }
@@ -2841,6 +2848,19 @@ impl Reader {
     /// Whether the last syntax error was inside `${ list; }` or `${| list; }`.
     pub fn substitution_syntax_error(&self) -> bool {
         self.substitution_error
+    }
+
+    /// After an unexpected operator in a compound assignment, discard
+    /// the rest of its input line. Other syntax errors do not recover here.
+    pub fn recover_compound_assignment(&mut self) -> bool {
+        let Some(next) = self.array_recovery.take() else {
+            return false;
+        };
+        self.last = self.pos;
+        self.pos = next.0;
+        self.line_at = next;
+        self.spans.retain(|s| s.end > self.pos);
+        true
     }
 
     /// The line `n` (1-based) of the input, for error messages.
@@ -2872,6 +2892,14 @@ impl Reader {
             }
             let r = p.next_command();
             self.substitution_error = r.is_err() && p.substitution_error;
+            self.array_recovery = (r.is_err() && p.invalid_array_item).then(|| {
+                let rest = &p.src[p.pos..];
+                let pos = rest
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(p.src.len(), |n| p.pos + n + 1);
+                (pos, p.line() + p.newlines(p.pos, pos))
+            });
             let Some(sp) = p.splice.take() else {
                 self.splices = 0;
                 if r.is_ok() {

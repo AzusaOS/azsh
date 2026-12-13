@@ -231,3 +231,20 @@ fn posix_inherit_errexit_can_be_disabled() {
 x=$(false; echo subshell); y=${ false; echo current; }; echo "$x:$y""#);
     assert_eq!((o.as_str(), s), ("subshell:current\n", 0), "{e}");
 }
+
+#[test]
+fn invalid_array_operators_discard_only_the_offending_input_line() {
+    let (out, err, code) =
+        run("a=(first & second); echo skipped\necho \"$? $LINENO\"\necho reached");
+    assert_eq!((out.as_str(), code), ("1 2\nreached\n", 0), "{err}");
+    assert!(
+        err.contains("line 1: syntax error near unexpected token"),
+        "{err}"
+    );
+    let (out, err, code) = run("a=(first\n | second)\necho \"$? $LINENO\"");
+    assert_eq!((out.as_str(), code), ("1 3\n", 0), "{err}");
+    assert!(err.contains("line 2: syntax error near unexpected token"));
+    assert_eq!(run("a=(one ; two)").2, 1);
+    assert_eq!(run("set -e\na=(one ; two)\necho skipped").2, 2);
+    assert_eq!(run("set -o posix\na=(one ; two)\necho skipped").2, 127);
+}

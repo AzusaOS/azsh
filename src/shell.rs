@@ -516,6 +516,13 @@ impl Shell {
                 Ok(None) => return Ok(self.status),
                 Err(e) => {
                     self.syntax_error_in(&e, &parser);
+                    if !self.opts.errexit && parser.recover_compound_assignment() {
+                        if self.opts.posix {
+                            return Err(self.fatal());
+                        }
+                        self.status = 1;
+                        continue;
+                    }
                     if e.msg == crate::parser::HEREDOC_MAX_MSG {
                         return Err(Flow::Exit(if kind == TextKind::Nested { 1 } else { 2 }));
                     }
