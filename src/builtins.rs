@@ -1545,6 +1545,54 @@ fn parse_timeout(s: &[u8]) -> Option<std::time::Duration> {
     Some(std::time::Duration::new(secs, nanos))
 }
 
+/// `read` and `printf -v` accept a variable name or an array element.
+/// Parsing a target must not evaluate its subscript. Expand it once, at
+/// assignment time, when preceding fields may already have changed it.
+pub(crate) enum AssignmentTarget<'a> {
+    Variable(&'a [u8]),
+    Element(&'a [u8], &'a [u8], crate::ast::Word),
+}
+
+impl<'a> AssignmentTarget<'a> {
+    pub(crate) fn parse(name: &'a [u8]) -> Option<Self> {
+        if is_name(name) {
+            return Some(Self::Variable(name));
+        }
+        let (base, sub) = crate::vars::split_subscript(name)?;
+        if !is_name(base) || sub.is_empty() {
+            return None;
+        }
+        Some(Self::Element(
+            base,
+            sub,
+            crate::parser::parse_subscript(sub)?,
+        ))
+    }
+
+    pub(crate) fn assign(self, sh: &mut Shell, builtin: &str, value: Vec<u8>) -> Result<(), Flow> {
+        sh.assigning_builtin(builtin, |sh| match self {
+            Self::Variable(name) => sh.set_var(name, value),
+            Self::Element(name, raw, word) => {
+                let assoc = sh.is_assoc(name);
+                let sub = if assoc && sh.shopt.assoc_expand_once {
+                    raw.to_vec()
+                } else {
+                    sh.expand_string(&word)?
+                };
+                if !assoc && matches!(sub.as_slice(), b"@" | b"*") {
+                    sh.error(format!(
+                        "{}[{}]: bad array subscript",
+                        lossy(name),
+                        lossy(&sub)
+                    ));
+                    return Err(Flow::Error(1));
+                }
+                sh.assign_element(name, &sub, value, false)
+            }
+        })
+    }
+}
+
 /// `read [-rs] [-d delim] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]`
 pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut raw = false;
@@ -1656,17 +1704,32 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         i += 1;
     }
+    if timeout == Some(std::time::Duration::ZERO) {
+        // Only tells whether input is waiting.
+        return Ok(if wait_readable(fd, std::time::Duration::ZERO) {
+            0
+        } else {
+            1
+        });
+    }
     let implicit_reply = i == a.len() && array.is_none();
-    let names: Vec<Vec<u8>> = if i < a.len() {
-        a[i..].to_vec()
-    } else {
-        vec![b"REPLY".to_vec()]
-    };
-    for name in names.iter().chain(array.as_ref()) {
-        if !is_name(name) {
-            sh.error(format!("read: `{}': not a valid identifier", lossy(name)));
-            return Ok(1);
-        }
+    let reply = [b"REPLY".to_vec()];
+    let names = if i < a.len() { &a[i..] } else { &reply };
+    let mut targets = names
+        .iter()
+        .map(|n| (n, AssignmentTarget::parse(n)))
+        .peekable();
+    // Check the first destination before consuming input. Subsequent
+    // destinations are checked as each field is assigned.
+    if let Some((name, None)) = targets.peek() {
+        sh.error(format!("read: `{}': not a valid identifier", lossy(name)));
+        return Ok(1);
+    }
+    if let Some(name) = &array
+        && !is_name(name)
+    {
+        sh.error(format!("read: `{}': not a valid identifier", lossy(name)));
+        return Ok(1);
     }
     // `-e`: the line editor reads the line (the prompt is its own).
     let mut edited: Option<std::collections::VecDeque<u8>> = None;
@@ -1693,20 +1756,6 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         && sys::isatty(fd)
     {
         let _ = sys::write_all(2, p);
-    }
-    if timeout == Some(std::time::Duration::ZERO) {
-        // Only tells whether input is waiting.
-        return Ok(if wait_readable(fd, std::time::Duration::ZERO) {
-            0
-        } else {
-            1
-        });
-    }
-    if nchars == Some(0) {
-        for name in &names {
-            sh.assigning_builtin("read", |sh| sh.set_var(name, Vec::new()))?;
-        }
-        return Ok(0);
     }
     let guard = edited
         .is_none()
@@ -1792,15 +1841,12 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     } else {
         0
     };
-    if exact || implicit_reply {
-        sh.assigning_builtin("read", |sh| sh.set_var(&names[0], line))?;
-        for name in &names[1..] {
-            sh.assigning_builtin("read", |sh| sh.set_var(name, Vec::new()))?;
-        }
-        return Ok(status);
-    }
     // Keep quoted positions separate so all byte values survive splitting.
-    let ifs = sh.ifs();
+    let ifs = if exact || implicit_reply {
+        Vec::new()
+    } else {
+        sh.ifs()
+    };
     let is_sep = |l: &[u8], k: usize| ifs.contains(&l[k]) && escaped.binary_search(&k).is_err();
     let mut pos = 0;
     let ws = |l: &[u8], k: usize| matches!(l[k], b' ' | b'\t' | b'\n') && is_sep(l, k);
@@ -1819,6 +1865,10 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         k
     };
     if let Some(name) = array {
+        if sh.is_assoc(&name) {
+            sh.error(format!("read: {}: not an indexed array", lossy(&name)));
+            return Ok(1);
+        }
         // `read -a`: every field is an element.
         let mut fields = Vec::new();
         loop {
@@ -1838,7 +1888,11 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.assigning_builtin("read", |sh| sh.set_array_var(&name, fields))?;
         return Ok(status);
     }
-    for (n, name) in names.iter().enumerate() {
+    for (n, (name, target)) in targets.enumerate() {
+        let Some(target) = target else {
+            sh.error(format!("read: `{}': not a valid identifier", lossy(name)));
+            return Ok(1);
+        };
         while pos < line.len() && ws(&line, pos) {
             pos += 1;
         }
@@ -1869,19 +1923,9 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             pos = skip_sep(&line, pos);
             v
         };
-        if !is_name(name) {
-            sh.error(format!("read: `{}': not a valid identifier", lossy(name)));
-            return Ok(2);
-        }
-        sh.assigning_builtin("read", |sh| sh.set_var(name, value))?;
+        target.assign(sh, "read", value)?;
     }
-    Ok(if timed_out {
-        142
-    } else if got_eof {
-        1
-    } else {
-        0
-    })
+    Ok(status)
 }
 
 fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {

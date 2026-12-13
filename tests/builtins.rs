@@ -1044,3 +1044,49 @@ printf '%n_'; printf '%n_' ''; echo"#,
     );
     assert_eq!(status, 1);
 }
+
+#[test]
+fn read_assigns_array_destinations_in_order_once() {
+    check(
+        r#"v=(one two); i=0
+read -r 'v[i++]' 'v[i++]' <<< 'new last field'
+echo "$? $i <${v[0]}> <${v[1]}>"
+read -r i 'v[$i+1]' <<< '2 third'; echo "$? ${v[3]}"
+read -r 'v[-1]' <<< changed; echo "${v[3]}"
+declare -A m; k='two words'
+read -r 'm[$k]' <<< value; printf -v 'm[$k]' '%s!' "${m[$k]}"; echo "${m[$k]}""#,
+        "0 2 <new> <last field>\n0 third\nchanged\nvalue!\n",
+        0,
+    );
+}
+
+#[test]
+fn read_exact_and_zero_counts_use_the_requested_destination() {
+    check(
+        r#"i=0; read -r -N3 'a[i++]' 'a[i++]' <<< 'x y z'
+echo "$? $i <${a[0]}> <${a[1]-unset}>"
+read -r -n0 'a[0]' <<< ignored; echo "<${a[0]-unset}>"
+read -r -a a -N4 <<< 'a bc'; echo "${#a[@]} <${a[0]}>"
+read -r -a a -n0 <<< ignored; echo "${#a[@]}""#,
+        "0 2 <x y> <>\n<>\n1 <a bc>\n0\n",
+        0,
+    );
+}
+
+#[test]
+fn read_rejects_invalid_destinations_without_evaluating_them() {
+    let (out, err, status) = run_full(
+        &[
+            "-c",
+            r#"read 'v[]'; echo $?; read -r a 'v[1][2]'; echo "$? <$a>"
+v=(old); read 'v[@]' <<< new; echo "$? ${v[0]}""#,
+        ],
+        "first second\n",
+    );
+    assert_eq!(out, "1\n1 <first>\n1 old\n");
+    assert!(
+        err.contains("not a valid identifier") && err.contains("bad array subscript"),
+        "{err}"
+    );
+    assert_eq!(status, 0);
+}

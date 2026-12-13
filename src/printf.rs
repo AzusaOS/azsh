@@ -4,7 +4,6 @@
 
 use crate::shell::{Exec, Shell, lossy};
 use crate::sys;
-use crate::vars::split_subscript;
 use std::cell::Cell;
 
 mod ext;
@@ -616,27 +615,22 @@ pub fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         return Ok(2);
     };
     // `-v name` or `-v name[subscript]`.
-    let element = var
-        .as_deref()
-        .and_then(split_subscript)
-        .filter(|(b, _)| crate::parser::is_name(b))
-        .map(|(b, s)| (b.to_vec(), s.to_vec()));
-    if let Some(v) = &var
-        && !crate::parser::is_name(v)
-        && element.is_none()
-    {
-        sh.error(format!("printf: `{}': not a valid identifier", lossy(v)));
-        return Ok(2);
-    }
+    let target = match var.as_deref() {
+        None => None,
+        Some(v) => match crate::builtins::AssignmentTarget::parse(v) {
+            Some(target) => Some(target),
+            None => {
+                sh.error(format!("printf: `{}': not a valid identifier", lossy(v)));
+                return Ok(2);
+            }
+        },
+    };
     let args = &a[i + 1..];
     let mut buf = Vec::new();
     let status = format_to(sh, fmt, args, &mut buf, var.is_none());
-    match var {
-        Some(v) => {
-            sh.assigning_builtin("printf", |sh| match element {
-                Some((name, sub)) => sh.assign_element(&name, &sub, buf, false),
-                None => sh.set_var(&v, buf),
-            })?;
+    match target {
+        Some(target) => {
+            target.assign(sh, "printf", buf)?;
             Ok(status)
         }
         None => {
