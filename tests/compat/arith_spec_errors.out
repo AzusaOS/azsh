@@ -1,0 +1,514 @@
+x: line 1: 08: value too great for base (error token is "08")
+[1]
+x: line 1: 09: value too great for base (error token is "09")
+[1]
+x: line 1: 0xg: value too great for base (error token is "0xg")
+[1]
+x: line 1: 2#2: value too great for base (error token is "2#2")
+[1]
+x: line 1: 2#12: value too great for base (error token is "2#12")
+[1]
+x: line 1: 36#@: value too great for base (error token is "36#@")
+[1]
+x: line 1: 37#Z: value too great for base (error token is "37#Z")
+[1]
+x: line 1: 62#@: value too great for base (error token is "62#@")
+[1]
+x: line 1: 63#_: value too great for base (error token is "63#_")
+[1]
+x: line 1: 10#a: value too great for base (error token is "10#a")
+[1]
+x: line 1: 1a: value too great for base (error token is "1a")
+[1]
+x: line 1: 12abc: value too great for base (error token is "12abc")
+[1]
+x: line 1: 1_000: value too great for base (error token is "1_000")
+[1]
+x: line 1: 0x_1: value too great for base (error token is "0x_1")
+[1]
+x: line 1: 1@: value too great for base (error token is "1@")
+[1]
+x: line 1: 0x1@: value too great for base (error token is "0x1@")
+[1]
+x: line 1: 012_: value too great for base (error token is "012_")
+[1]
+x: line 1: 1e3: value too great for base (error token is "1e3")
+[1]
+x: line 1: 0b101: value too great for base (error token is "0b101")
+[1]
+x: line 1: 08#1: value too great for base (error token is "08#1")
+[1]
+x: line 1: 65#1: invalid arithmetic base (error token is "65#1")
+[1]
+x: line 1: 1#0: invalid arithmetic base (error token is "1#0")
+[1]
+x: line 1: 1#: invalid arithmetic base (error token is "1#")
+[1]
+x: line 1: 100#1: invalid arithmetic base (error token is "100#1")
+[1]
+x: line 1: 99999999999999999999#1: invalid arithmetic base (error token is "99999999999999999999#1")
+[1]
+x: line 1: 0#1: invalid number (error token is "0#1")
+[1]
+x: line 1: 00#1: invalid number (error token is "00#1")
+[1]
+x: line 1: 07#1: invalid number (error token is "07#1")
+[1]
+x: line 1: 010#5: invalid number (error token is "010#5")
+[1]
+x: line 1: 0x10#5: invalid number (error token is "0x10#5")
+[1]
+x: line 1: 0x#: invalid number (error token is "0x#")
+[1]
+x: line 1: 2#1#1: invalid number (error token is "2#1#1")
+[1]
+x: line 1: 10#1#2: invalid number (error token is "10#1#2")
+[1]
+x: line 1: 10#: invalid integer constant (error token is "10#")
+[1]
+x: line 1: 64#: invalid integer constant (error token is "64#")
+[1]
+x: line 1: 3#: invalid integer constant (error token is "3#")
+[1]
+x: line 1: 10#: invalid integer constant (error token is "10#")
+[1]
+x: line 1: 10#: invalid integer constant (error token is "10#")
+[1]
+x: line 1: 10#: invalid integer constant (error token is "10#")
+[1]
+x: line 1: 1 + 10#: invalid integer constant (error token is "10#")
+[1]
+x: line 1: 1 + 10#: invalid integer constant (error token is "10#")
+[1]
+x: line 1: 1 + 65#1: invalid arithmetic base (error token is "65#1")
+[1]
+x: line 1: 1 + 08: value too great for base (error token is "08")
+[1]
+x: line 1: 1 + 1#1: invalid arithmetic base (error token is "1#1")
+[1]
+x: line 1: 1 + 0#1: invalid number (error token is "0#1")
+[1]
+x: line 1: 1 + 0x1g: value too great for base (error token is "0x1g")
+[1]
+x: line 1: 1 + 2#3: value too great for base (error token is "2#3")
+[1]
+x: line 1: 1.5: arithmetic syntax error: invalid arithmetic operator (error token is ".5")
+[1]
+x: line 1: 1+1.5+2: arithmetic syntax error: invalid arithmetic operator (error token is ".5+2")
+[1]
+x: line 1: 2#1.5: arithmetic syntax error: invalid arithmetic operator (error token is ".5")
+[1]
+x: line 1: 0x 1: arithmetic syntax error in expression (error token is "1")
+[1]
+x: line 1: #1: arithmetic syntax error: operand expected (error token is "#1")
+[1]
+x: line 1: #: arithmetic syntax error: operand expected (error token is "#")
+[1]
+x: line 1: 1 + : arithmetic syntax error: operand expected (error token is "+ ")
+[1]
+x: line 1: 1 + * 2: arithmetic syntax error: operand expected (error token is "* 2")
+[1]
+x: line 1: 1 2 3: arithmetic syntax error in expression (error token is "2 3")
+[1]
+x: line 1: 1 + 2 3 + 4: arithmetic syntax error in expression (error token is "3 + 4")
+[1]
+x: line 1: 1 +   : arithmetic syntax error: operand expected (error token is "+   ")
+[1]
+x: line 1: 1+: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: +: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: -: arithmetic syntax error: operand expected (error token is "-")
+[1]
+x: line 1: *: arithmetic syntax error: operand expected (error token is "*")
+[1]
+x: line 1: * 2: arithmetic syntax error: operand expected (error token is "* 2")
+[1]
+x: line 1: %: arithmetic syntax error: operand expected (error token is "%")
+[1]
+x: line 1: 1 % : arithmetic syntax error: operand expected (error token is "% ")
+[1]
+x: line 1: !: arithmetic syntax error: operand expected (error token is "!")
+[1]
+x: line 1: ~: arithmetic syntax error: operand expected (error token is "~")
+[1]
+x: line 1: ++: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: --: arithmetic syntax error: operand expected (error token is "-")
+[1]
+x: line 1: 5++: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: 5--: arithmetic syntax error: operand expected (error token is "-")
+[1]
+x: line 1: 5++ : arithmetic syntax error: operand expected (error token is "+ ")
+[1]
+x: line 1: (x)++: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: x++++: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: x++ ++: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: x++--: arithmetic syntax error: operand expected (error token is "-")
+[1]
+x: line 1: x++5: arithmetic syntax error in expression (error token is "5")
+[1]
+x: line 1: x--5: arithmetic syntax error in expression (error token is "5")
+[1]
+x: line 1: x++y: arithmetic syntax error in expression (error token is "y")
+[1]
+x: line 1: x ++y: arithmetic syntax error in expression (error token is "y")
+[1]
+x: line 1: ++x++: ++: assignment requires lvalue (error token is "++")
+[1]
+x: line 1: 1 ; 2: arithmetic syntax error: invalid arithmetic operator (error token is "; 2")
+[1]
+x: line 1: 1 ; : arithmetic syntax error: invalid arithmetic operator (error token is "; ")
+[1]
+x: line 1: 1 { 2: arithmetic syntax error: invalid arithmetic operator (error token is "{ 2")
+[1]
+x: line 1: 1 ] 2: arithmetic syntax error: invalid arithmetic operator (error token is "] 2")
+[1]
+x: line 1: 1 \ 2: arithmetic syntax error: invalid arithmetic operator (error token is "\ 2")
+[1]
+x: line 1: 1 . 2: arithmetic syntax error: invalid arithmetic operator (error token is ". 2")
+[1]
+x: line 1: 1 $ 2: arithmetic syntax error: invalid arithmetic operator (error token is "$ 2")
+[1]
+x: line 1: 1 @ 2: arithmetic syntax error: invalid arithmetic operator (error token is "@ 2")
+[1]
+x: line 1: 1 @: arithmetic syntax error: invalid arithmetic operator (error token is "@")
+[1]
+x: line 1: 1 + ;: arithmetic syntax error: operand expected (error token is ";")
+[1]
+x: line 1: ;: arithmetic syntax error: operand expected (error token is ";")
+[1]
+x: line 1: ]: arithmetic syntax error: operand expected (error token is "]")
+[1]
+x: line 1: [: arithmetic syntax error: operand expected (error token is "[")
+[1]
+x: line 1: .: arithmetic syntax error: operand expected (error token is ".")
+[1]
+x: line 1: $: arithmetic syntax error: operand expected (error token is "$")
+[1]
+x: line 1: @: arithmetic syntax error: operand expected (error token is "@")
+[1]
+x: line 1: 1 + @ 2: arithmetic syntax error: operand expected (error token is "@ 2")
+[1]
+x: line 1: 1 + {: arithmetic syntax error: operand expected (error token is "{")
+[1]
+x: line 1: é: arithmetic syntax error: operand expected (error token is "é")
+[1]
+x: line 1: 1 + é: arithmetic syntax error: operand expected (error token is "é")
+[1]
+x: line 1: 1 é: arithmetic syntax error: invalid arithmetic operator (error token is "é")
+[1]
+x: line 1: '1': arithmetic syntax error: operand expected (error token is "'1'")
+[1]
+x: line 1: 1 '2': arithmetic syntax error: invalid arithmetic operator (error token is "'2'")
+[1]
+x: line 1: $x: arithmetic syntax error: operand expected (error token is "$x")
+[1]
+x: line 1: \x : arithmetic syntax error: operand expected (error token is "\x ")
+[1]
+x: line 1: 1 \+ 2: arithmetic syntax error: invalid arithmetic operator (error token is "\+ 2")
+[1]
+x: line 1: 1: arithmetic syntax error: invalid arithmetic operator (error token is "")
+[1]
+x: line 1: 1+2: arithmetic syntax error: invalid arithmetic operator (error token is "+2")
+[1]
+x: line 1: 1: arithmetic syntax error: invalid arithmetic operator (error token is "")
+[1]
+x: line 1: 1: arithmetic syntax error: invalid arithmetic operator (error token is "")
+[1]
+x: line 1: a [1]: arithmetic syntax error: invalid arithmetic operator (error token is "[1]")
+[1]
+x: line 1: 1 [2]: arithmetic syntax error: invalid arithmetic operator (error token is "[2]")
+[1]
+x: line 1: x[1][2]: arithmetic syntax error: invalid arithmetic operator (error token is "[2]")
+[1]
+x: line 1: a[1]b: arithmetic syntax error in expression (error token is "b")
+[1]
+x: line 1: x y: arithmetic syntax error in expression (error token is "y")
+[1]
+x: line 1: x 1: arithmetic syntax error in expression (error token is "1")
+[1]
+x: line 1: 1 x: arithmetic syntax error in expression (error token is "x")
+[1]
+x: line 1: x!: arithmetic syntax error in expression (error token is "!")
+[1]
+x: line 1: 1 ! 2: arithmetic syntax error in expression (error token is "! 2")
+[1]
+x: line 1: 1 !! 2: arithmetic syntax error in expression (error token is "!! 2")
+[1]
+x: line 1: 1 ~ 2: arithmetic syntax error in expression (error token is "~ 2")
+[1]
+x: line 1: (1) (2): arithmetic syntax error in expression (error token is "(2)")
+[1]
+x: line 1: 1 >>> 2: arithmetic syntax error: operand expected (error token is "> 2")
+[1]
+x: line 1: 1 <> 2: arithmetic syntax error: operand expected (error token is "> 2")
+[1]
+x: line 1: 1 !== 1: arithmetic syntax error: operand expected (error token is "= 1")
+[1]
+x: line 1: 1 === 1: arithmetic syntax error: operand expected (error token is "= 1")
+[1]
+x: line 1: x &&= 1: arithmetic syntax error: operand expected (error token is "= 1")
+[1]
+x: line 1: x ||= 1: arithmetic syntax error: operand expected (error token is "= 1")
+[1]
+x: line 1: 1 <<< 2: arithmetic syntax error: operand expected (error token is "< 2")
+[1]
+x: line 1: 1 ^^ 2: arithmetic syntax error: operand expected (error token is "^ 2")
+[1]
+x: line 1: 1 ** * 2: arithmetic syntax error: operand expected (error token is "* 2")
+[1]
+x: line 1: 1 */ 2: arithmetic syntax error: operand expected (error token is "/ 2")
+[1]
+x: line 1: 1 &| 2: arithmetic syntax error: operand expected (error token is "| 2")
+[1]
+x: line 1: 1 && && 2: arithmetic syntax error: operand expected (error token is "&& 2")
+[1]
+x: line 1: 1 || : arithmetic syntax error: operand expected (error token is "|| ")
+[1]
+x: line 1: , 1: arithmetic syntax error: operand expected (error token is ", 1")
+[1]
+x: line 1: 1 ,: arithmetic syntax error: operand expected (error token is ",")
+[1]
+x: line 1: 1 , , 2: arithmetic syntax error: operand expected (error token is ", 2")
+[1]
+x: line 1: x = : arithmetic syntax error: operand expected (error token is "= ")
+[1]
+x: line 1: += 1: arithmetic syntax error: operand expected (error token is "+= 1")
+[1]
+x: line 1: 1 << : arithmetic syntax error: operand expected (error token is "<< ")
+[1]
+x: line 1: 1 ** : arithmetic syntax error: operand expected (error token is "** ")
+[1]
+x: line 1: 1 ? 2: `:' expected for conditional expression (error token is "2")
+[1]
+x: line 1: 1 ? 2 : : expression expected (error token is ": ")
+[1]
+x: line 1: 1 ? 2 :: expression expected (error token is ":")
+[1]
+x: line 1: 1 ? : expression expected (error token is "? ")
+[1]
+x: line 1: 1 ?: expression expected (error token is "?")
+[1]
+x: line 1: 1 ? : 2: expression expected (error token is ": 2")
+[1]
+x: line 1: 1 ?: 2: expression expected (error token is ": 2")
+[1]
+x: line 1: ? 1 : 2: arithmetic syntax error: operand expected (error token is "? 1 : 2")
+[1]
+x: line 1: 1 : 2: arithmetic syntax error in expression (error token is ": 2")
+[1]
+x: line 1: 1 ? 2 : 3 : 4: arithmetic syntax error in expression (error token is ": 4")
+[1]
+x: line 1: 1 ? 2 ; 3: arithmetic syntax error: invalid arithmetic operator (error token is "; 3")
+[1]
+x: line 1: 1 ? 2 : *: arithmetic syntax error: operand expected (error token is "*")
+[1]
+x: line 1: 1 ? * : 2: arithmetic syntax error: operand expected (error token is "* : 2")
+[1]
+x: line 1: 1 ? 2 : ,: arithmetic syntax error: operand expected (error token is ",")
+[1]
+x: line 1: 1 ? , : 3: arithmetic syntax error: operand expected (error token is ", : 3")
+[1]
+x: line 1: 0 ? 2 : : 3: arithmetic syntax error: operand expected (error token is ": 3")
+[1]
+x: line 1: 1 ? 2 , : 3: arithmetic syntax error: operand expected (error token is ": 3")
+[1]
+x: line 1: 1 ? (2 : 3): missing `)' (error token is ": 3)")
+[1]
+x: line 1: (1 ? 2) : 3: `:' expected for conditional expression (error token is ") : 3")
+[1]
+x: line 1: 1 ? 2 ): `:' expected for conditional expression (error token is ")")
+[1]
+x: line 1: 1 ? ): arithmetic syntax error: operand expected (error token is ")")
+[1]
+x: line 1: 1 ? 2 : ): arithmetic syntax error: operand expected (error token is ")")
+[1]
+x: line 1: (1+2: missing `)' (error token is "2")
+[1]
+x: line 1: ((1): missing `)' (error token is ")")
+[1]
+x: line 1: (1: missing `)' (error token is "1")
+[1]
+x: line 1: 1): arithmetic syntax error in expression (error token is ")")
+[1]
+x: line 1: (): arithmetic syntax error: operand expected (error token is ")")
+[1]
+x: line 1: ( ) : arithmetic syntax error: operand expected (error token is ") ")
+[1]
+x: line 1: 1=2: attempted assignment to non-variable (error token is "=2")
+[1]
+x: line 1: 1+=2: attempted assignment to non-variable (error token is "+=2")
+[1]
+x: line 1: 1 = 2: attempted assignment to non-variable (error token is "= 2")
+[1]
+x: line 1: 1 += 2: attempted assignment to non-variable (error token is "+= 2")
+[1]
+x: line 1: (x)=2: attempted assignment to non-variable (error token is "=2")
+[1]
+x: line 1: (x) += 2: attempted assignment to non-variable (error token is "+= 2")
+[1]
+x: line 1: x++ = 3: attempted assignment to non-variable (error token is "= 3")
+[1]
+x: line 1: ++x = 3: attempted assignment to non-variable (error token is "= 3")
+[1]
+x: line 1: x = 1 = 2: attempted assignment to non-variable (error token is "= 2")
+[1]
+x: line 1: x=1=2: attempted assignment to non-variable (error token is "=2")
+[1]
+x: line 1: x = = 3: arithmetic syntax error: operand expected (error token is "= 3")
+[1]
+x: line 1: x+ =2: arithmetic syntax error: operand expected (error token is "=2")
+[1]
+x: line 1: x * = 2: arithmetic syntax error: operand expected (error token is "= 2")
+[1]
+x: line 1: x**=2: arithmetic syntax error: operand expected (error token is "=2")
+[1]
+x: line 1: 1 =< 2: attempted assignment to non-variable (error token is "=< 2")
+[1]
+x: line 1: 1 => 2: attempted assignment to non-variable (error token is "=> 2")
+[1]
+x: line 1: 1 =! 2: attempted assignment to non-variable (error token is "=! 2")
+[1]
+x: line 1: 0 && x=1: attempted assignment to non-variable (error token is "=1")
+[1]
+x: line 1: 1 ? 2 : x=3: attempted assignment to non-variable (error token is "=3")
+[1]
+x: line 1: 1 ? x=1 : y=2: attempted assignment to non-variable (error token is "=2")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1%0: division by 0 (error token is "0")
+[1]
+x: line 1: 0/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0 + 5: division by 0 (error token is "0 + 5")
+[1]
+x: line 1: 1/0*5: division by 0 (error token is "0*5")
+[1]
+x: line 1: 1/0 *5: division by 0 (error token is "0 *5")
+[1]
+x: line 1: (1/0): division by 0 (error token is "0)")
+[1]
+x: line 1: ( 1/0 ) + 2: division by 0 (error token is "0 ) + 2")
+[1]
+x: line 1: 1/0, 2: division by 0 (error token is "0, 2")
+[1]
+x: line 1: 8 / (0): division by 0 (error token is "(0)")
+[1]
+x: line 1: 8 % (0): division by 0 (error token is "(0)")
+[1]
+x: line 1: x=0, 1 / x : division by 0 (error token is "x ")
+[1]
+x: line 1: 1 / x + 2: division by 0 (error token is "x + 2")
+[1]
+x: line 1: 7 % 0 ? 1 : 2: division by 0 (error token is "0 ? 1 : 2")
+[1]
+x: line 1: 1/0 ** 2: division by 0 (error token is "0 ** 2")
+[1]
+x: line 1: 1 ? 1/0 : 2: division by 0 (error token is "0 : 2")
+[1]
+x: line 1: y = 5 / 0 + 2: division by 0 (error token is "0 + 2")
+[1]
+x: line 1: 1 / 0x0: division by 0 (error token is "0x0")
+[1]
+x: line 1: 1 / 00 : division by 0 (error token is "00 ")
+[1]
+x: line 1: 4 / 2 / 0: division by 0 (error token is "0")
+[1]
+x: line 1: z /= 0: division by 0 (error token is "0")
+[1]
+x: line 1: x%=0: division by 0 (error token is "0")
+[1]
+x: line 1: 2**-1: exponent less than 0 (error token is "1")
+[1]
+x: line 1: 0**-1: exponent less than 0 (error token is "1")
+[1]
+x: line 1: 1**-5: exponent less than 0 (error token is "5")
+[1]
+x: line 1: (-1)**-1: exponent less than 0 (error token is "1")
+[1]
+x: line 1: (-3)**-2: exponent less than 0 (error token is "2")
+[1]
+x: line 1: 2**-1 + 3: exponent less than 0 (error token is "+ 3")
+[1]
+x: line 1: 2 ** -1 * 3: exponent less than 0 (error token is "* 3")
+[1]
+x: line 1: 2**(-1): exponent less than 0 (error token is ")")
+[1]
+x: line 1: 2**(-1) : exponent less than 0 (error token is ") ")
+[1]
+x: line 1: (2**-1): exponent less than 0 (error token is ")")
+[1]
+x: line 1: 0 && 08: value too great for base (error token is "08")
+[1]
+x: line 1: 0 && 2#9: value too great for base (error token is "2#9")
+[1]
+x: line 1: 0 && 65#1: invalid arithmetic base (error token is "65#1")
+[1]
+x: line 1: 0 && (1+): arithmetic syntax error: operand expected (error token is ")")
+[1]
+x: line 1: 0 && 1 2: arithmetic syntax error in expression (error token is "2")
+[1]
+x: line 1: a[1: bad array subscript (error token is "a[1")
+[1]
+x: line 1: a[1 + 2: bad array subscript (error token is "a[1 + 2")
+[1]
+x: line 1: x = a[1: bad array subscript (error token is "a[1")
+[1]
+x: line 1: x: expression recursion level exceeded (error token is "x")
+[1]
+x: line 1: y: expression recursion level exceeded (error token is "y")
+[1]
+x: line 1: x+1: expression recursion level exceeded (error token is "x+1")
+[1]
+x: line 1: 1+x: expression recursion level exceeded (error token is "x")
+[1]
+x: line 1: 1 + x * 2: expression recursion level exceeded (error token is "x * 2")
+[1]
+x: line 1: x: expression recursion level exceeded (error token is "x")
+[1]
+x: line 1: x: expression recursion level exceeded (error token is "x")
+[1]
+x: line 1: 1 +: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: 1 +: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: a b: arithmetic syntax error in expression (error token is "b")
+[1]
+x: line 1: 08: value too great for base (error token is "08")
+[1]
+x: line 1: 3;4: arithmetic syntax error: invalid arithmetic operator (error token is ";4")
+[1]
+x: line 1: $y: arithmetic syntax error: operand expected (error token is "$y")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1 + : arithmetic syntax error: operand expected (error token is "+ ")
+[1]
+x: line 3: ((: 
+	1/0	
+: division by 0 (error token is "0	
+")
+1
+[0]
+x: line 1: ((: x = 1/0 : division by 0 (error token is "0 ")
+1
+[0]
+x: line 1: let: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 
+1 +
+: arithmetic syntax error: operand expected (error token is "+
+")
+[1]
+x: line 1: 
+ 	1+: arithmetic syntax error: operand expected (error token is "+")
+[1]
+[exit 0]

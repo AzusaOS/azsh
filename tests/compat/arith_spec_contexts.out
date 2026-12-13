@@ -1,0 +1,363 @@
+0
+1
+1
+0
+0
+[0]
+x: line 1: let: expression expected
+1
+x: line 1: let: expression expected
+1
+0
+1
+1
+[0]
+1
+0
+0
+0
+[0]
+3
+x: line 1: let: =: arithmetic syntax error: operand expected (error token is "=")
+1 3
+[0]
+x: line 1: let: c=1/0: division by 0 (error token is "0")
+1 1 2
+[0]
+0
+1
+0
+1
+0
+1
+[0]
+1
+1
+[0]
+3 0
+[0]
+0
+1
+2
+st 0
+st 0
+[0]
+st 1
+[0]
+0 10
+4 9
+0
+1
+[0]
+b0
+b1
+once
+[0]
+[1]
+0
+0
+x: line 1: [: x: integer expected
+2
+[0]
+x: line 1: printf: 1+1: invalid number
+1
+[1]
+x: line 1: ((: 1/0: division by 0 (error token is "0")
+same 1
+next 0
+[0]
+x: line 1: let: 1/0: division by 0 (error token is "0")
+same 1
+next
+[0]
+x: line 1: ((: i<1/0: division by 0 (error token is "0")
+same 1
+next
+[0]
+body 0
+x: line 1: ((: i+=1/0: division by 0 (error token is "0")
+same 1
+next
+[0]
+x: line 1: ((: i=08: value too great for base (error token is "08")
+same 1
+x: line 2: ((: 1+ : arithmetic syntax error: operand expected (error token is "+ ")
+same 1
+[0]
+x: line 1: [[: 1/0: division by 0 (error token is "0")
+same 1
+next
+[0]
+x: line 1: ((: 1/0: division by 0 (error token is "0")
+same 1 1/0
+[0]
+x: line 1: ((: 1/0: division by 0 (error token is "0")
+in 1
+same 0
+next 0
+[0]
+x: line 1: 1/0: division by 0 (error token is "0")
+next-line 1
+[0]
+x: line 1: 1/0: division by 0 (error token is "0")
+next 1
+[0]
+x: line 1: 1/0: division by 0 (error token is "0")
+next 1
+[0]
+x: line 1: x: 2/0: division by 0 (error token is "0")
+next 1
+[0]
+x: line 1: x: 1+: arithmetic syntax error: operand expected (error token is "+")
+x: line 2: a[@]: 1/0: division by 0 (error token is "0")
+x: line 3: @: 1/0: division by 0 (error token is "0")
+x: line 4: a[1]: 1/0: division by 0 (error token is "0")
+next 1
+[0]
+[]
+[0]
+x: line 2: 1/0: division by 0 (error token is "0")
+next 1
+[0]
+x: line 2: i/0: division by 0 (error token is "0")
+next 1
+[0]
+x: line 1: 1/0: division by 0 (error token is "0")
+x: line 2: 1/0: division by 0 (error token is "0")
+x: line 3: 1/0: division by 0 (error token is "0")
+next
+[0]
+x: line 1: 1/0: division by 0 (error token is "0")
+same 1
+next 0
+[0]
+x: line 1: 1/0: division by 0 (error token is "0")
+same [] 1
+x: line 2: 1/0: division by 0 (error token is "0")
+same 1
+x: line 3: 1/0: division by 0 (error token is "0")
+piped []
+same 0
+next
+[0]
+x: line 2: r: readonly variable
+next 1 1
+[0]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: r: readonly variable
+[1]
+x: line 1: 2#3: value too great for base (error token is "2#3")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 08: value too great for base (error token is "08")
+[1]
+x: line 1: 1+: arithmetic syntax error: operand expected (error token is "+")
+[1]
+x: line 1: declare: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: local: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: export: 1/0: division by 0 (error token is "0")
+[1]
+x: line 1: 1/0: division by 0 (error token is "0")
+[1]
+x: line 2: r: readonly variable
+same 1
+x: line 3: r: readonly variable
+same 1
+x: line 4: r: readonly variable
+same 1
+2 1 ok
+[0]
+x: line 2: r: readonly variable
+same 1
+x: line 3: r: readonly variable
+same 1 1
+[0]
+x: line 2: ra: readonly variable
+same 1
+x: line 4: declare: r: readonly variable
+same 1
+[0]
+x: line 2: 1/0: division by 0 (error token is "0")
+[127]
+x: line 2: ((: 1/0: division by 0 (error token is "0")
+same 1
+x: line 3: let: 1/0: division by 0 (error token is "0")
+same 1
+x: line 4: 1/0: division by 0 (error token is "0")
+[1]
+x: line 2: 1/0: division by 0 (error token is "0")
+[1]
+x: line 2: r: readonly variable
+same 1
+x: line 3: r: readonly variable
+[127]
+x: line 2: y: unbound variable
+[127]
+x: line 2: y: unbound variable
+[127]
+x: line 2: y: unbound variable
+[127]
+1
+x: line 3: z: unbound variable
+[127]
+x: line 2: y: unbound variable
+[127]
+x: line 2: y: unbound variable
+[127]
+x: line 3: y: unbound variable
+[127]
+0 1
+yes
+x: line 4: b: unbound variable
+[127]
+x: line 3: h: unbound variable
+[127]
+x: line 2: a: unbound variable
+[127]
+0 1 1
+after
+[0]
+0
+1
+[0]
+x: line 2: y: unbound variable
+st 1
+x: line 3: y: unbound variable
+st 1
+x: line 4: y: unbound variable
+st 1
+x: line 5: y: unbound variable
+piped []
+st 0
+end
+[0]
+x: line 2: y: unbound variable
+[127]
+x: line 2: y: unbound variable
+[127]
+x: line 2: y: unbound variable
+[127]
+x: line 2: y: unbound variable
+[127]
+7
+7
+11
+[0]
+5
+0
+7
+[0]
+[0]
+[0]
+11
+2
+9
+[0]
+2
+6
+[0]
+2 6 0 2
+[0]
+5
+[0]
+cmd
+same 0
+[0]
+declare -l l="10"
+declare -u u="31"
+[0]
+declare -x x="6"
+[0]
+2
+9
+[0]
+x: line 2: a[@]: bad array subscript
+0 0
+x: line 3: a[*]: bad array subscript
+0 0
+x: line 4: a[]: bad array subscript
+x: line 4: a[]: bad array subscript
+5 0
+6 0
+[0]
+x: line 2: ((: `a[]': not a valid identifier
+st 0
+declare -a a=([0]="1" [1]="2")
+x: line 3: a[@]: bad array subscript
+st 0
+declare -a a=([0]="1" [1]="2")
+x: line 4: a[@]: bad array subscript
+st 0
+x: line 5: a[*]: bad array subscript
+x: line 5: a[*]: bad array subscript
+0 0
+[0]
+x: line 2: a: bad array subscript
+0 0
+x: line 3: a[-9]: bad array subscript
+st 0
+x: line 4: a: bad array subscript
+x: line 4: a[-9]: bad array subscript
+st 1
+x: line 5: a: bad array subscript
+x: line 5: a[-9]: bad array subscript
+st 0
+x: line 6: a: bad array subscript
+x: line 6: a[-9]: bad array subscript
+1 0
+x: line 7: a[-9]: bad array subscript
+7 0
+[0]
+x: line 2: b: bad array subscript
+0
+x: line 2: b[-1]: bad array subscript
+st 0
+[0]
+x: line 2: ((: `h[]': not a valid identifier
+0
+x: line 2: h[]: bad array subscript
+x: line 2: h[]: bad array subscript
+0 0
+declare -A h=(["@"]="1" )
+[0]
+42
+[0]
+42
+[0]
+x: line 1: v1023: expression recursion level exceeded (error token is "v1023")
+[1]
+0
+0
+3 3
+[0]
+0
+[0]
+st 1
+[0]
+x: line 1: a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]: expression recursion level exceeded (error token is "a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[a[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]")
+[1]
+[exit 0]
