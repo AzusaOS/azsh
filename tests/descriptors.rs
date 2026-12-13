@@ -136,3 +136,24 @@ wait "$other"; echo "$?"
 wait "$!""#);
     assert_eq!((out.as_str(), err.as_str(), status), ("31 1\n0\n", "", 24));
 }
+
+#[test]
+fn moved_coprocess_ends_do_not_close_reused_descriptors() {
+    let (out, err, status) = run(r#"coproc FILTER { cat; }
+pid=$FILTER_PID
+writer=${FILTER[1]}
+exec 5<&${FILTER[0]}-
+exec 6>&${FILTER[1]}-
+echo "${FILTER[@]}"
+eval "exec $writer>saved"
+echo message >&6
+exec 6>&-
+cat <&5
+wait "$pid"
+echo still-open >&"$writer"
+cat saved"#);
+    assert_eq!(
+        (out.as_str(), err.as_str(), status),
+        ("-1 -1\nmessage\nstill-open\n", "", 0)
+    );
+}

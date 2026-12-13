@@ -1020,7 +1020,9 @@ impl Shell {
         };
         let c = self.coprocs.remove(i);
         for fd in c.fds {
-            sys::close(fd);
+            if fd >= 0 {
+                sys::close(fd);
+            }
         }
         let mut pid_var = c.name.clone();
         pid_var.extend_from_slice(b"_PID");

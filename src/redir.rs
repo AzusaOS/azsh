@@ -88,6 +88,20 @@ impl Shell {
         Ok(())
     }
 
+    /// A moved or closed coprocess descriptor no longer belongs to the
+    /// coprocess. Its number can be reused before the child exits.
+    fn close_redirect_fd(&mut self, fd: i32) {
+        sys::close(fd);
+        for coproc in &mut self.coprocs {
+            if let Some(index) = coproc.fds.iter().position(|&f| f == fd) {
+                coproc.fds[index] = -1;
+                let _ = self
+                    .vars
+                    .set_index(&coproc.name, index as i64, b"-1".to_vec());
+            }
+        }
+    }
+
     fn redirect_fail(&self, what: &[u8], e: sys::Error) -> Flow {
         self.error(format!("{}: {}", lossy(what), sys::strerror(e)));
         Flow::Error(1)
@@ -150,7 +164,7 @@ impl Shell {
                 match fd {
                     Some(fd) if fd >= 0 => {
                         self.save_fd(fd, false, saved)?;
-                        sys::close(fd);
+                        self.close_redirect_fd(fd);
                     }
                     _ => {
                         let v = self.vars.get(name).unwrap_or_default().to_vec();
@@ -257,7 +271,7 @@ impl Shell {
                     self.expand_redirect_target(word.expect("dup redirection has a word"))?;
                 if target == b"-" {
                     self.save_fd(fd, save, saved)?;
-                    sys::close(fd);
+                    self.close_redirect_fd(fd);
                     return Ok(());
                 }
                 let (num, close_after) = match target.strip_suffix(b"-") {
@@ -292,7 +306,7 @@ impl Shell {
                 }
                 if close_after && src != fd {
                     self.save_fd(src, save, saved)?;
-                    sys::close(src);
+                    self.close_redirect_fd(src);
                 }
                 Ok(())
             }
