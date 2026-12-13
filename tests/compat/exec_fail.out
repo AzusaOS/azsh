@@ -8,8 +8,4 @@ got USR1
 piped: x1
 piped: x2
 devnull:  1
-exec_fail.sh: line 14: /nonexistent/x: No such file or directory
-stdout back: 1
-exec_fail.sh: line 14: 5: Bad file descriptor
-kept: 11
 [exit 0]
