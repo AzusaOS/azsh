@@ -419,3 +419,38 @@ GLOBIGNORE='+([^[:alnum:]]):@([-.,:; _]):[![:alnum:]]'; echo *";
          !([*)* +(a|b[)*\n.a .foo abcx bar\n"
     );
 }
+
+#[test]
+fn globsort() {
+    // `GLOBSORT` (bash 5.3): size and numeric keys, `-` reverses (ties
+    // too), an unknown key is by name.
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("globsort");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for (f, text) in [
+        ("mksyntax", "123\n"),
+        ("mksignames", "123456\n"),
+        ("make_cmd.o", "1234567879\n"),
+        ("aa", ""),
+        ("ab", ""),
+        ("ac", ""),
+        ("10", ""),
+        ("9", ""),
+        ("100", ""),
+    ] {
+        std::fs::write(root.join(f), text).unwrap();
+    }
+    let script = "echo m*; GLOBSORT=-name; echo m*; GLOBSORT=-nonsense; echo m*; \
+                  GLOBSORT=size; echo m* a*; GLOBSORT=-size; echo m* a*; \
+                  GLOBSORT=numeric; echo [0-9]* a*; GLOBSORT=-numeric; echo [0-9]*; \
+                  GLOBSORT=; echo [0-9]*";
+    let (o, e, st) = run_in(&root, script);
+    assert_eq!(e, "");
+    assert_eq!(st, 0);
+    assert_eq!(
+        o,
+        "make_cmd.o mksignames mksyntax\nmksyntax mksignames make_cmd.o\n\
+         make_cmd.o mksignames mksyntax\nmksyntax mksignames make_cmd.o aa ab ac\n\
+         make_cmd.o mksignames mksyntax ac ab aa\n9 10 100 aa ab ac\n100 10 9\n10 100 9\n"
+    );
+}

@@ -36,3 +36,12 @@ eval 'x[1;echo hi]=3'
 # `! !`: an empty command negated twice.
 eval '! !'; echo $?
 eval '! ! !'; echo $?
+# A [ with a / before its ] is not a pattern; a quoted / keeps it one.
+shopt -s nullglob
+echo 1: [qwe/qwe]
+echo 2: [qwe/
+echo 3: [qwe/]
+echo 4: [qwe\/qwe]
+echo 5: [qwe\/
+echo 6: [qwe\/]
+shopt -u nullglob

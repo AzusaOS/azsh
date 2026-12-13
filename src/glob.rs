@@ -45,6 +45,102 @@ pub struct GlobOpts {
     /// The patterns of `GLOBIGNORE`: names matching one are left out
     /// (and `.` files are generated, as with `dotglob`).
     pub ignore: Vec<Vec<u8>>,
+    /// `GLOBSORT`: how matches are ordered.
+    pub sort: GlobSort,
+}
+
+/// The order of file name matches (`GLOBSORT`): a key, and whether it
+/// is reversed (`-key`). Ties go by name, in the same direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlobSort {
+    /// What matches are ordered by.
+    pub key: SortKey,
+    /// `-key`: the other way.
+    pub reverse: bool,
+}
+
+/// A `GLOBSORT` key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortKey {
+    /// `name` (and anything unknown).
+    #[default]
+    Name,
+    /// `size`
+    Size,
+    /// `mtime`
+    Mtime,
+    /// `atime`
+    Atime,
+    /// `ctime` (taken as `mtime`: the change time is not at hand).
+    Ctime,
+    /// `blocks`
+    Blocks,
+    /// `numeric`: names as numbers, those that are not after.
+    Numeric,
+    /// `nosort`: as found (here, by name).
+    NoSort,
+}
+
+impl GlobSort {
+    /// Reads a `GLOBSORT` value; an unknown key is `name`, ascending.
+    pub fn parse(v: &[u8]) -> GlobSort {
+        let (reverse, k) = match v.first() {
+            Some(b'-') => (true, &v[1..]),
+            Some(b'+') => (false, &v[1..]),
+            _ => (false, v),
+        };
+        let key = match k {
+            b"name" => SortKey::Name,
+            b"size" => SortKey::Size,
+            b"mtime" => SortKey::Mtime,
+            b"atime" => SortKey::Atime,
+            b"ctime" => SortKey::Ctime,
+            b"blocks" => SortKey::Blocks,
+            b"numeric" => SortKey::Numeric,
+            b"nosort" => SortKey::NoSort,
+            _ => return GlobSort::default(),
+        };
+        GlobSort { key, reverse }
+    }
+}
+
+/// Orders matches as `GLOBSORT` says.
+fn sort_matches(v: &mut [Vec<u8>], how: GlobSort) {
+    use oscall::fs::unix::MetadataExt as _;
+    if how.key == SortKey::Name || how.key == SortKey::NoSort {
+        v.sort();
+    } else if how.key == SortKey::Numeric {
+        let num = |n: &[u8]| -> Option<u128> {
+            let base = n.strip_suffix(b"/").unwrap_or(n);
+            let last = base.rsplit(|&b| b == b'/').next().unwrap_or(base);
+            std::str::from_utf8(last).ok()?.parse().ok()
+        };
+        v.sort_by(|a, b| match (num(a), num(b)) {
+            (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.cmp(b),
+        });
+    } else {
+        let key = |p: &[u8]| -> (i64, u32) {
+            let m = oscall::fs::metadata(p).or_else(|_| oscall::fs::symlink_metadata(p));
+            let Ok(m) = m else { return (0, 0) };
+            match how.key {
+                SortKey::Size => (m.len() as i64, 0),
+                SortKey::Blocks => (m.blocks() as i64, 0),
+                SortKey::Atime => (m.accessed().secs, m.accessed().nanos),
+                _ => (m.modified().secs, m.modified().nanos),
+            }
+        };
+        let mut keyed: Vec<((i64, u32), Vec<u8>)> = v.iter().map(|p| (key(p), p.clone())).collect();
+        keyed.sort();
+        for (slot, (_, p)) in v.iter_mut().zip(keyed) {
+            *slot = p;
+        }
+    }
+    if how.reverse {
+        v.reverse();
+    }
 }
 
 // ---- characters -------------------------------------------------------------
@@ -952,10 +1048,15 @@ pub fn has_magic(pat: &[u8]) -> bool {
 /// extended group.
 pub fn has_magic_with(pat: &[u8], extglob: bool) -> bool {
     let mut i = 0;
+    // As bash, a `[` counts once a `]` follows it with no `/` between.
+    let mut open = false;
     while i < pat.len() {
         match pat[i] {
             b'\\' => i += 1,
-            b'*' | b'?' | b'[' => return true,
+            b'*' | b'?' => return true,
+            b'[' => open = true,
+            b']' if open => return true,
+            b'/' => open = false,
             b'+' | b'@' | b'!' if extglob && pat.get(i + 1) == Some(&b'(') => return true,
             _ => {}
         }
@@ -995,6 +1096,9 @@ pub fn escape(text: &[u8], out: &mut Vec<u8>) {
                 | b'!'
                 | b'-'
                 | b'^'
+                // Not special, but a quoted `/` keeps a `[` before it
+                // open (`[a\/b]` is a pattern, `[a/b]` is not).
+                | b'/'
         ) {
             out.push(b'\\');
         }
@@ -1030,6 +1134,12 @@ fn components(pat: &[u8], extglob: bool) -> Vec<&[u8]> {
     let mut i = 0;
     while i < pat.len() {
         match pat[i] {
+            // A quoted `/` still separates.
+            b'\\' if depth == 0 && pat.get(i + 1) == Some(&b'/') => {
+                out.push(&pat[start..i]);
+                start = i + 2;
+                i += 1;
+            }
             b'\\' => i += 1,
             b'(' if extglob && i > 0 && matches!(pat[i - 1], b'?' | b'*' | b'+' | b'@' | b'!') => {
                 depth += 1
@@ -1272,7 +1382,7 @@ pub fn glob_with(pat: &[u8], o: &GlobOpts) -> Vec<Vec<u8>> {
         });
     }
     // Sorted; as bash, a name reached twice (`**/a/**`) is kept twice.
-    bases.sort();
+    sort_matches(&mut bases, o.sort);
     bases
 }
 

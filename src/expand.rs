@@ -1227,6 +1227,11 @@ impl Shell {
             globstar: o.globstar,
             no_skipdots: !o.globskipdots,
             ignore,
+            sort: self
+                .vars
+                .get(b"GLOBSORT")
+                .map(glob::GlobSort::parse)
+                .unwrap_or_default(),
         }
     }
 

@@ -35,4 +35,10 @@ declare -a x=([1]="5")
 core_parse4.sh: line 35: 1;echo hi: arithmetic syntax error: invalid arithmetic operator (error token is ";echo hi")
 0
 1
+1: [qwe/qwe]
+2: [qwe/
+3: [qwe/]
+4:
+5: [qwe/
+6:
 [exit 0]
