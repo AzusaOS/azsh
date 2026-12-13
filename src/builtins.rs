@@ -1705,7 +1705,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     if nchars == Some(0) {
         for name in &names {
-            sh.set_var(name, Vec::new())?;
+            sh.assigning_builtin("read", |sh| sh.set_var(name, Vec::new()))?;
         }
         return Ok(0);
     }
@@ -1794,9 +1794,9 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         0
     };
     if exact || implicit_reply {
-        sh.set_var(&names[0], line)?;
+        sh.assigning_builtin("read", |sh| sh.set_var(&names[0], line))?;
         for name in &names[1..] {
-            sh.set_var(name, Vec::new())?;
+            sh.assigning_builtin("read", |sh| sh.set_var(name, Vec::new()))?;
         }
         return Ok(status);
     }
@@ -1836,7 +1836,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             fields.push(line[start..pos].to_vec());
             pos = skip_sep(&line, pos);
         }
-        sh.set_array_var(&name, fields)?;
+        sh.assigning_builtin("read", |sh| sh.set_array_var(&name, fields))?;
         return Ok(status);
     }
     for (n, name) in names.iter().enumerate() {
@@ -1874,7 +1874,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             sh.error(format!("read: `{}': not a valid identifier", lossy(name)));
             return Ok(2);
         }
-        sh.set_var(name, value)?;
+        sh.assigning_builtin("read", |sh| sh.set_var(name, value))?;
     }
     Ok(if timed_out {
         142

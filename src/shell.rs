@@ -1262,6 +1262,9 @@ impl Shell {
                 self.run_subshell(p, text, redirs)
             }
             Command::Compound(c, redirs) => {
+                if !redirs.is_empty() {
+                    self.set_lineno(command_line(cmd));
+                }
                 let saved = match self.apply_redirects(redirs, true) {
                     Ok(s) => s,
                     Err(f) => {
@@ -1287,6 +1290,19 @@ impl Shell {
     }
 
     fn run_compound(&mut self, c: &Compound) -> Exec {
+        // Invalid loop names are a runtime diagnostic, including in
+        // functions whose bodies have already been parsed.
+        if let Compound::For { var, line, .. } | Compound::Select { var, line, .. } = c
+            && !crate::parser::is_name(var)
+        {
+            self.set_lineno(*line);
+            self.error(format!("`{}': not a valid identifier", lossy(var)));
+            return if self.opts.posix && !self.specials.interactive_shell {
+                Err(Flow::Exit(2))
+            } else {
+                Ok(1)
+            };
+        }
         match c {
             Compound::Brace(p) => self.run_program(p),
             Compound::Subshell(p) => {
@@ -1331,11 +1347,11 @@ impl Shell {
                             break if n > 1 {
                                 Err(Flow::Break(n - 1))
                             } else {
-                                Ok(status)
+                                Ok(0)
                             };
                         }
                         Err(Flow::Continue(n)) if n > 1 => break Err(Flow::Continue(n - 1)),
-                        Err(Flow::Continue(_)) => {}
+                        Err(Flow::Continue(_)) => status = 0,
                         Err(f) => break Err(f),
                     }
                 };
@@ -1386,6 +1402,7 @@ impl Shell {
                     match self.run_program(body) {
                         Ok(s) => status = s,
                         Err(Flow::Break(n)) => {
+                            status = 0;
                             if n > 1 {
                                 r = Err(Flow::Break(n - 1));
                             }
@@ -1395,7 +1412,7 @@ impl Shell {
                             r = Err(Flow::Continue(n - 1));
                             break;
                         }
-                        Err(Flow::Continue(_)) => {}
+                        Err(Flow::Continue(_)) => status = 0,
                         Err(f) => {
                             r = Err(f);
                             break;
@@ -1468,7 +1485,7 @@ impl Shell {
                     t.extend_from_slice(b" ))");
                     self.trace_text(&t);
                 }
-                match self.arith(&text) {
+                match self.arith_context(&text, "((: ") {
                     Ok(v) => Ok((v == 0) as i32),
                     Err(e) => match self.arith_error("((: ", &e) {
                         Some(f) => Err(f),
@@ -1606,7 +1623,7 @@ impl Shell {
             t.extend_from_slice(b" ))");
             self.trace_text(&t);
         }
-        self.arith(&text)
+        self.arith_context(&text, "((: ")
             .map_err(|e| self.arith_error("((: ", &e).unwrap_or(Flow::Error(1)))
     }
 
@@ -1621,10 +1638,13 @@ impl Shell {
             Err(Flow::Break(n)) => Some(if n > 1 {
                 Err(Flow::Break(n - 1))
             } else {
-                Ok(*status)
+                Ok(0)
             }),
             Err(Flow::Continue(n)) if n > 1 => Some(Err(Flow::Continue(n - 1))),
-            Err(Flow::Continue(_)) => None,
+            Err(Flow::Continue(_)) => {
+                *status = 0;
+                None
+            }
             Err(f) => Some(Err(f)),
         }
     }
@@ -1784,6 +1804,14 @@ impl Shell {
         // as bash), until they are all made for the command.
         let mut visible = Vec::new();
         for a in &cmd.assigns {
+            if let Some(index) = &a.index {
+                self.error(format!(
+                    "`{}[{}]': not a valid identifier",
+                    lossy(&a.name),
+                    crate::print::word(index)
+                ));
+                continue;
+            }
             // Only `NAME=value` and `NAME+=value` are temporary.
             let r = if let (AssignValue::Scalar(w), None) = (&a.value, &a.index) {
                 self.expand_assignment(w).and_then(|mut v| {
@@ -2438,6 +2466,15 @@ impl Shell {
         let mut saved = Vec::with_capacity(assigns.len());
         for (k, v) in assigns {
             saved.push((k.clone(), self.vars.var(k).cloned()));
+            // A prefix supplies an exported string, even if the caller
+            // declared an integer or case-converting variable.
+            if self
+                .vars
+                .var(k)
+                .is_some_and(|var| !var.dynamic && !var.readonly && !var.nameref)
+            {
+                *self.vars.entry(k) = Default::default();
+            }
             if self.set_var(k, v.clone()).is_ok() {
                 self.vars.export(k, true);
             }
