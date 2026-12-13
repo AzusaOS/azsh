@@ -211,8 +211,9 @@ pub struct Traps {
     /// See `in_debug`.
     pub in_return: bool,
     /// `$?` when the running trap started: what `exit` and `return`
-    /// without a number use in it (but in a `DEBUG` trap).
-    pub saved_status: Option<i32>,
+    /// without a number use in it (but in a `DEBUG` trap), and the
+    /// function depth it started at (not in a function it calls).
+    pub saved_status: Option<(i32, u32)>,
     /// While the `EXIT` trap runs: the status the shell exits with,
     /// which an error ending the shell (`${x?}`) leaves as it is.
     pub exiting: Option<i32>,
@@ -436,6 +437,15 @@ impl Shell {
     pub fn reset_traps_for_script(&mut self) {
         self.reset_traps_in_child();
         self.traps.inherited = None;
+        // What it starts with ignored, it cannot trap.
+        for s in 1..=sig::NSIG {
+            if self.traps.sig[s as usize]
+                .as_ref()
+                .is_some_and(|c| c.is_empty())
+            {
+                self.traps.orig_ignored |= bit(s);
+            }
+        }
         self.traps.err = None;
         self.traps.debug = None;
         self.traps.ret = None;
@@ -473,7 +483,7 @@ impl Shell {
         let saved = self.status;
         let line = self.specials.lineno;
         let old_saved = self.traps.saved_status;
-        self.traps.saved_status = (kind != TrapKind::Debug).then_some(saved);
+        self.traps.saved_status = (kind != TrapKind::Debug).then_some((saved, self.func_depth));
         let flag = match kind {
             TrapKind::Debug => Some(&mut self.traps.in_debug),
             TrapKind::Err => Some(&mut self.traps.in_err),
@@ -491,6 +501,9 @@ impl Shell {
             TrapKind::Err => sig::NSIG + 2,
             TrapKind::Return => sig::NSIG + 3,
         };
+        // Traced one level deeper (`++`), but the `EXIT` trap, as bash.
+        let deeper = usize::from(kind != TrapKind::Exit);
+        self.trace_level += deeper;
         let old_trapsig = self.var_scalar(b"BASH_TRAPSIG");
         let _ = self
             .vars
@@ -504,6 +517,7 @@ impl Shell {
             _ => self.run_source(cmd),
         };
         self.traps.running -= 1;
+        self.trace_level -= deeper;
         let _ = match old_trapsig {
             Some(v) => self.vars.set(b"BASH_TRAPSIG", v),
             None => self.vars.unset(b"BASH_TRAPSIG"),
@@ -533,9 +547,13 @@ impl Shell {
     }
 
     /// The status `exit` and `return` use without a number: `$?` before
-    /// the running trap (but a `DEBUG` trap), or `$?`.
+    /// the running trap (but a `DEBUG` trap), or `$?` (also in a function
+    /// the trap calls, as bash 5.3).
     pub fn default_exit_status(&self) -> i32 {
-        self.traps.saved_status.unwrap_or(self.status)
+        match self.traps.saved_status {
+            Some((st, depth)) if depth == self.func_depth => st,
+            _ => self.status,
+        }
     }
 
     /// Runs the traps of the signals received since the last call; ends
@@ -684,11 +702,12 @@ impl Shell {
     }
 
     /// Takes away the `DEBUG`, `RETURN` and `ERR` traps that a function
-    /// does not inherit (without `set -T` / `set -E`). Returns them, for
+    /// does not inherit (without `set -T` / `set -E`; `traced`: one with
+    /// `declare -t` keeps `DEBUG` and `RETURN`). Returns them, for
     /// [`Shell::restore_function_traps`].
-    pub fn enter_function_traps(&mut self) -> [Option<Vec<u8>>; 3] {
+    pub fn enter_function_traps(&mut self, traced: bool) -> [Option<Vec<u8>>; 3] {
         let mut saved = [None, None, None];
-        if !self.opts.functrace {
+        if !self.opts.functrace && !traced {
             saved[0] = self.traps.debug.take();
             saved[1] = self.traps.ret.take();
         }

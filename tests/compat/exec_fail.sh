@@ -11,3 +11,5 @@ kill -USR1 $$
 echo x1 | ( { read -r l; echo "piped: $l"; } & wait )
 echo x2 | { { read -r l; echo "piped: $l"; } & wait; }
 { read -r l; echo "devnull: ${l-unset} $?"; } & wait
+exec 5>&1 >/nonexistent/x; echo "stdout back: $?"; echo "fd 5 undone" >&5
+exec 2>/dev/null {v}>/dev/null; echo "kept: $v"; echo hidden >&2

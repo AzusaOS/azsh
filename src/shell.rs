@@ -2341,9 +2341,9 @@ impl Shell {
             self.error("exec: restricted");
             return Ok(1);
         }
-        // With a command, the redirections are undone if it cannot be
-        // run (and the shell goes on), as in bash.
-        let saved = match self.apply_redirects(&cmd.redirects, !args.is_empty()) {
+        // The redirections are undone if one fails, or if the command
+        // cannot be run (and the shell goes on), as in bash.
+        let saved = match self.apply_redirects(&cmd.redirects, true) {
             Ok(saved) => saved,
             Err(f) => {
                 // A special builtin: POSIX mode ends the shell.
@@ -2357,6 +2357,12 @@ impl Shell {
             }
         };
         if args.is_empty() {
+            // They stay: the copies kept to undo them are not needed.
+            for (_, copy) in saved {
+                if let Some(c) = copy {
+                    sys::close(c);
+                }
+            }
             // Assignments stay, in POSIX mode only.
             if self.opts.posix {
                 for (k, v) in assigns {
@@ -2711,7 +2717,12 @@ impl Shell {
         self.vars.push_scope();
         self.push_frame(&argv[0]);
         self.func_depth += 1;
-        let saved_traps = self.enter_function_traps();
+        let traced = self
+            .specials
+            .func_attrs
+            .get(&argv[0])
+            .is_some_and(|a| a.trace);
+        let saved_traps = self.enter_function_traps(traced);
         let saved_getopts = (self.misc.getopts_char, self.misc.getopts_optind);
         let def_line = self.func_lines.get(&argv[0]).copied().unwrap_or(0);
         // With `set -T`, the `DEBUG` trap runs again as the function starts
