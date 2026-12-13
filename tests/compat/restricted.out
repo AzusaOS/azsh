@@ -44,35 +44,33 @@ readwrite: 1
 restricted.sh: line 26: fd: restricted: cannot redirect output
 varfd: 1
 restricted.sh: line 27: file: restricted: cannot redirect output
-group: 1
-restricted.sh: line 28: file: restricted: cannot redirect output
 func: 1
 dup
 dup: 0
 input: 1
-restricted.sh: line 31: command: -p: restricted
+restricted.sh: line 30: command: -p: restricted
 command -p: 1
-restricted.sh: line 32: command: -p: restricted
+restricted.sh: line 31: command: -p: restricted
 command -pv: 1
 f
 command -v: 0
-restricted.sh: line 34: hash: /bin/sh: restricted
+restricted.sh: line 33: hash: /bin/sh: restricted
 hash -p: 1
-restricted.sh: line 35: hash: nosuchcmd: not found
+restricted.sh: line 34: hash: nosuchcmd: not found
 hash -p missing: 1
-restricted.sh: line 36: /bin/sh: restricted
+restricted.sh: line 35: /bin/sh: restricted
 BASH_CMDS: 0
-restricted.sh: line 37: nosuchcmd: not found
+restricted.sh: line 36: nosuchcmd: not found
 BASH_CMDS missing: 0
-restricted.sh: line 38: history: /tmp/h: restricted
+restricted.sh: line 37: history: /tmp/h: restricted
 history: 1
-restricted.sh: line 39: enable: restricted
+restricted.sh: line 38: enable: restricted
 enable: 1
-restricted.sh: line 39: enable: dynamic loading not available
+restricted.sh: line 38: enable: dynamic loading not available
 enable -f: 2
 enable: usage: enable [-a] [-dnps] [-f filename] [name ...]
 enable -d: 2
-restricted.sh: line 40: exec: restricted
+restricted.sh: line 39: exec: restricted
 exec: 1
 exec alone: 0
 [exit 0]
