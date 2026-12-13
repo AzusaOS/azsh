@@ -10,7 +10,7 @@ synopsis, `[x]` is optional and `x ...` may be repeated.
 | --- | --- |
 | `.` | Run the commands of a file in the current shell. |
 | `:` | Do nothing, successfully. |
-| `[` | Evaluate a conditional expression (`test`, with a closing `]`). |
+| `[` | Check a condition, like `test`, with a closing `]`. |
 | `alias` | Define or show aliases. |
 | `bg` | Resume stopped jobs in the background. |
 | `bind` | Show or change the key bindings and settings of the line editor. |
@@ -28,7 +28,7 @@ synopsis, `[x]` is optional and `x ...` may be repeated.
 | `disown` | Forget jobs, so the shell no longer tracks or signals them. |
 | `echo` | Print the arguments. |
 | `enable` | Turn builtins off and on, or list them. |
-| `eval` | Run the arguments as shell commands. |
+| `eval` | Join the arguments into a command line and run it. |
 | `exec` | Replace the shell with a command, or redirect the shell's own descriptors. |
 | `exit` | Leave the shell. |
 | `export` | Pass variables to the commands the shell runs. |
@@ -41,9 +41,9 @@ synopsis, `[x]` is optional and `x ...` may be repeated.
 | `history` | Show or change the command history. |
 | `jobs` | List the jobs. |
 | `kill` | Send a signal to processes or jobs. |
-| `let` | Evaluate arithmetic expressions. |
+| `let` | Do integer arithmetic, mostly on variables. |
 | `local` | Create variables local to a function. |
-| `logout` | Leave a login shell. |
+| `logout` | Exit, for login shells only. |
 | `mapfile` | Read lines into an array. |
 | `popd` | Take a directory off the directory stack. |
 | `printf` | Print the arguments under the control of a format. |
@@ -58,7 +58,7 @@ synopsis, `[x]` is optional and `x ...` may be repeated.
 | `shopt` | Set or show the shell's optional behaviours. |
 | `source` | Run the commands of a file in the current shell (same as `.`). |
 | `suspend` | Stop the shell until it gets SIGCONT. |
-| `test` | Evaluate a conditional expression. |
+| `test` | Check a condition on strings, numbers or files. |
 | `time` | Run a pipeline and report how long it took. |
 | `times` | Print the CPU time the shell and its children used. |
 | `trap` | Run commands when the shell gets a signal or other events. |
@@ -118,13 +118,13 @@ Always 0.
 
 ## `[`
 
-Evaluate a conditional expression (`test`, with a closing `]`).
+Check a condition, like `test`, with a closing `]`.
 
 ```
 [ arg... ]
 ```
 
-Evaluates the expression its arguments form, and reports the result through its exit status. Each operator and operand must be a separate argument.
+Checks the condition its arguments spell out and answers through the exit status alone: success when it holds, failure when it does not. Every operator and every operand is an argument of its own. The operands below list the conditions and when each one holds.
 
 How the arguments are read depends on how many there are: with one, the test is whether it is not empty; with two or three, a unary or binary operator is looked for first, so `test -f` and `test = = =` do what one would hope. `!` has the highest precedence, then `-a`, then `-o`.
 
@@ -132,41 +132,36 @@ Files given as `/dev/fd/N` name the shell's descriptor N.
 
 **Operands**
 
-- `STRING`: True if STRING is not empty.
-- `! EXPR`: True if EXPR is false.
-- `( EXPR )`: EXPR itself, for grouping.
-- `EXPR -a EXPR`: True if both are true.
-- `EXPR -o EXPR`: True if either is true.
-- `-n STRING`: True if STRING is not empty.
-- `-z STRING`: True if STRING is empty.
-- `S1 = S2`: True if the strings are equal (`==` works too).
-- `S1 != S2`: True if the strings differ.
-- `S1 < S2`: True if S1 sorts before S2 (quote the `<`).
-- `S1 > S2`: True if S1 sorts after S2 (quote the `>`).
-- `N1 -eq N2`: Integer comparison; `-ne`, `-lt`, `-le`, `-gt` and `-ge` compare for inequality, less, less or equal, greater, and greater or equal.
-- `-e FILE`: True if FILE exists (`-a FILE` too).
-- `-f FILE`: True if FILE is a regular file.
-- `-d FILE`: True if FILE is a directory.
-- `-h FILE`: True if FILE is a symbolic link (`-L FILE` too).
-- `-b FILE`: True if FILE is a block device.
-- `-c FILE`: True if FILE is a character device.
-- `-p FILE`: True if FILE is a named pipe.
-- `-S FILE`: True if FILE is a socket.
-- `-s FILE`: True if FILE is not empty.
-- `-r FILE`: True if FILE can be read by the shell; `-w` and `-x` test writing and execution.
-- `-u FILE`: True if FILE has its set-user-id bit set.
-- `-g FILE`: True if FILE has its set-group-id bit set.
-- `-k FILE`: True if FILE has its sticky bit set.
-- `-O FILE`: True if the shell's effective user owns FILE.
-- `-G FILE`: True if the shell's effective group owns FILE.
-- `-N FILE`: True if FILE was modified since it was last read.
-- `-t FD`: True if descriptor FD is open on a terminal.
-- `F1 -nt F2`: True if F1 is newer than F2, or F2 does not exist.
-- `F1 -ot F2`: True if F1 is older than F2, or F1 does not exist.
-- `F1 -ef F2`: True if F1 and F2 are the same file (same device and inode).
-- `-o OPTION`: True if the `set -o` option OPTION is on.
-- `-v NAME`: True if variable NAME is set (it may be an array element).
-- `-R NAME`: True if NAME is a name reference.
+- `WORD`: A word on its own: it has at least one character.
+- `-n WORD`: WORD has at least one character.
+- `-z WORD`: WORD has no characters at all.
+- `A = B, A == B`: A and B are the same string.
+- `A != B`: A and B are different strings.
+- `A < B, A > B`: A comes before (after) B in byte order. Quote the operator, or the shell takes it for a redirection.
+- `X -eq Y`: X and Y compared as integers. The other comparisons: `-ne` (not equal), `-lt` (less), `-le` (at most), `-gt` (greater), `-ge` (at least).
+- `-e PATH`: Something exists at PATH (`-a PATH` is an older spelling).
+- `-f PATH`: PATH leads to a plain file.
+- `-d PATH`: PATH leads to a directory.
+- `-h PATH, -L PATH`: PATH itself is a symbolic link.
+- `-b PATH, -c PATH`: PATH is a block (character) device node.
+- `-p PATH`: PATH is a FIFO.
+- `-S PATH`: PATH is a socket.
+- `-s PATH`: PATH has a size above zero.
+- `-r, -w, -x PATH`: The shell may read, write or execute (for a directory: search) PATH.
+- `-u, -g, -k PATH`: PATH carries the setuid, setgid or sticky mode bit.
+- `-O, -G PATH`: PATH belongs to the shell's effective user (group).
+- `-N PATH`: PATH's modification time is later than its access time.
+- `-t FD`: Descriptor FD is a terminal.
+- `P -nt Q`: P's modification time is later than Q's, or only P exists.
+- `P -ot Q`: The other way round: Q is the newer one, or only Q exists.
+- `P -ef Q`: P and Q lead to one file: same device, same inode.
+- `-o NAME`: The `set -o` option NAME is on.
+- `-v NAME`: Variable NAME, or the array element `NAME[KEY]`, has a value.
+- `-R NAME`: NAME is a nameref variable.
+- `! E`: Inverts E.
+- `( E )`: Groups E, to override precedence.
+- `E1 -a E2`: Both E1 and E2 hold.
+- `E1 -o E2`: At least one of E1 and E2 holds.
 
 **Exit status**
 
@@ -249,7 +244,7 @@ The listing options print the current state; the upper-case ones print it in inp
 - `-f FILE`: Read bindings from FILE.
 - `-q FUNCTION`: Tell which keys run FUNCTION.
 - `-u FUNCTION`: Remove every binding of FUNCTION.
-- `-r KEYSEQ`: Remove the binding of KEYSEQ.
+- `-r KEYSEQ`: Unbind KEYSEQ: typing it does nothing special any more.
 - `-x KEYSEQ:COMMAND`: Run the shell command COMMAND when KEYSEQ is typed. COMMAND sees the line in `READLINE_LINE` and the cursor in `READLINE_POINT`, and may change both.
 
 **Operands**
@@ -493,7 +488,7 @@ Set variables and their attributes, or show them.
 declare [-aAfFgiIlnrtux] [name[=value] ...] or declare -p [-aAfFilnrtux] [name ...]
 ```
 
-Creates variables and gives them attributes. Each NAME may come with a value, `NAME=VALUE`, or for an array a list, `NAME=(...)`.
+Each NAME becomes a variable with the attributes the options ask for. A value can be given at the same time, `NAME=VALUE`, or for an array a list, `NAME=(...)`.
 
 An option with `+` instead of `-` takes the attribute away (except that read-only stays). Inside a function, the variables are local to it unless `-g` is given.
 
@@ -643,7 +638,7 @@ azsh cannot load builtins from files: `-f` and `-d` report an error.
 
 ## `eval`
 
-Run the arguments as shell commands.
+Join the arguments into a command line and run it.
 
 ```
 eval [arg ...]
@@ -976,7 +971,7 @@ A signal is named with or without `SIG`, in any case (`INT`, `sigint`), or by it
 
 ## `let`
 
-Evaluate arithmetic expressions.
+Do integer arithmetic, mostly on variables.
 
 ```
 let arg [arg ...]
@@ -1035,13 +1030,13 @@ Makes each NAME a variable of the running function: it is visible in the functio
 
 ## `logout`
 
-Leave a login shell.
+Exit, for login shells only.
 
 ```
 logout [n]
 ```
 
-Exits a login shell, as `exit` does. In any other shell, refuses.
+Ends the shell the way `exit` does, but only when it is a login shell; anywhere else it prints an error and the shell goes on.
 
 **Operands**
 
@@ -1316,7 +1311,7 @@ The words after the options become the positional parameters `$1`, `$2`... `set 
 - `-r`: Restricted mode, for good: it cannot be turned off.
 - `-t`: onecmd: exit after one command.
 - `-u`: nounset: expanding an unset variable is an error.
-- `-v`: verbose: print input lines as they are read.
+- `-v`: verbose: echo each line of input to standard error when the shell reads it.
 - `-x`: xtrace: print each command, expanded, before running it, after the prompt `PS4`.
 - `-B`: braceexpand: brace expansion (on by default).
 - `-C`: noclobber: `>` does not overwrite files; `>|` does.
@@ -1433,13 +1428,13 @@ Stops the shell itself, as if it got `SIGSTOP`, until something (the parent shel
 
 ## `test`
 
-Evaluate a conditional expression.
+Check a condition on strings, numbers or files.
 
 ```
 test [expr]
 ```
 
-Evaluates the expression its arguments form, and reports the result through its exit status. Each operator and operand must be a separate argument.
+Checks the condition its arguments spell out and answers through the exit status alone: success when it holds, failure when it does not. Every operator and every operand is an argument of its own. The operands below list the conditions and when each one holds.
 
 How the arguments are read depends on how many there are: with one, the test is whether it is not empty; with two or three, a unary or binary operator is looked for first, so `test -f` and `test = = =` do what one would hope. `!` has the highest precedence, then `-a`, then `-o`.
 
@@ -1447,41 +1442,36 @@ Files given as `/dev/fd/N` name the shell's descriptor N.
 
 **Operands**
 
-- `STRING`: True if STRING is not empty.
-- `! EXPR`: True if EXPR is false.
-- `( EXPR )`: EXPR itself, for grouping.
-- `EXPR -a EXPR`: True if both are true.
-- `EXPR -o EXPR`: True if either is true.
-- `-n STRING`: True if STRING is not empty.
-- `-z STRING`: True if STRING is empty.
-- `S1 = S2`: True if the strings are equal (`==` works too).
-- `S1 != S2`: True if the strings differ.
-- `S1 < S2`: True if S1 sorts before S2 (quote the `<`).
-- `S1 > S2`: True if S1 sorts after S2 (quote the `>`).
-- `N1 -eq N2`: Integer comparison; `-ne`, `-lt`, `-le`, `-gt` and `-ge` compare for inequality, less, less or equal, greater, and greater or equal.
-- `-e FILE`: True if FILE exists (`-a FILE` too).
-- `-f FILE`: True if FILE is a regular file.
-- `-d FILE`: True if FILE is a directory.
-- `-h FILE`: True if FILE is a symbolic link (`-L FILE` too).
-- `-b FILE`: True if FILE is a block device.
-- `-c FILE`: True if FILE is a character device.
-- `-p FILE`: True if FILE is a named pipe.
-- `-S FILE`: True if FILE is a socket.
-- `-s FILE`: True if FILE is not empty.
-- `-r FILE`: True if FILE can be read by the shell; `-w` and `-x` test writing and execution.
-- `-u FILE`: True if FILE has its set-user-id bit set.
-- `-g FILE`: True if FILE has its set-group-id bit set.
-- `-k FILE`: True if FILE has its sticky bit set.
-- `-O FILE`: True if the shell's effective user owns FILE.
-- `-G FILE`: True if the shell's effective group owns FILE.
-- `-N FILE`: True if FILE was modified since it was last read.
-- `-t FD`: True if descriptor FD is open on a terminal.
-- `F1 -nt F2`: True if F1 is newer than F2, or F2 does not exist.
-- `F1 -ot F2`: True if F1 is older than F2, or F1 does not exist.
-- `F1 -ef F2`: True if F1 and F2 are the same file (same device and inode).
-- `-o OPTION`: True if the `set -o` option OPTION is on.
-- `-v NAME`: True if variable NAME is set (it may be an array element).
-- `-R NAME`: True if NAME is a name reference.
+- `WORD`: A word on its own: it has at least one character.
+- `-n WORD`: WORD has at least one character.
+- `-z WORD`: WORD has no characters at all.
+- `A = B, A == B`: A and B are the same string.
+- `A != B`: A and B are different strings.
+- `A < B, A > B`: A comes before (after) B in byte order. Quote the operator, or the shell takes it for a redirection.
+- `X -eq Y`: X and Y compared as integers. The other comparisons: `-ne` (not equal), `-lt` (less), `-le` (at most), `-gt` (greater), `-ge` (at least).
+- `-e PATH`: Something exists at PATH (`-a PATH` is an older spelling).
+- `-f PATH`: PATH leads to a plain file.
+- `-d PATH`: PATH leads to a directory.
+- `-h PATH, -L PATH`: PATH itself is a symbolic link.
+- `-b PATH, -c PATH`: PATH is a block (character) device node.
+- `-p PATH`: PATH is a FIFO.
+- `-S PATH`: PATH is a socket.
+- `-s PATH`: PATH has a size above zero.
+- `-r, -w, -x PATH`: The shell may read, write or execute (for a directory: search) PATH.
+- `-u, -g, -k PATH`: PATH carries the setuid, setgid or sticky mode bit.
+- `-O, -G PATH`: PATH belongs to the shell's effective user (group).
+- `-N PATH`: PATH's modification time is later than its access time.
+- `-t FD`: Descriptor FD is a terminal.
+- `P -nt Q`: P's modification time is later than Q's, or only P exists.
+- `P -ot Q`: The other way round: Q is the newer one, or only Q exists.
+- `P -ef Q`: P and Q lead to one file: same device, same inode.
+- `-o NAME`: The `set -o` option NAME is on.
+- `-v NAME`: Variable NAME, or the array element `NAME[KEY]`, has a value.
+- `-R NAME`: NAME is a nameref variable.
+- `! E`: Inverts E.
+- `( E )`: Groups E, to override precedence.
+- `E1 -a E2`: Both E1 and E2 hold.
+- `E1 -o E2`: At least one of E1 and E2 holds.
 
 **Exit status**
 
@@ -1602,7 +1592,7 @@ Set variables and their attributes (another name of declare).
 typeset [-aAfFgiIlnrtux] name[=value] ... or typeset -p [-aAfFilnrtux] [name ...]
 ```
 
-Creates variables and gives them attributes. Each NAME may come with a value, `NAME=VALUE`, or for an array a list, `NAME=(...)`.
+Each NAME becomes a variable with the attributes the options ask for. A value can be given at the same time, `NAME=VALUE`, or for an array a list, `NAME=(...)`.
 
 An option with `+` instead of `-` takes the attribute away (except that read-only stays). Inside a function, the variables are local to it unless `-g` is given.
 

@@ -275,75 +275,91 @@ const COLON: Topic = Topic {
     exit_status: "Always 0.",
 };
 
-/// The expressions of `test` and `[`.
+/// The conditions `test` and `[` check: each line says when it holds.
 const TEST_OPERANDS: &[(&str, &str)] = &[
-    ("STRING", "True if STRING is not empty."),
-    ("! EXPR", "True if EXPR is false."),
-    ("( EXPR )", "EXPR itself, for grouping."),
-    ("EXPR -a EXPR", "True if both are true."),
-    ("EXPR -o EXPR", "True if either is true."),
-    ("-n STRING", "True if STRING is not empty."),
-    ("-z STRING", "True if STRING is empty."),
-    ("S1 = S2", "True if the strings are equal (`==` works too)."),
-    ("S1 != S2", "True if the strings differ."),
-    ("S1 < S2", "True if S1 sorts before S2 (quote the `<`)."),
-    ("S1 > S2", "True if S1 sorts after S2 (quote the `>`)."),
+    ("WORD", "A word on its own: it has at least one character."),
+    ("-n WORD", "WORD has at least one character."),
+    ("-z WORD", "WORD has no characters at all."),
+    ("A = B, A == B", "A and B are the same string."),
+    ("A != B", "A and B are different strings."),
     (
-        "N1 -eq N2",
-        "Integer comparison; `-ne`, `-lt`, `-le`, `-gt` and `-ge` \
-         compare for inequality, less, less or equal, greater, and \
-         greater or equal.",
-    ),
-    ("-e FILE", "True if FILE exists (`-a FILE` too)."),
-    ("-f FILE", "True if FILE is a regular file."),
-    ("-d FILE", "True if FILE is a directory."),
-    (
-        "-h FILE",
-        "True if FILE is a symbolic link (`-L FILE` too).",
-    ),
-    ("-b FILE", "True if FILE is a block device."),
-    ("-c FILE", "True if FILE is a character device."),
-    ("-p FILE", "True if FILE is a named pipe."),
-    ("-S FILE", "True if FILE is a socket."),
-    ("-s FILE", "True if FILE is not empty."),
-    (
-        "-r FILE",
-        "True if FILE can be read by the shell; `-w` and `-x` test \
-         writing and execution.",
-    ),
-    ("-u FILE", "True if FILE has its set-user-id bit set."),
-    ("-g FILE", "True if FILE has its set-group-id bit set."),
-    ("-k FILE", "True if FILE has its sticky bit set."),
-    ("-O FILE", "True if the shell's effective user owns FILE."),
-    ("-G FILE", "True if the shell's effective group owns FILE."),
-    (
-        "-N FILE",
-        "True if FILE was modified since it was last read.",
-    ),
-    ("-t FD", "True if descriptor FD is open on a terminal."),
-    (
-        "F1 -nt F2",
-        "True if F1 is newer than F2, or F2 does not exist.",
+        "A < B, A > B",
+        "A comes before (after) B in byte order. Quote the \
+        operator, or the shell takes it for a redirection.",
     ),
     (
-        "F1 -ot F2",
-        "True if F1 is older than F2, or F1 does not exist.",
+        "X -eq Y",
+        "X and Y compared as integers. The other comparisons: \
+        `-ne` (not equal), `-lt` (less), `-le` (at most), `-gt` \
+        (greater), `-ge` (at least).",
     ),
     (
-        "F1 -ef F2",
-        "True if F1 and F2 are the same file (same device and inode).",
+        "-e PATH",
+        "Something exists at PATH (`-a PATH` is an older \
+        spelling).",
     ),
-    ("-o OPTION", "True if the `set -o` option OPTION is on."),
+    ("-f PATH", "PATH leads to a plain file."),
+    ("-d PATH", "PATH leads to a directory."),
+    ("-h PATH, -L PATH", "PATH itself is a symbolic link."),
+    (
+        "-b PATH, -c PATH",
+        "PATH is a block (character) device node.",
+    ),
+    ("-p PATH", "PATH is a FIFO."),
+    ("-S PATH", "PATH is a socket."),
+    ("-s PATH", "PATH has a size above zero."),
+    (
+        "-r, -w, -x PATH",
+        "The shell may read, write or execute (for a \
+        directory: search) PATH.",
+    ),
+    (
+        "-u, -g, -k PATH",
+        "PATH carries the setuid, setgid or sticky mode \
+        bit.",
+    ),
+    (
+        "-O, -G PATH",
+        "PATH belongs to the shell's effective user (group).",
+    ),
+    (
+        "-N PATH",
+        "PATH's modification time is later than its access \
+        time.",
+    ),
+    ("-t FD", "Descriptor FD is a terminal."),
+    (
+        "P -nt Q",
+        "P's modification time is later than Q's, or only P \
+        exists.",
+    ),
+    (
+        "P -ot Q",
+        "The other way round: Q is the newer one, or only Q \
+        exists.",
+    ),
+    (
+        "P -ef Q",
+        "P and Q lead to one file: same device, same inode.",
+    ),
+    ("-o NAME", "The `set -o` option NAME is on."),
     (
         "-v NAME",
-        "True if variable NAME is set (it may be an array element).",
+        "Variable NAME, or the array element `NAME[KEY]`, has a \
+        value.",
     ),
-    ("-R NAME", "True if NAME is a name reference."),
+    ("-R NAME", "NAME is a nameref variable."),
+    ("! E", "Inverts E."),
+    ("( E )", "Groups E, to override precedence."),
+    ("E1 -a E2", "Both E1 and E2 hold."),
+    ("E1 -o E2", "At least one of E1 and E2 holds."),
 ];
 
-const TEST_DESCRIPTION: &str = "Evaluates the expression its arguments \
-    form, and reports the result through its exit status. Each operator \
-    and operand must be a separate argument.\n\n\
+const TEST_DESCRIPTION: &str = "Checks the condition its arguments \
+    spell out and answers through the exit status alone: success when it \
+    holds, failure when it does not. Every operator and every operand is \
+    an argument of its own. The operands below list the conditions and \
+    when each one holds.\n\n\
     How the arguments are read depends on how many there are: with one, \
     the test is whether it is not empty; with two or three, a unary or \
     binary operator is looked for first, so `test -f` and `test = = =` \
@@ -357,7 +373,7 @@ const TEST_EXIT: &str = "0 if the expression is true, 1 if it is false, \
 const BRACKET: Topic = Topic {
     name: "[",
     synopsis: "[ arg... ]",
-    summary: "Evaluate a conditional expression (`test`, with a closing `]`).",
+    summary: "Check a condition, like `test`, with a closing `]`.",
     description: TEST_DESCRIPTION,
     options: &[],
     operands: TEST_OPERANDS,
@@ -447,7 +463,10 @@ const BIND: Topic = Topic {
         ("-f FILE", "Read bindings from FILE."),
         ("-q FUNCTION", "Tell which keys run FUNCTION."),
         ("-u FUNCTION", "Remove every binding of FUNCTION."),
-        ("-r KEYSEQ", "Remove the binding of KEYSEQ."),
+        (
+            "-r KEYSEQ",
+            "Unbind KEYSEQ: typing it does nothing special any more.",
+        ),
         (
             "-x KEYSEQ:COMMAND",
             "Run the shell command COMMAND when KEYSEQ is \
@@ -782,8 +801,9 @@ const DECLARE_OPTIONS: &[(&str, &str)] = &[
     ),
 ];
 
-const DECLARE_DESCRIPTION: &str = "Creates variables and gives them \
-    attributes. Each NAME may come with a value, `NAME=VALUE`, or for an \
+const DECLARE_DESCRIPTION: &str = "Each NAME becomes a variable with \
+    the attributes the options ask for. A value can be given at the same \
+    time, `NAME=VALUE`, or for an \
     array a list, `NAME=(...)`.\n\n\
     An option with `+` instead of `-` takes the attribute away (except \
     that read-only stays). Inside a function, the variables are local to \
@@ -901,7 +921,7 @@ const ENABLE: Topic = Topic {
 const EVAL: Topic = Topic {
     name: "eval",
     synopsis: "eval [arg ...]",
-    summary: "Run the arguments as shell commands.",
+    summary: "Join the arguments into a command line and run it.",
     description: "Joins its arguments with spaces and runs the result as \
         shell input, in the current shell: it is parsed and expanded \
         again. That is the way to run a command built in a variable that \
@@ -1226,7 +1246,7 @@ const KILL: Topic = Topic {
 const LET: Topic = Topic {
     name: "let",
     synopsis: "let arg [arg ...]",
-    summary: "Evaluate arithmetic expressions.",
+    summary: "Do integer arithmetic, mostly on variables.",
     description: "Evaluates each ARG as an arithmetic expression, as \
         `$(( ))` does, for its effect: `let 'n += 1'`. Quote expressions \
         that contain spaces or characters special to the shell. \
@@ -1264,9 +1284,10 @@ const LOCAL: Topic = Topic {
 const LOGOUT: Topic = Topic {
     name: "logout",
     synopsis: "logout [n]",
-    summary: "Leave a login shell.",
-    description: "Exits a login shell, as `exit` does. In any other \
-        shell, refuses.",
+    summary: "Exit, for login shells only.",
+    description: "Ends the shell the way `exit` does, but only when it \
+        is a login shell; anywhere else it prints an error and the shell \
+        goes on.",
     options: &[],
     operands: &[("n", "The exit status.")],
     exit_status: "N when the shell exits; 1 if it is not a login shell.",
@@ -1567,7 +1588,11 @@ const SET: Topic = Topic {
         ("-r", "Restricted mode, for good: it cannot be turned off."),
         ("-t", "onecmd: exit after one command."),
         ("-u", "nounset: expanding an unset variable is an error."),
-        ("-v", "verbose: print input lines as they are read."),
+        (
+            "-v",
+            "verbose: echo each line of input to standard error when \
+            the shell reads it.",
+        ),
         (
             "-x",
             "xtrace: print each command, expanded, before running \
@@ -1695,7 +1720,7 @@ const SUSPEND: Topic = Topic {
 const TEST: Topic = Topic {
     name: "test",
     synopsis: "test [expr]",
-    summary: "Evaluate a conditional expression.",
+    summary: "Check a condition on strings, numbers or files.",
     description: TEST_DESCRIPTION,
     options: &[],
     operands: TEST_OPERANDS,
