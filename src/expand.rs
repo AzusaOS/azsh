@@ -1329,13 +1329,6 @@ fn replace(
             render(&mut out, &v[s..e]);
             out.extend_from_slice(&v[e..]);
         }
-        // An empty value is replaced if the pattern matches it and
-        // starts with `*` (bash's `match_pattern_char`).
-        ReplaceMode::First | ReplaceMode::All if v.is_empty() => {
-            if pat.first() == Some(&b'*') && p.find(v, true, false, false).is_some() {
-                render(&mut out, b"");
-            }
-        }
         ReplaceMode::First | ReplaceMode::All => {
             // An empty value is replaced when the pattern matches it.
             if v.is_empty() && p.find(v, true, false, false).is_some() {

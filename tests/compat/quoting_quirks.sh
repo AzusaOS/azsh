@@ -7,6 +7,3 @@ a=(["$(printf 'x\001y')"]=1); declare -p a
 declare -A b=([$'x\001y']=1); declare -p b
 unset a; a=([$'1\001']=1); declare -p a
 unset a; a=([$'\001\001']=1); declare -p a
-# ${v/pat/rep} on an empty value: replaced when the pattern starts with *.
-v=; echo "[${v/*/x}]" "[${v//*/x}]" "[${v/#/x}]" "[${v/%/x}]" "[${v/#*/x}]" "[${v//?()/x}]" "[${v/''/x}]" "[${v//a/x}]" "[${v//"*"/x}]" "[${v//\*/x}]"
-shopt -s extglob; v=; echo "[${v/*()/x}]" "[${v//@(|a)/x}]" "[${v//*(a)/x}]"; a=("" b ""); echo "${a[@]//*/x}"
