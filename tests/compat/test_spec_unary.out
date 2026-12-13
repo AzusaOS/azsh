@@ -1,0 +1,290 @@
+--- operator recognition
+[ -a /nonexistent ] => 1
+[ -b /nonexistent ] => 1
+[ -c /nonexistent ] => 1
+[ -d /nonexistent ] => 1
+[ -e /nonexistent ] => 1
+[ -f /nonexistent ] => 1
+[ -g /nonexistent ] => 1
+[ -h /nonexistent ] => 1
+[ -k /nonexistent ] => 1
+[ -n /nonexistent ] => 0
+[ -o /nonexistent ] => 1
+[ -p /nonexistent ] => 1
+[ -r /nonexistent ] => 1
+[ -s /nonexistent ] => 1
+[ -u /nonexistent ] => 1
+[ -v /nonexistent ] => 1
+[ -w /nonexistent ] => 1
+[ -x /nonexistent ] => 1
+[ -z /nonexistent ] => 1
+[ -G /nonexistent ] => 1
+[ -L /nonexistent ] => 1
+[ -N /nonexistent ] => 1
+[ -O /nonexistent ] => 1
+[ -R /nonexistent ] => 1
+[ -S /nonexistent ] => 1
+test_spec_unary.sh: line 3: [: -l: unary operator expected
+[ -l /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -i: unary operator expected
+[ -i /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -j: unary operator expected
+[ -j /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -m: unary operator expected
+[ -m /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -q: unary operator expected
+[ -q /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -y: unary operator expected
+[ -y /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -A: unary operator expected
+[ -A /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -B: unary operator expected
+[ -B /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -C: unary operator expected
+[ -C /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -D: unary operator expected
+[ -D /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -E: unary operator expected
+[ -E /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -F: unary operator expected
+[ -F /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -H: unary operator expected
+[ -H /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -I: unary operator expected
+[ -I /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -K: unary operator expected
+[ -K /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -M: unary operator expected
+[ -M /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -P: unary operator expected
+[ -P /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -Q: unary operator expected
+[ -Q /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -T: unary operator expected
+[ -T /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -U: unary operator expected
+[ -U /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -V: unary operator expected
+[ -V /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -W: unary operator expected
+[ -W /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -X: unary operator expected
+[ -X /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -Y: unary operator expected
+[ -Y /nonexistent ] => 2
+test_spec_unary.sh: line 3: [: -Z: unary operator expected
+[ -Z /nonexistent ] => 2
+--- -o
+[ -o errexit ] => 1
+set -e; [ -o errexit ]; r=$?; set +e; (exit $r) => 0
+set -o pipefail; [ -o pipefail ]; r=$?; set +o pipefail; (exit $r) => 0
+[ -o hashall ] => 0
+[ -o braceexpand ] => 0
+[ -o interactive-comments ] => 0
+[ -o posix ] => 1
+[ -o noglob ] => 1
+[ -o nosuch ] => 1
+[ -o "" ] => 1
+[ -o errex ] => 1
+[ -o Errexit ] => 1
+shopt -s extglob; [ -o extglob ] => 1
+set -f; [ ! -o noglob ]; r=$?; set +f; (exit $r) => 0
+set -f; [ x -a -o noglob ]; r=$?; set +f; (exit $r) => 0
+set -f; [ -o noglob -a x ]; r=$?; set +f; (exit $r) => 0
+--- -t
+[ -t 0 ] => 1
+[ -t 1 ] => 1
+[ -t 2 ] => 1
+[ -t 9 ] => 1
+[ -t -1 ] => 1
+[ -t " 1" ] => 1
+[ -t "1 " ] => 1
+[ -t +1 ] => 1
+[ -t 01 ] => 1
+[ -t 4294967297 ] => 1
+test_spec_unary.sh: line 3: [: 99999999999999999999: integer expected
+[ -t 99999999999999999999 ] => 2
+test_spec_unary.sh: line 3: [: : integer expected
+[ -t "" ] => 2
+test_spec_unary.sh: line 3: [: x: integer expected
+[ -t x ] => 2
+test_spec_unary.sh: line 3: [: 0x1: integer expected
+[ -t 0x1 ] => 2
+test_spec_unary.sh: line 3: [: 1+0: integer expected
+[ -t 1+0 ] => 2
+test_spec_unary.sh: line 3: [: /dev/fd/0: integer expected
+[ -t /dev/fd/0 ] => 2
+[ -t ] => 0
+test -t => 0
+test_spec_unary.sh: line 3: [: 0: binary operator expected
+[ -t 0 1 ] => 2
+[ -t 1 -a x ] => 1
+--- -v
+x=1; [ -v x ] => 0
+x=; [ -v x ] => 0
+unset x; declare x; [ -v x ] => 1
+unset x; [ -v x ] => 1
+a=(1 2); [ -v a ] => 0
+a=([1]=2); [ -v a ] => 1
+a=([1]=2); [ -v "a[1]" ] => 0
+a=([1]=2); [ -v "a[0]" ] => 1
+a=(x); [ -v "a[-1]" ] => 0
+a=(x y); [ -v "a[-2]" ] => 0
+test_spec_unary.sh: line 3: a: bad array subscript
+a=(x); [ -v "a[-2]" ] => 1
+a=(x); i=0; [ -v "a[i]" ] => 0
+a=(x); [ -v "a[1-1]" ] => 0
+a=(x); [ -v "a[ 0 ]" ] => 0
+a=(x); [ -v "a[@]" ] => 0
+a=(); [ -v "a[@]" ] => 1
+a=([3]=x); [ -v "a[*]" ] => 0
+i=1
+a=(x); i=0; [ -v "a[i++]" ]; echo "i=$i" => 0
+a=(x); [ -v "a[$(echo 0)]" ] => 0
+sub
+a=(x); [ -v "a[\$(echo sub >&2; echo 0)]" ] => 0
+unset x; x=1; [ -v "x[0]" ] => 0
+x=1; [ -v "x[1]" ] => 1
+x=1; [ -v "x[@]" ] => 0
+declare -A h=([k]=v); [ -v "h[k]" ] => 0
+declare -A h=([k]=v); [ -v "h[z]" ] => 1
+declare -A h=([k]=v); [ -v h ] => 1
+declare -A h=([0]=v); [ -v h ] => 0
+declare -A h=([k]=v); [ -v "h[@]" ] => 1
+declare -A h=([@]=v); [ -v "h[@]" ] => 0
+declare -A h=([k]=v); [ -v "h[*]" ] => 1
+declare -A h=(["a b"]=v); [ -v "h[a b]" ] => 0
+declare -A h=([k]=v); [ -v "h[ k]" ] => 1
+declare -A h=([k]=v); k=k; [ -v "h[\$k]" ] => 0
+[ -v 1 ] (no parameters) => 1
+set -- a; [ -v 1 ] => 0
+set -- a; [ -v 2 ] => 1
+set -- a; [ -v 01 ] => 0
+set -- a; [ -v @ ] => 1
+set -- a; [ -v "*" ] => 1
+set -- a; [ -v "#" ] => 1
+set -- 1 ... 10; [ -v 10 ] => 0
+set -- 1 ... 10; [ -v 11 ] => 1
+[ -v FUNCNAME ] (top level) => 1
+[ -v 0 ] => 0
+[ -v "#" ] => 1
+[ -v "?" ] => 1
+[ -v "-" ] => 1
+[ -v "\$" ] => 1
+[ -v "!" ] => 1
+[ -v "" ] => 1
+[ -v "1x" ] => 1
+[ -v "a b" ] => 1
+x=1; [ -v " x" ] => 1
+a=(x); [ -v "a[0" ] => 1
+a=(x); [ -v "a[0]]" ] => 1
+a=(x); [ -v "a[]" ] => 1
+a=(x); [ -v "a[0]x" ] => 1
+unset a; [ -v "a[0]" ] => 1
+unset a; declare -a a; [ -v "a[0]" ] => 1
+unset x; declare -n r=x; x=1; [ -v r ] => 0
+unset x; declare -n r2=x; [ -v r2 ] => 1
+unset y; declare -n r3=y; y=(1); [ -v "r3[0]" ] => 0
+f() { local v; [ -v v ]; }; f => 1
+f() { local v=; [ -v v ]; }; f => 0
+readonly q; [ -v q ] => 1
+declare -i n=1; [ -v n ] => 0
+export E; [ -v E ] => 1
+[ -v PATH ] => 0
+set -u; [ -v nosuch ]; r=$?; set +u; (exit $r) => 1
+f() { [ -v FUNCNAME ]; }; f => 0
+--- -v: an arithmetic error in the subscript is fatal
+test_spec_unary.sh: line 129: 1/0: division by 0 (error token is "0")
+status 1
+test_spec_unary.sh: line 131: 1/0: division by 0 (error token is "0")
+status 1
+test_spec_unary.sh: line 133: x+: arithmetic syntax error: operand expected (error token is "+")
+status 1
+--- -R
+unset x; declare -n rr=x; [ -R rr ] => 0
+declare -n rn; [ -R rn ] => 1
+x=1; [ -R x ] => 1
+[ -R nosuch ] => 1
+declare -n rs=x; [ -R "rs[0]" ] => 1
+declare -n ra="a[0]"; [ -R ra ] => 0
+f() { local -n lr=x; [ -R lr ]; }; f => 0
+--- files
+[ -e empty ] => 0
+[ -a empty ] => 0
+[ -f empty ] => 0
+[ -s empty ] => 1
+[ -s full ] => 0
+[ -d empty ] => 1
+[ -d . ] => 0
+[ -d / ] => 0
+[ -e . ] => 0
+[ -f . ] => 1
+[ -e nonexist ] => 1
+[ -f nonexist ] => 1
+[ -d nonexist ] => 1
+[ -s nonexist ] => 1
+[ -e "" ] => 1
+[ -d "" ] => 1
+[ -f empty/ ] => 1
+[ -e empty/x ] => 1
+[ -h full ] => 1
+[ -L full ] => 1
+[ -h nonexist ] => 1
+[ -p full ] => 1
+[ -S full ] => 1
+[ -b full ] => 1
+[ -c full ] => 1
+[ -c /dev/null ] => 0
+[ -b /dev/null ] => 1
+[ -f /dev/null ] => 1
+[ -e /dev/null ] => 0
+[ -u full ] => 1
+[ -g full ] => 1
+[ -k full ] => 1
+[ -r full ] => 0
+[ -w full ] => 0
+[ -x full ] => 1
+[ -x . ] => 0
+[ -r nonexist ] => 1
+[ -w nonexist ] => 1
+[ -x nonexist ] => 1
+[ -O full ] => 0
+[ -G full ] => 0
+[ -O nonexist ] => 1
+[ -G nonexist ] => 1
+[ -N nonexist ] => 1
+[ -N "" ] => 1
+[ ~ = ~ ] => 0
+[ -e "~" ] => 1
+--- binary file tests
+[ full -ef full ] => 0
+[ full -ef ./full ] => 0
+[ . -ef "$PWD" ] => 0
+[ empty -ef full ] => 1
+[ full -ef nonexist ] => 1
+[ nonexist -ef nonexist ] => 1
+[ full -nt full ] => 1
+[ full -ot full ] => 1
+[ full -nt nonexist ] => 0
+[ nonexist -nt full ] => 1
+[ nonexist -nt nonexist ] => 1
+[ full -ot nonexist ] => 1
+[ nonexist -ot full ] => 0
+[ nonexist -ot nonexist ] => 1
+[ "" -nt full ] => 1
+[ full -nt "" ] => 0
+--- /dev/fd
+[ -e /dev/fd/0 ] => 0
+[ -e /dev/fd/7 ] => 1
+exec 7<full; [ -e /dev/fd/7 ]; r=$?; exec 7<&-; (exit $r) => 0
+exec 7<full; [ -f /dev/fd/7 ]; r=$?; exec 7<&-; (exit $r) => 0
+exec 7<.; [ -d /dev/fd/7 ]; r=$?; exec 7<&-; (exit $r) => 0
+[ -e /dev/fd/01 ] => 1
+[ -e /dev/fd/1x ] => 1
+[ -c /dev/fd/0 ] => 0
+[ -p /dev/fd/0 ] => 1
+[ /dev/fd/0 -ef /dev/null ] => 0
+[ /dev/stdin -ef /dev/null ] => 0
+[ -c /dev/stdin ] => 0
+[ -p <(:) ] => 0
+[exit 0]

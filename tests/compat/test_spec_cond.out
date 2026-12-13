@@ -1,0 +1,357 @@
+--- single words and unary
+[[ x ]] => 0
+[[ "" ]] => 1
+[[ -n x ]] => 0
+[[ -z "" ]] => 0
+[[ = ]] => 0
+[[ -n = ]] => 0
+[[ -eq ]] => 0
+[[ -nt ]] => 0
+[[ -- ]] => 0
+[[ -n ! ]] => 0
+[[ -n -a ]] => 0
+[[ "-n" ]] => 0
+[[ "-n" == -n ]] => 0
+[[ "-f" = "-f" ]] => 0
+[[ "(" ]] => 0
+[[ \( ]] => 0
+[[ \! ]] => 0
+[[ '!' ]] => 0
+[[ x=y ]] => 0
+[[ x==y ]] => 0
+[[ -a / ]] => 0
+[[ -e / && -d / ]] => 0
+[[ / -ef /. ]] => 0
+[[ -f -- ]] => 1
+[[ -o nosuch ]] => 1
+[[ -o hashall ]] => 0
+x=1; [[ -v x ]] => 0
+a=(x); [[ -v a[0] ]] => 0
+a=(x); [[ -v a[1] ]] => 1
+test_spec_cond.sh: line 3: a: bad array subscript
+st 1
+a=(x); [[ -v a[-5] ]]; echo "st $?" => 0
+--- expansion: no splitting, no globbing
+x="a b"; [[ $x = "a b" ]] => 0
+[a  b]
+x="a  b"; [[ -n $x ]] && echo "[$x]" => 0
+x="*"; [[ $x = "*" ]] => 0
+x=""; [[ -n $x ]] => 1
+x=""; [[ $x ]] => 1
+unset x; [[ $x == "" ]] => 0
+set -- a b; [[ $@ == "a b" ]] => 0
+set -- a b; [[ "$@" == "a b" ]] => 0
+set -- a b; [[ $* == "a b" ]] => 0
+IFS=-; set -- a b; [[ $* == a-b ]]; r=$?; unset IFS; (exit $r) => 0
+IFS=-; set -- a b; [[ $@ == "a b" ]]; r=$?; unset IFS; (exit $r) => 0
+set --; [[ "$@" == "" ]] => 0
+a=(1 2); [[ ${a[@]} == "1 2" ]] => 0
+[[ {a,b} == "{a,b}" ]] => 0
+[[ f* == "f*" ]] => 0
+[[ $(echo a b) == "a b" ]] => 0
+x=1; [[ $((x+1)) == 2 ]] => 0
+[[ "\$x" == \$x ]] => 0
+[[ $"x" == x ]] => 0
+[[ $'\t' == $'\t' ]] => 0
+HOME=/h; [[ ~ == /h ]] => 0
+HOME=/h; [[ ~/x == /h/x ]] => 0
+HOME=/h; [[ x=~ == x=/h ]] => 0
+HOME=/h; [[ x:~ == x:/h ]] => 1
+HOME=/h; [[ /h == ~ ]] => 0
+HOME=/h; [[ "~" == ~ ]] => 1
+HOME=/h; [[ /h =~ ~ ]] => 0
+[[ x || $(echo side1 >&2) ]] => 0
+side2
+[[ "" || $(echo side2 >&2) ]] => 1
+[[ "" && $(echo side3 >&2) ]] => 1
+side4
+[[ x && $(echo side4 >&2) ]] => 1
+f() { return 3; }; [[ $(f) ]] => 1
+test_spec_cond.sh: line 71: nosuch: unbound variable
+status 1
+test_spec_cond.sh: line 73: x: oops
+status 1
+test_spec_cond.sh: line 75: ${x!}: bad substitution
+status 1
+--- patterns
+[[ abc == a* ]] => 0
+[[ abc = a?c ]] => 0
+[[ abc != a* ]] => 1
+[[ abc != b* ]] => 0
+[[ abc == "a*" ]] => 1
+[[ "a*" == "a*" ]] => 0
+[[ abc == a\* ]] => 1
+[[ "a*" == a\* ]] => 0
+[[ 'a*' == 'a'* ]] => 0
+[[ a* == abc ]] => 1
+p="a*"; [[ abc == $p ]] => 0
+p="a*"; [[ abc == "$p" ]] => 1
+p="a*"; [[ "a*" == "$p" ]] => 0
+p="a\\*"; [[ "a*" == $p ]] => 0
+p="a\\*"; [[ ab == $p ]] => 1
+[[ a/b == a*b ]] => 0
+[[ a/b == a?b ]] => 0
+[[ .x == * ]] => 0
+[[ "" == * ]] => 0
+[[ "" == ? ]] => 1
+[[ a == [[:alpha:]] ]] => 0
+[[ 1 == [[:alpha:]] ]] => 1
+[[ a == [!b] ]] => 0
+[[ a == [^b] ]] => 0
+[[ b == [!b] ]] => 1
+[[ "]" == []] ]] => 0
+[[ a == [ ]] => 1
+[[ "[" == [ ]] => 0
+[[ "[a" == [a ]] => 0
+[[ b == [a-c] ]] => 0
+[[ b == [a"-"c] ]] => 1
+[[ - == [a"-"c] ]] => 0
+[[ b == ["!"a] ]] => 1
+[[ "!" == ["!"a] ]] => 0
+[[ ab == a\b ]] => 0
+[[ 'a\b' == 'a\b' ]] => 0
+[[ "a\\b" == a\\b ]] => 0
+shopt -u extglob; [[ abc == @(abc|x) ]] => 0
+shopt -u extglob; [[ abc == +(a|b|c) ]] => 0
+shopt -u extglob; [[ abc == !(x) ]] => 0
+shopt -u extglob; [[ abc == !(abc) ]] => 1
+shopt -u extglob; [[ abc == ?(abc) ]] => 0
+shopt -u extglob; [[ "" == *(x) ]] => 0
+shopt -u extglob; p="@(abc|x)"; [[ abc == $p ]] => 0
+shopt -u extglob; [[ abc == "@(abc|x)" ]] => 1
+shopt -s nocasematch; [[ ABC == abc ]]; r=$?; shopt -u nocasematch; (exit $r) => 0
+shopt -s nocasematch; [[ ABC == a* ]]; r=$?; shopt -u nocasematch; (exit $r) => 0
+shopt -s nocasematch; [[ ABC == "abc" ]]; r=$?; shopt -u nocasematch; (exit $r) => 0
+shopt -s nocasematch; [[ ABC != abc ]]; r=$?; shopt -u nocasematch; (exit $r) => 1
+shopt -s nocasematch; [[ B == [a-c] ]]; r=$?; shopt -u nocasematch; (exit $r) => 0
+shopt -s nocasematch; [[ abc < ABC ]]; r=$?; shopt -u nocasematch; (exit $r) => 1
+shopt -s nocasematch; [ ABC = abc ]; r=$?; shopt -u nocasematch; (exit $r) => 1
+shopt -s nocaseglob; [[ A == a ]]; r=$?; shopt -u nocaseglob; (exit $r) => 1
+[[ ABC == abc ]] => 1
+--- < and >
+[[ a < b ]] => 0
+[[ b < a ]] => 1
+[[ a > b ]] => 1
+[[ a < a ]] => 1
+[[ A < a ]] => 0
+[[ a < B ]] => 1
+[[ ab < abc ]] => 0
+[[ "" < a ]] => 0
+[[ 5 < 10 ]] => 1
+[[ "a b" < "a-b" ]] => 0
+[[ $'\xff' > a ]] => 0
+[[ $'\xc3\xa9' > z ]] => 0
+x="a b"; [[ $x < "a c" ]] => 0
+--- arithmetic operands
+[[ 1 -eq 1 ]] => 0
+[[ 1+1 -eq 2 ]] => 0
+[[ 5 -lt 10 ]] => 0
+[[ -1 -lt 0 ]] => 0
+[[ 2 -ge 3 ]] => 1
+[[ 3 -ne 3 ]] => 1
+[[ 3 -le 3 ]] => 0
+[[ 4 -gt 3 ]] => 0
+x=3; [[ x -eq 3 ]] => 0
+x=3; [[ x*2 -gt 5 ]] => 0
+x=y; y=7; [[ x -eq 7 ]] => 0
+[[ "" -eq 0 ]] => 0
+[[ " " -eq 0 ]] => 0
+unset abc; [[ abc -eq 0 ]] => 0
+[[ 0x10 -eq 16 ]] => 0
+[[ 010 -eq 8 ]] => 0
+[[ 2#101 -eq 5 ]] => 0
+[[ 1,2 -eq 2 ]] => 0
+a=5
+unset a; [[ a=5 -eq 5 ]]; echo "a=$a" => 0
+i=1
+i=0; [[ i++ -eq 0 && i -eq 1 ]]; echo "i=$i" => 0
+i=
+unset i; [[ 1 -eq 2 && $((i=5)) ]]; echo "i=$i" => 0
+[[ 9223372036854775808 -eq 0 ]] => 1
+[[ 9223372036854775807+1 -lt 0 ]] => 0
+test_spec_cond.sh: line 3: [[: 1/0: division by 0 (error token is "0")
+[[ 1/0 -eq 1 ]] => 1
+test_spec_cond.sh: line 3: [[: 1.5: arithmetic syntax error: invalid arithmetic operator (error token is ".5")
+[[ 1.5 -eq 1 ]] => 1
+test_spec_cond.sh: line 3: [[: (1: missing `)' (error token is "1")
+[[ "(1" -eq 1 ]] => 1
+test_spec_cond.sh: line 3: [[: x+: arithmetic syntax error: operand expected (error token is "+")
+[[ "x+" -eq 1 ]] => 1
+test_spec_cond.sh: line 3: [[: 1/0: division by 0 (error token is "0")
+[[ 1 -eq 1/0 ]] => 1
+test_spec_cond.sh: line 3: [[: 1/0: division by 0 (error token is "0")
+[[ 1/0 -eq 1 || x ]] => 0
+test_spec_cond.sh: line 3: [[: 1/0: division by 0 (error token is "0")
+[[ x && 1/0 -eq 1 ]] => 1
+test_spec_cond.sh: line 3: [[: 1/0: division by 0 (error token is "0")
+[[ ! 1/0 -eq 1 ]] => 0
+test_spec_cond.sh: line 3: [[: 1/0: division by 0 (error token is "0")
+or
+[[ 1/0 -eq 1 ]] || echo or => 0
+test_spec_cond.sh: line 3: [[: 1/0: division by 0 (error token is "0")
+else
+if [[ 1/0 -eq 1 ]]; then :; else echo else; fi => 0
+test_spec_cond.sh: line 183: [[: 1/0: division by 0 (error token is "0")
+status 1
+test_spec_cond.sh: line 185: nosuch: unbound variable
+status 1
+--- logic
+[[ -n x && -z "" ]] => 0
+[[ -n x && -z x ]] => 1
+[[ "" || x ]] => 0
+[[ "" || "" ]] => 1
+[[ x = x || x = y && x = z ]] => 0
+[[ x || "" && "" ]] => 0
+[[ ( x || "" ) && "" ]] => 1
+[[ ! "" && ! "" ]] => 0
+[[ ! x || x ]] => 0
+[[ ! x = y ]] => 0
+[[ ! ( x = x ) ]] => 1
+[[ ! ( "" ) ]] => 0
+[[ ! ! x ]] => 0
+[[ ! ! ! x ]] => 1
+[[ (x) ]] => 0
+[[ ( = ) ]] => 0
+[[ -n x && ( -z x || -n y ) ]] => 0
+[[ x &&
+y ]] => 0
+--- status 2 from -t
+test_spec_cond.sh: line 3: [[: x: integer expected
+[[ -t x ]] => 2
+test_spec_cond.sh: line 3: [[: : integer expected
+[[ -t "" ]] => 2
+test_spec_cond.sh: line 3: [[: 1+0: integer expected
+[[ -t 1+0 ]] => 2
+[[ -t " 1 " ]] => 1
+[[ -t 0 ]] => 1
+test_spec_cond.sh: line 3: [[: x: integer expected
+[[ -t x || y ]] => 0
+test_spec_cond.sh: line 3: [[: x: integer expected
+[[ y && -t x ]] => 2
+test_spec_cond.sh: line 3: [[: x: integer expected
+[[ ! -t x ]] => 0
+test_spec_cond.sh: line 3: [[: x: integer expected
+[[ ( -t x ) || y ]] => 0
+test_spec_cond.sh: line 3: [[: x: integer expected
+[[ -t x && $(echo side5 >&2) ]] => 2
+test_spec_cond.sh: line 3: [[: x: integer expected
+or 2
+[[ -t x ]] || echo "or $?" => 0
+test_spec_cond.sh: line 221: [[: x: integer expected
+status 2
+--- syntax errors
+test_spec_cond.sh: eval: line 3: syntax error near `]]'
+test_spec_cond.sh: eval: line 3: `[[ ]]'
+eval "[[ ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected token `y', conditional binary operator expected
+test_spec_cond.sh: eval: line 3: syntax error near `y'
+test_spec_cond.sh: eval: line 3: `[[ x y ]]'
+eval "[[ x y ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected token `-a', conditional binary operator expected
+test_spec_cond.sh: eval: line 3: syntax error near `-a'
+test_spec_cond.sh: eval: line 3: `[[ x -a y ]]'
+eval "[[ x -a y ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected token `-o', conditional binary operator expected
+test_spec_cond.sh: eval: line 3: syntax error near `-o'
+test_spec_cond.sh: eval: line 3: `[[ x -o y ]]'
+eval "[[ x -o y ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected token `x', conditional binary operator expected
+test_spec_cond.sh: eval: line 3: syntax error near `x'
+test_spec_cond.sh: eval: line 3: `[[ "-n" x ]]'
+eval '[[ "-n" x ]]' => 2
+test_spec_cond.sh: eval: line 3: unexpected token `"=="', conditional binary operator expected
+test_spec_cond.sh: eval: line 3: syntax error near `"=="'
+test_spec_cond.sh: eval: line 3: `[[ x "==" y ]]'
+eval '[[ x "==" y ]]' => 2
+test_spec_cond.sh: eval: line 3: unexpected token `$op', conditional binary operator expected
+test_spec_cond.sh: eval: line 3: syntax error near `$op'
+test_spec_cond.sh: eval: line 3: `[[ x $op x ]]'
+op="=="; eval "[[ x \$op x ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected argument `]]' to conditional unary operator
+test_spec_cond.sh: eval: line 3: syntax error near `]]'
+test_spec_cond.sh: eval: line 3: `[[ -f ]]'
+eval "[[ -f ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected argument `]]' to conditional binary operator
+test_spec_cond.sh: eval: line 3: syntax error near `]]'
+test_spec_cond.sh: eval: line 3: `[[ x = ]]'
+eval "[[ x = ]]" => 2
+test_spec_cond.sh: eval: line 3: syntax error in conditional expression: unexpected token `x'
+test_spec_cond.sh: eval: line 3: syntax error near `x'
+test_spec_cond.sh: eval: line 3: `[[ -f = x ]]'
+eval "[[ -f = x ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected token `x', conditional binary operator expected
+test_spec_cond.sh: eval: line 3: syntax error near `x'
+test_spec_cond.sh: eval: line 3: `[[ ! = x ]]'
+eval "[[ ! = x ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected token `]]', expected `)'
+test_spec_cond.sh: eval: line 3: syntax error near `]]'
+test_spec_cond.sh: eval: line 3: `[[ ( x ]]'
+eval "[[ ( x ]]" => 2
+test_spec_cond.sh: eval: line 3: syntax error in conditional expression: unexpected token `)'
+test_spec_cond.sh: eval: line 3: syntax error near `)'
+test_spec_cond.sh: eval: line 3: `[[ x ) ]]'
+eval "[[ x ) ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected token `)' in conditional command
+test_spec_cond.sh: eval: line 3: expected `)'
+test_spec_cond.sh: eval: line 3: syntax error near `)'
+test_spec_cond.sh: eval: line 3: `[[ ( ) ]]'
+eval "[[ ( ) ]]" => 2
+test_spec_cond.sh: eval: line 3: syntax error near `]]'
+test_spec_cond.sh: eval: line 3: `[[ ! ]]'
+eval "[[ ! ]]" => 2
+test_spec_cond.sh: eval: line 3: syntax error near `]]'
+test_spec_cond.sh: eval: line 3: `[[ x && ]]'
+eval "[[ x && ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected token `&&' in conditional command
+test_spec_cond.sh: eval: line 3: syntax error near `&'
+test_spec_cond.sh: eval: line 3: `[[ && x ]]'
+eval "[[ && x ]]" => 2
+test_spec_cond.sh: eval: line 3: syntax error in conditional expression: unexpected token `y'
+test_spec_cond.sh: eval: line 3: syntax error near `y'
+test_spec_cond.sh: eval: line 3: `[[ -n x y ]]'
+eval "[[ -n x y ]]" => 2
+test_spec_cond.sh: eval: line 3: syntax error in conditional expression: unexpected token `z'
+test_spec_cond.sh: eval: line 3: syntax error near `z'
+test_spec_cond.sh: eval: line 3: `[[ x = y z ]]'
+eval "[[ x = y z ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected argument `(' to conditional binary operator
+test_spec_cond.sh: eval: line 3: syntax error near `('
+test_spec_cond.sh: eval: line 3: `[[ x = ( ]]'
+eval "[[ x = ( ]]" => 2
+test_spec_cond.sh: eval: line 3: unexpected argument `(' to conditional unary operator
+test_spec_cond.sh: eval: line 3: syntax error near `('
+test_spec_cond.sh: eval: line 3: `[[ -z ( ]]'
+eval "[[ -z ( ]]" => 2
+--- xtrace
++ [[ -n x ]]
++ [[ -n '' ]]
++ [[ -n a b ]]
++ [[ -f '' ]]
++ [[ ! x = y ]]
++ [[ ! -n '' ]]
++ [[ -n x ]]
++ [[ ! -n x ]]
++ [[ -n x ]]
++ [[ ! -n x ]]
++ [[ -n x ]]
++ [[ ! -n y ]]
++ [[ x == y ]]
++ [[ -n '' ]]
++ [[ -n x ]]
++ [[ -n x ]]
++ [[ a* == x ]]
++ [[ x = \*? ]]
++ p='a*'
++ [[ x = a* ]]
++ [[ x == a\-b\.c ]]
++ [[ x == \*\?\[\]\\\-\!\^\(\)\|\.\#\%\:\= ]]
++ [[ x == @+{}$~,/&<>;  ]]
++ [[ x == '' ]]
++ [[ x != [ab] ]]
++ [[ it's == it's ]]
++ [[ 1+1 -eq 2 ]]
++ [[ '' -eq 0 ]]
++ [[ '' < x ]]
++ [[ a	b == x ]]
++ set +x
+[exit 0]

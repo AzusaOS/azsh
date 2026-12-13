@@ -1,0 +1,191 @@
+--- BASH_REMATCH
+[[ abc =~ b ]] => 0 [0]=<b> (1)
+[[ abc =~ ^a(b)(c)$ ]] => 0 [0]=<abc> [1]=<b> [2]=<c> (3)
+[[ ab =~ (a)|(x) ]] => 0 [0]=<a> [1]=<a> [2]=<> (3)
+[[ ab =~ a( )? ]] => 0 [0]=<a> [1]=<> (2)
+[[ x =~ "" ]] => 0 [0]=<> (1)
+r=; [[ x =~ $r ]] => 0 [0]=<> (1)
+BASH_REMATCH=(old); [[ abc =~ x ]] => 1 (0)
+[[ ab =~ (a|ab)(b?) ]] => 0 [0]=<ab> [1]=<a> [2]=<b> (3)
+[[ xyz =~ (y|yz)?z ]] => 0 [0]=<yz> [1]=<y> (2)
+[[ ab =~ a* ]] => 0 [0]=<a> (1)
+[[ ab =~ x* ]] => 0 [0]=<> (1)
+[[ aaa =~ a+ ]] => 0 [0]=<aaa> (1)
+[[ "ab" =~ ^(a)(b)$ && x ]] => 0 [0]=<ab> [1]=<a> [2]=<b> (3)
+[[ abab =~ (ab)+ ]] => 0 [0]=<abab> [1]=<ab> (2)
+[[ abc =~ ((a)(b))c ]] => 0 [0]=<abc> [1]=<ab> [2]=<a> [3]=<b> (4)
+declare -a BASH_REMATCH=([0]="abc" [1]="ab" [2]="a" [3]="b")
+declare -p BASH_REMATCH => 0
+declare -a BASH_REMATCH=()
+[[ a =~ b ]]; declare -p BASH_REMATCH => 0
+in=b
+out=keep
+f() { local BASH_REMATCH; [[ ab =~ b ]]; echo "in=$BASH_REMATCH"; }; BASH_REMATCH=(keep); f; echo "out=$BASH_REMATCH" => 0
+test_spec_regex.sh: line 26: BASH_REMATCH: readonly variable
+readonly: 0
+--- quoting
+[[ abc =~ "a.c" ]] => 1
+[[ a.c =~ "a.c" ]] => 0
+[[ abc =~ a"."c ]] => 1
+[[ abc =~ 'a.c' ]] => 1
+[[ a.c =~ 'a.c' ]] => 0
+[[ abc =~ $'a.c' ]] => 1
+[[ abc =~ a\.c ]] => 1
+[[ a.c =~ a\.c ]] => 0
+r="a.c"; [[ abc =~ $r ]] => 0
+r="a.c"; [[ abc =~ "$r" ]] => 1
+r="b"; [[ abc =~ a"$r"c ]] => 0
+[[ "a b" =~ a\ b ]] => 0
+[[ "a b" =~ "a b" ]] => 0
+[[ "a b" =~ a" "b ]] => 0
+[[ "a b" =~ (a b) ]] => 0
+x="a b"; [[ "a b" =~ $x ]] => 0
+[[ "a|b" =~ a|b ]] => 0
+[[ "a|b" =~ ^a\|b$ ]] => 0
+[[ "a+" =~ "a+" ]] => 0
+[[ aa =~ "a+" ]] => 1
+[[ "a^b" =~ a"^"b ]] => 0
+[[ "a[b" =~ a"["b ]] => 0
+[[ "a\\b" =~ a"\\"b ]] => 0
+[[ "a\\b" =~ a\\b ]] => 0
+[[ "\\" =~ "\\" ]] => 0
+[[ "(" =~ "(" ]] => 0
+[[ "a)b" =~ a\)b ]] => 0
+[[ "{" =~ \{ ]] => 0
+[[ "a;b" =~ a\;b ]] => 0
+[[ "a~" =~ a~ ]] => 0
+[[ a =~ \a ]] => 0
+[[ abcabc =~ (abc)\1 ]] => 1
+[[ abc1 =~ (abc)\1 ]] => 0
+[[ a =~ \< ]] => 1
+[[ "<" =~ \< ]] => 0
+[[ ab =~ \w ]] => 1
+[[ w =~ \w ]] => 0
+[[ x =~ ["^"a] ]] => 0
+[[ "^" =~ ["^"a] ]] => 0
+[[ a =~ ["^"a] ]] => 1
+[[ b =~ [a"-"c] ]] => 0
+[[ - =~ [a"-"c] ]] => 1
+[[ "\\" =~ ["."] ]] => 1
+[[ . =~ ["."] ]] => 0
+[[ "\\" =~ ^["*"]$ ]] => 1
+[[ x =~ [[:"alpha":]] ]] => 0
+[[ a =~ "["a] ]] => 1
+[[ "[a]" =~ "["a] ]] => 0
+[[ x =~ ${empty:-x} ]] => 0
+shopt -s compat31; [[ abc =~ "a.c" ]]; r=$?; shopt -u compat31; (exit $r) => 0
+--- regex features
+r="(abc)\\1"; [[ abcabc =~ $r ]] => 0
+r="\\<b"; [[ "a b" =~ $r ]] => 0
+r="\\<b"; [[ "ab" =~ $r ]] => 1
+r="a\\>"; [[ "ab" =~ $r ]] => 1
+r="a\\>"; [[ "a b" =~ $r ]] => 0
+r="\\bb"; [[ "a b" =~ $r ]] => 0
+r="\\Bb"; [[ "ab" =~ $r ]] => 0
+ab
+r="\\w+"; [[ "ab" =~ $r ]]; echo "$BASH_REMATCH" => 0
+r="\\W"; [[ "ab" =~ $r ]] => 1
+r="\\s"; [[ "a b" =~ $r ]] => 0
+ab
+r="\\S+"; [[ " ab " =~ $r ]]; echo "$BASH_REMATCH" => 0
+r="\\d"; [[ 1 =~ $r ]] => 1
+r="\\d"; [[ d =~ $r ]] => 0
+r="a{,2}"; [[ aa =~ ^$r$ ]] => 0
+r="a{,2}"; [[ aaa =~ ^$r$ ]] => 1
+r="a{2}"; [[ aa =~ ^$r$ ]] => 0
+r="a{1,}"; [[ aaaa =~ ^$r$ ]] => 0
+r="a{1}{2}"; [[ a =~ $r ]] => 1
+r="x\\{"; [[ "x{" =~ $r ]] => 0
+r="a\\{1\\}"; [[ "a{1}" =~ $r ]] => 0
+r="a)"; [[ "a)" =~ $r ]] => 0
+r="a**"; [[ a =~ $r ]] => 0
+r="()"; [[ a =~ $r ]] => 0
+r="a|"; [[ b =~ $r ]] => 0
+r="[[=a=]]"; [[ a =~ $r ]] => 0
+r="[[:upper:]]"; [[ aXb =~ $r ]] => 0
+r="[]a]"; [[ "]" =~ $r ]] => 0
+r="[^]a]"; [[ "]" =~ $r ]] => 1
+[[ "é" =~ ^.$ ]] => 0
+[[ "é" =~ ^..$ ]] => 1
+[[ $'a\nb' =~ a.b ]] => 0
+[[ $'a\nb' =~ ^b ]] => 1
+[[ $'a\nb' =~ a$ ]] => 1
+[[ aB =~ [a-z]b ]] => 1
+shopt -s nocasematch; [[ aB =~ ^[a-z]b$ ]]; r=$?; shopt -u nocasematch; (exit $r) => 0
+shopt -s nocasematch; [[ ABC =~ abc ]]; r=$?; shopt -u nocasematch; (exit $r) => 0
+--- invalid regular expressions
+test_spec_regex.sh: line 3: [[: invalid regular expression `(': Unmatched ( or \(
+r='('; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `[': Invalid regular expression
+r='['; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `[a': Unmatched [, [^, [:, [., or [=
+r='[a'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `[[:alpha:': Unmatched [, [^, [:, [., or [=
+r='[[:alpha:'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `a{1': Unmatched \{
+r='a{1'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `a{': Unmatched \{
+r='a{'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `*': Invalid preceding regular expression
+r='*'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `^*': Invalid preceding regular expression
+r='^*'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `{': Invalid preceding regular expression
+r='{'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `+a': Invalid preceding regular expression
+r='+a'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `a|*': Invalid preceding regular expression
+r='a|*'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `(*)': Invalid preceding regular expression
+r='(*)'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `[[:foo:]]': Invalid character class name
+r='[[:foo:]]'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `\': Trailing backslash
+r='\'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `a{2,1}': Invalid content of \{\}
+r='a{2,1}'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `a{1,x}': Invalid content of \{\}
+r='a{1,x}'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `[b-a]': Invalid range end
+r='[b-a]'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `(a)\2': Invalid back reference
+r='(a)\2'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `[[.foo.]]': Invalid collation character
+r='[[.foo.]]'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `a{99999}': Regular expression too big
+r='a{99999}'; [[ x =~ $r ]] => 2
+test_spec_regex.sh: line 5: [[: invalid regular expression `(': Unmatched ( or \(
+BASH_REMATCH=(old); r="("; [[ x =~ $r ]] => 2 [0]=<old> (1)
+test_spec_regex.sh: line 3: [[: invalid regular expression `(': Unmatched ( or \(
+r="("; [[ x =~ $r || y ]] => 0
+test_spec_regex.sh: line 3: [[: invalid regular expression `(': Unmatched ( or \(
+r="("; [[ y && x =~ $r ]] => 2
+test_spec_regex.sh: line 3: [[: invalid regular expression `(': Unmatched ( or \(
+r="("; [[ ! x =~ $r ]] => 0
+test_spec_regex.sh: line 3: [[: invalid regular expression `(': Unmatched ( or \(
+or 2
+r="("; [[ x =~ $r ]] || echo "or $?" => 0
+eval "[[ x =~ \"(\" ]]" => 1
+test_spec_regex.sh: eval: line 3: syntax error in conditional expression: unexpected token `b'
+test_spec_regex.sh: eval: line 3: syntax error near `b'
+test_spec_regex.sh: eval: line 3: `[[ "a b" =~ a b ]]'
+eval "[[ \"a b\" =~ a b ]]" => 2
+test_spec_regex.sh: eval: line 3: syntax error in conditional expression: unexpected token `]*x'
+test_spec_regex.sh: eval: line 3: syntax error near `]*x'
+test_spec_regex.sh: eval: line 3: `[[ " x" =~ ^[ ]*x ]]'
+eval "[[ \" x\" =~ ^[ ]*x ]]" => 2
+eval "[[ a =~ a&&b ]]" => 0
+eval "[[ a =~ a||b ]]" => 0
+--- xtrace
++ [[ x =~ a\.b ]]
++ [[ x =~ a\.b ]]
++ r=a.b
++ [[ x =~ a.b ]]
++ [[ x =~ a\(\.\)b ]]
++ [[ x =~ \*\?\[\\\^\(\)\|\+\.\{\$ ]]
++ [[ x =~ ]-!}@,#%:=/  ]]
++ [[ x =~ [^a] ]]
++ [[ x =~ [a]] ]]
++ [[ x =~ '' ]]
++ set +x
+[exit 0]

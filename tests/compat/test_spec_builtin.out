@@ -1,0 +1,331 @@
+--- 0 and 1 argument
+test => 1
+[ ] => 1
+[ "" ] => 1
+[ x ] => 0
+[ -n ] => 0
+[ -z ] => 0
+[ ! ] => 0
+[ "(" ] => 0
+[ ")" ] => 0
+[ -a ] => 0
+[ -o ] => 0
+[ = ] => 0
+[ -- ] => 0
+[ --help ] => 0
+test --help => 0
+[ "]" ] => 0
+[ ] ] => 0
+--- 2 arguments
+[ ! x ] => 1
+[ ! "" ] => 0
+[ -n "" ] => 1
+[ -z "" ] => 0
+[ ! ! ] => 1
+[ ! -n ] => 1
+[ -n -n ] => 0
+[ -x ] => 0
+test_spec_builtin.sh: line 3: [: x: unary operator expected
+[ x y ] => 2
+test_spec_builtin.sh: line 3: [: -q: unary operator expected
+[ -q x ] => 2
+test_spec_builtin.sh: line 3: [: x: unary operator expected
+[ x -n ] => 2
+test_spec_builtin.sh: line 3: [: (: unary operator expected
+[ "(" x ] => 2
+test_spec_builtin.sh: line 3: [: =: unary operator expected
+[ = x ] => 2
+test_spec_builtin.sh: line 3: [: : unary operator expected
+[ "" "" ] => 2
+test_spec_builtin.sh: line 3: [: -eq: unary operator expected
+[ -eq 1 ] => 2
+test_spec_builtin.sh: line 3: [: --: unary operator expected
+[ -- x ] => 2
+test_spec_builtin.sh: line 3: test: --help: unary operator expected
+test --help x => 2
+--- 3 arguments
+[ x = x ] => 0
+[ x == x ] => 0
+[ x != x ] => 1
+[ ! = x ] => 1
+[ ! = ! ] => 0
+[ "(" = ")" ] => 1
+[ -n = -n ] => 0
+test_spec_builtin.sh: line 3: [: !: integer expected
+[ ! -eq 1 ] => 2
+[ x -a y ] => 0
+[ x -a "" ] => 1
+[ "" -o x ] => 0
+[ "" -o "" ] => 1
+[ -a -a -a ] => 0
+[ -o -o -o ] => 0
+[ ! -a x ] => 0
+[ ! -o "" ] => 0
+[ "(" -a x ] => 0
+[ ! -n x ] => 1
+[ ! -z x ] => 0
+[ ! ! x ] => 0
+test_spec_builtin.sh: line 3: [: x: unary operator expected
+[ ! x y ] => 2
+test_spec_builtin.sh: line 3: [: (: unary operator expected
+[ ! "(" ")" ] => 2
+[ "(" x ")" ] => 0
+[ "(" "" ")" ] => 1
+[ "(" ! ")" ] => 0
+[ "(" "(" ")" ] => 0
+test_spec_builtin.sh: line 3: [: y: binary operator expected
+[ x y z ] => 2
+test_spec_builtin.sh: line 3: [: x: binary operator expected
+[ "(" x y ] => 2
+test_spec_builtin.sh: line 3: [: x: binary operator expected
+[ -n x y ] => 2
+test_spec_builtin.sh: line 3: [: -n: binary operator expected
+[ -z -n x ] => 2
+test_spec_builtin.sh: line 3: [: =~: binary operator expected
+[ x =~ x ] => 2
+test_spec_builtin.sh: line 3: [: ===: binary operator expected
+[ x === x ] => 2
+--- 4 arguments
+[ ! x = x ] => 1
+[ ! x = y ] => 0
+[ ! ! x = x ] => 0
+[ ! "(" x ")" ] => 1
+[ ! x -a "" ] => 0
+test_spec_builtin.sh: line 3: [: -n: binary operator expected
+[ ! -a -n x ] => 2
+test_spec_builtin.sh: line 3: [: x: binary operator expected
+[ ! = x y ] => 2
+[ ! ! ! ! ] => 1
+[ "(" -n x ")" ] => 0
+[ "(" ! x ")" ] => 1
+test_spec_builtin.sh: line 3: [: x: unary operator expected
+[ "(" x y ")" ] => 2
+test_spec_builtin.sh: line 3: [: (: unary operator expected
+[ "(" "(" x ")" ] => 2
+test_spec_builtin.sh: line 3: [: =: unary operator expected
+[ "(" = = ")" ] => 2
+[ -n x -a y ] => 0
+[ x -o -n "" ] => 0
+[ "" -a -n x ] => 1
+[ -a -a -a -a ] => 1
+test_spec_builtin.sh: line 3: [: argument expected
+[ x = x -a ] => 2
+test_spec_builtin.sh: line 3: [: `)' expected, found ]
+[ "(" x = x ] => 2
+test_spec_builtin.sh: line 3: test: `)' expected
+test "(" x = x => 2
+test_spec_builtin.sh: line 3: [: too many arguments
+[ x y z w ] => 2
+test_spec_builtin.sh: line 3: [: too many arguments
+[ = = = = ] => 2
+test_spec_builtin.sh: line 3: [: too many arguments
+[ "(" x ")" x ] => 2
+test_spec_builtin.sh: line 3: [: argument expected
+[ "(" x ")" -a ] => 2
+--- general parser
+[ ! x -a "" -a x ] => 1
+[ ! "" -a "" -a x ] => 1
+[ x -o x -a "" ] => 0
+[ "" -a x -o x ] => 0
+[ ! x = x -a x ] => 1
+[ x = x -a y = y ] => 0
+[ x = x -a y = z ] => 1
+[ "(" x -o "" ")" -a "" ] => 1
+[ ! "(" x = y ")" ] => 0
+[ "(" x = y ")" ] => 1
+[ "(" "(" x = x ")" ")" ] => 0
+[ -n = -n -a x ] => 0
+test_spec_builtin.sh: line 3: [: too many arguments
+[ ! = x -a x ] => 2
+test_spec_builtin.sh: line 3: [: `)' expected, found x
+[ "(" = x -a x ] => 2
+test_spec_builtin.sh: line 3: [: too many arguments
+[ x -a -n -a x ] => 2
+[ x -a ! -a x ] => 0
+[ x -a ")" -a x ] => 0
+[ x = x -a -n ] => 0
+[ x = x -a -f ] => 0
+test_spec_builtin.sh: line 3: [: argument expected
+[ x = x -a ! ] => 2
+test_spec_builtin.sh: line 3: [: argument expected
+[ x = x -a "(" ] => 2
+test_spec_builtin.sh: line 3: [: argument expected
+[ x -a x -a ] => 2
+test_spec_builtin.sh: line 3: [: argument expected
+[ x -a x -o ] => 2
+test_spec_builtin.sh: line 3: [: argument expected
+[ ! ! ! ! ! ] => 2
+test_spec_builtin.sh: line 3: [: `)' expected, found ]
+[ x -a "(" x ] => 2
+test_spec_builtin.sh: line 3: test: `)' expected
+test x -a "(" x => 2
+test_spec_builtin.sh: line 3: test: `)' expected, found y
+test "(" x = x y => 2
+test_spec_builtin.sh: line 3: [: `)' expected, found ]
+[ "(" ")" -a x ] => 2
+test_spec_builtin.sh: line 3: [: x: unary operator expected
+[ "(" x y ")" -a x ] => 2
+[ x -a "(" -z x ")" ] => 1
+[ x -a "(" -z "" ")" ] => 0
+[ "" -o "(" ! "" ")" ] => 0
+test_spec_builtin.sh: line 3: [: (: unary operator expected
+[ "(" "(" x ")" ")" ] => 2
+test_spec_builtin.sh: line 3: [: (: unary operator expected
+[ "(" "(" "(" x ")" ")" ")" ] => 2
+[ "(" "(" "(" x = x ")" ")" ")" ] => 0
+test_spec_builtin.sh: line 3: [: too many arguments
+[ "(" x ")" ")" ")" ] => 2
+test_spec_builtin.sh: line 3: [: argument expected
+[ "(" x ")" -a "(" ] => 2
+--- leftover arguments
+test_spec_builtin.sh: line 3: [: too many arguments
+[ x -a x = ] => 2
+test_spec_builtin.sh: line 3: [: too many arguments
+[ x -a x == ] => 2
+test_spec_builtin.sh: line 3: [: too many arguments
+[ x -a x "<" ] => 2
+test_spec_builtin.sh: line 3: [: too many arguments
+[ x -a x x ] => 2
+test_spec_builtin.sh: line 3: [: too many arguments
+[ x -a x "(" ] => 2
+test_spec_builtin.sh: line 3: [: too many arguments
+[ x -a x ")" ] => 2
+test_spec_builtin.sh: line 3: [: syntax error: `-eq' unexpected
+[ x -a x -eq ] => 2
+test_spec_builtin.sh: line 3: [: syntax error: `-nt' unexpected
+[ x -a x -nt ] => 2
+test_spec_builtin.sh: line 3: [: syntax error: `-foo' unexpected
+[ x -a x -foo ] => 2
+test_spec_builtin.sh: line 3: [: syntax error: `-n' unexpected
+[ x -a x -n ] => 2
+test_spec_builtin.sh: line 3: [: syntax error: `-' unexpected
+[ x -a x - ] => 2
+test_spec_builtin.sh: line 3: [: syntax error: `--' unexpected
+[ x -a x -- ] => 2
+test_spec_builtin.sh: line 3: [: x: integer expected
+[ x -a x -eq 1 2 ] => 2
+--- no short-circuit
+test_spec_builtin.sh: line 3: [: x: integer expected
+[ "" -a x -eq y ] => 2
+test_spec_builtin.sh: line 3: [: x: integer expected
+[ x -o x -eq y ] => 2
+test_spec_builtin.sh: line 3: [: x: integer expected
+[ "" -a -t x ] => 2
+test_spec_builtin.sh: line 3: [: y: integer expected
+[ x -a "" -o 1 -eq y -o x ] => 2
+--- one-word group: tests the first argument
+[ "(" "" ")" -a x ] => 0
+[ "(" "" ")" -a "" ] => 1
+[ "(" "" ")" -o "" ] => 0
+[ x -a "(" "" ")" ] => 0
+[ "" -o "(" x ")" ] => 1
+[ "" -o "(" "" ")" ] => 1
+[ "" -o "" -o "(" x ")" ] => 1
+[ x -a "" -o "(" "" ")" ] => 0
+[ y -a "" -o "" -o "(" "" ")" ] => 0
+[ "" -o ! "(" x ")" ] => 0
+[ ! "(" "" ")" -a x ] => 1
+[ ! ! "(" "" ")" ] => 0
+[ -n "" -o "(" x ")" ] => 0
+[ "" -o "(" ")" ")" ] => 1
+test "" -o "(" x ")" => 1
+test x -a "(" "" ")" => 0
+--- strings
+[ abc = abc ] => 0
+[ abc = "a*" ] => 1
+[ abc == a* ] => 1
+[ a != b ] => 0
+[ a "<" b ] => 0
+[ b "<" a ] => 1
+[ a ">" B ] => 0
+[ B "<" a ] => 0
+[ ab "<" abc ] => 0
+[ "" "<" a ] => 0
+[ a "<" a ] => 1
+[ a ">" a ] => 1
+[ "$(printf "\377")" ">" a ] => 0
+[ "$(printf "\303\251")" ">" z ] => 0
+shopt -s nocasematch; [ ABC = abc ] => 1
+--- integers
+[ 1 -eq 1 ] => 0
+[ 1 -ne 1 ] => 1
+[ 1 -lt 2 ] => 0
+[ 2 -lt 1 ] => 1
+[ 2 -le 2 ] => 0
+[ 3 -gt 2 ] => 0
+[ 2 -ge 3 ] => 1
+[ -5 -lt -4 ] => 0
+[ " 1" -eq 1 ] => 0
+[ "1 " -eq 1 ] => 0
+[ "$(printf "\t1\t")" -eq 1 ] => 0
+[ "$(printf "\n1")" -eq 1 ] => 0
+[ "$(printf "1\r")" -eq 1 ] => 0
+[ "$(printf "\v1\f")" -eq 1 ] => 0
+[ "+1" -eq 1 ] => 0
+[ -0 -eq 0 ] => 0
+[ 010 -eq 10 ] => 0
+[ 010 -eq 8 ] => 1
+[ 00000000000000000000000000001 -eq 1 ] => 0
+[ 9223372036854775807 -gt 0 ] => 0
+[ -9223372036854775808 -lt 0 ] => 0
+test_spec_builtin.sh: line 3: [: 9223372036854775808: integer expected
+[ 9223372036854775808 -gt 0 ] => 2
+test_spec_builtin.sh: line 3: [: -9223372036854775809: integer expected
+[ -9223372036854775809 -lt 0 ] => 2
+test_spec_builtin.sh: line 3: [: 99999999999999999999: integer expected
+[ 99999999999999999999 -gt 0 ] => 2
+test_spec_builtin.sh: line 3: [: : integer expected
+[ "" -eq 0 ] => 2
+test_spec_builtin.sh: line 3: [:  : integer expected
+[ " " -eq 0 ] => 2
+test_spec_builtin.sh: line 3: [: -: integer expected
+[ - -eq 0 ] => 2
+test_spec_builtin.sh: line 3: [: +: integer expected
+[ + -eq 0 ] => 2
+test_spec_builtin.sh: line 3: [: - 1: integer expected
+[ "- 1" -eq -1 ] => 2
+test_spec_builtin.sh: line 3: [: +-1: integer expected
+[ +-1 -eq -1 ] => 2
+test_spec_builtin.sh: line 3: [: --1: integer expected
+[ --1 -eq 1 ] => 2
+test_spec_builtin.sh: line 3: [: 0x10: integer expected
+[ 0x10 -eq 16 ] => 2
+test_spec_builtin.sh: line 3: [: 1.0: integer expected
+[ 1.0 -eq 1 ] => 2
+test_spec_builtin.sh: line 3: [: 1e3: integer expected
+[ 1e3 -eq 1000 ] => 2
+test_spec_builtin.sh: line 3: [: 2#10: integer expected
+[ 2#10 -eq 2 ] => 2
+test_spec_builtin.sh: line 3: [: 1 2: integer expected
+[ "1 2" -eq 1 ] => 2
+test_spec_builtin.sh: line 3: [: x: integer expected
+[ x -eq y ] => 2
+test_spec_builtin.sh: line 3: [: y: integer expected
+[ 1 -eq y ] => 2
+test_spec_builtin.sh: line 3: [: -n: integer expected
+[ -n -eq 1 ] => 2
+test_spec_builtin.sh: line 3: [: -n: integer expected
+[ 1 -eq -n ] => 2
+--- missing ]
+test_spec_builtin.sh: line 3: [: missing `]'
+[ => 2
+test_spec_builtin.sh: line 3: [: missing `]'
+[ x => 2
+test_spec_builtin.sh: line 3: [: missing `]'
+[ x ] y => 2
+test_spec_builtin.sh: line 3: [: missing `]'
+[ --help => 2
+test_spec_builtin.sh: line 3: [: x: unary operator expected
+[ x ] ] => 2
+test_spec_builtin.sh: line 3: test: x: unary operator expected
+test x ] => 2
+test ] => 0
+test ! ] => 1
+--- names in messages
+test_spec_builtin.sh: line 3: test: x: unary operator expected
+builtin test x y => 2
+test_spec_builtin.sh: line 3: [: x: unary operator expected
+command [ x y ] => 2
+test_spec_builtin.sh: line 3: [: missing `]'
+builtin [ x => 2
+[exit 0]

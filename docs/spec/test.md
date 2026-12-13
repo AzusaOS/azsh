@@ -26,6 +26,7 @@ Contents:
 4. [`test` and `[`: errors](#4-test-and--errors)
 5. [`[[ ]]`](#5--)
 6. [Shared helpers](#6-shared-helpers)
+   - [Tests](#tests)
 7. [Points not pinned down](#7-points-not-pinned-down)
 
 ---
@@ -742,9 +743,10 @@ expansion**. Each operand stays exactly one string.
 - A tilde at the start of a word expands. It also expands after an `=` in the
   word (`x=~` → `x=/home`), but not after `:`. A quoted `~` stays literal.
 - An expansion error behaves as in any other command. `set -u` with an
-  unset variable, or `${x?msg}`, prints the error and makes a non-interactive
-  shell exit with status 127. A bad substitution (`${x!}`) exits with
-  status 1.
+  unset variable, `${x?msg}` and a bad substitution (`${x!}`) print the
+  error and make a non-interactive shell exit. The status is 1 in a script.
+  Under `bash -c` the first two give 127, as the tables below show; this is
+  the shell's general rule, not something specific to `[[`.
 
 | Input | Output | St |
 |---|---|---|
@@ -992,8 +994,8 @@ side effects, and values wrap at 64 bits.
 An arithmetic error prints `` [[: EXPR: MESSAGE (error token is "TOK") ``,
 with the arithmetic evaluator's message. The comparison is then **false with
 status 1**, and the shell goes on (the error is not fatal here, unlike `$(( ))`).
-`set -u` with an unset name in the expression is fatal, as elsewhere (status
-127).
+`set -u` with an unset name in the expression is fatal, as elsewhere (the
+shell exits: status 1 in a script, 127 under `bash -c`).
 
 `-t FD` in `[[` uses the integer rules of `test` (§3.6), not arithmetic:
 `[[ -t 1+0 ]]` → `` [[: 1+0: integer expected ``, status 2.
@@ -1208,6 +1210,17 @@ shared pieces that both need, and that the implementer should write once:
 Callers of the module elsewhere in the shell: `builtins.rs` (`test`, `[`),
 `applets/sysinfo.rs` (the `test` and `[` applets) and `shell.rs` (runs
 `Compound::Cond` through `cond`).
+
+---
+
+## Tests
+
+`tests/compat/test_spec_builtin.sh`, `test_spec_unary.sh`,
+`test_spec_cond.sh` and `test_spec_regex.sh` exercise this specification.
+Their `.out` files come from bash (`AZSH_COMPAT_BASH=/bin/bash cargo test
+--test compat`). They avoid results that depend on the user (root or not),
+the filesystem, or pids. They do rely on `/dev/fd` being linked to
+`/proc/self/fd`, as on any Linux system.
 
 ---
 
