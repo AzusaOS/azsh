@@ -2230,7 +2230,7 @@ impl Shell {
         let mut line = self.ps4();
         line.extend_from_slice(text);
         line.push(b'\n');
-        let _ = sys::write_all(self.specials.xtrace_fd.unwrap_or(2), &line);
+        let _ = sys::write_all(2, &line);
     }
 
     fn trace(&mut self, assigns: &[(Vec<u8>, Vec<u8>)], argv: &[Vec<u8>]) {
@@ -2271,7 +2271,7 @@ impl Shell {
             line.extend_from_slice(&quote_for_trace(a));
         }
         line.push(b'\n');
-        let _ = sys::write_all(self.specials.xtrace_fd.unwrap_or(2), &line);
+        let _ = sys::write_all(2, &line);
     }
 
     /// Runs a command with no words left after expansion (`substs`: the
@@ -2298,7 +2298,7 @@ impl Shell {
                 let mut line = ps4;
                 line.extend_from_slice(&shown);
                 line.push(b'\n');
-                let _ = sys::write_all(self.specials.xtrace_fd.unwrap_or(2), &line);
+                let _ = sys::write_all(2, &line);
             }
         }
         let status = if self.substs_run == substs {
