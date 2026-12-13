@@ -10,9 +10,9 @@ use crate::sys::{self, OpenMode};
 /// it was closed).
 pub type Saved = Vec<(i32, Option<i32>)>;
 
-/// Here-documents up to this size are written into the pipe at once; a
-/// larger one is written by a child, so the pipe cannot fill up.
-const PIPE_INLINE: usize = 60 * 1024;
+/// Linux PIPE_BUF fits even in a one-page empty pipe. Larger documents
+/// need a concurrent reader, regardless of the default pipe capacity.
+const PIPE_INLINE: usize = 4096;
 
 impl Shell {
     /// Applies `redirs`. With `save`, returns what
@@ -42,16 +42,20 @@ impl Shell {
         }
     }
 
-    fn save_fd(&self, fd: i32, save: bool, saved: &mut Saved) {
+    fn save_fd(&self, fd: i32, save: bool, saved: &mut Saved) -> Result<(), Flow> {
         if !save || saved.iter().any(|(f, _)| *f == fd) {
-            return;
+            return Ok(());
         }
         let copy = if sys::is_open(fd) {
-            sys::dup_above(fd, sys::SAVE_FD_BASE).ok()
+            Some(
+                sys::dup_above(fd, sys::SAVE_FD_BASE)
+                    .map_err(|e| self.redirect_fail(b"save fd", e))?,
+            )
         } else {
             None
         };
         saved.push((fd, copy));
+        Ok(())
     }
 
     fn redirect_fail(&self, what: &[u8], e: sys::Error) -> Flow {
@@ -74,9 +78,12 @@ impl Shell {
             self.error(format!("{}: cannot overwrite existing file", lossy(path)));
             return Err(Flow::Error(1));
         }
+        // An open can itself take a previously closed target number.
+        for &t in targets {
+            self.save_fd(t, save, saved)?;
+        }
         let fd = sys::open(path, mode).map_err(|e| self.redirect_fail(path, e))?;
         for &t in targets {
-            self.save_fd(t, save, saved);
             if let Err(e) = sys::dup2(fd, t) {
                 sys::close(fd);
                 return Err(self.redirect_fail(path, e));
@@ -90,25 +97,36 @@ impl Shell {
 
     /// `{name}>file`, `{name}>&-`: the descriptor is chosen (the lowest
     /// free from 10) and named by the variable, or the one it names is
-    /// closed. It stays open after the command.
-    fn apply_var(&mut self, r: &Redirect, name: &[u8], saved: &mut Saved) -> Result<(), Flow> {
+    /// closed. Only varredir_close makes the allocation temporary.
+    fn apply_var(
+        &mut self,
+        r: &Redirect,
+        name: &[u8],
+        save: bool,
+        saved: &mut Saved,
+    ) -> Result<(), Flow> {
+        let mut target = r.target.clone();
         if matches!(r.op, RedirOp::DupIn | RedirOp::DupOut)
             && let RedirTarget::Word(w) = &r.target
-            && self.expand_redirect_target(w)? == b"-"
         {
-            let fd = self
-                .vars
-                .get(name)
-                .and_then(|v| std::str::from_utf8(v).ok()?.parse::<i32>().ok());
-            match fd {
-                Some(fd) if fd >= 0 => sys::close(fd),
-                _ => {
-                    let v = self.vars.get(name).unwrap_or_default().to_vec();
-                    self.error(format!("{}: ambiguous redirect", lossy(&v)));
-                    return Err(Flow::Error(1));
+            let expanded = self.expand_redirect_target(w)?;
+            if expanded != b"-" {
+                target = RedirTarget::Word(vec![WordPart::Quoted(expanded)]);
+            } else {
+                let fd = self
+                    .vars
+                    .get(name)
+                    .and_then(|v| std::str::from_utf8(v).ok()?.parse::<i32>().ok());
+                match fd {
+                    Some(fd) if fd >= 0 => sys::close(fd),
+                    _ => {
+                        let v = self.vars.get(name).unwrap_or_default().to_vec();
+                        self.error(format!("{}: ambiguous redirect", lossy(&v)));
+                        return Err(Flow::Error(1));
+                    }
                 }
+                return Ok(());
             }
-            return Ok(());
         }
         let mut fd = sys::SAVE_FD_BASE;
         while sys::is_open(fd) {
@@ -118,10 +136,11 @@ impl Shell {
             fd: Some(fd),
             var: None,
             op: r.op,
-            target: r.target.clone(),
+            target,
         };
-        self.apply_one(&chosen, false, saved)?;
+        self.apply_one(&chosen, save && self.shopt.varredir_close, saved)?;
         self.set_var(name, fd.to_string().into_bytes())
+            .inspect_err(|_| sys::close(fd))
     }
 
     /// A restricted shell's refusal of an output redirection to `name`.
@@ -147,7 +166,7 @@ impl Shell {
             if output && self.opts.restricted {
                 return Err(self.restricted_redirect(name));
             }
-            return self.apply_var(r, name, saved);
+            return self.apply_var(r, name, save, saved);
         }
         let input = matches!(
             r.op,
@@ -204,7 +223,7 @@ impl Shell {
                 let target =
                     self.expand_redirect_target(word.expect("dup redirection has a word"))?;
                 if target == b"-" {
-                    self.save_fd(fd, save, saved);
+                    self.save_fd(fd, save, saved)?;
                     sys::close(fd);
                     return Ok(());
                 }
@@ -234,12 +253,12 @@ impl Shell {
                     self.error(format!("{text}: Bad file descriptor"));
                     return Err(Flow::Error(1));
                 }
-                self.save_fd(fd, save, saved);
+                self.save_fd(fd, save, saved)?;
                 if let Err(e) = sys::dup2(src, fd) {
                     return Err(self.redirect_fail(num, e));
                 }
                 if close_after && src != fd {
-                    self.save_fd(src, save, saved);
+                    self.save_fd(src, save, saved)?;
                     sys::close(src);
                 }
                 Ok(())
@@ -256,8 +275,8 @@ impl Shell {
                         self.expand_string(&body)?
                     }
                 };
+                self.save_fd(fd, save, saved)?;
                 let rd = self.here_pipe(&content)?;
-                self.save_fd(fd, save, saved);
                 let res = sys::dup2(rd, fd);
                 if rd != fd {
                     sys::close(rd);
@@ -271,8 +290,12 @@ impl Shell {
     fn here_pipe(&mut self, content: &[u8]) -> Result<i32, Flow> {
         let (r, w) = sys::pipe().map_err(|e| self.redirect_fail(b"pipe", e))?;
         if content.len() <= PIPE_INLINE {
-            let _ = sys::write_all(w, content);
+            let result = sys::write_all(w, content);
             sys::close(w);
+            if let Err(e) = result {
+                sys::close(r);
+                return Err(self.redirect_fail(b"here-document", e));
+            }
             return Ok(r);
         }
         match sys::fork() {

@@ -427,3 +427,33 @@ fn print_and_dump_options() {
     assert!(e.starts_with("azsh: --wordexp: invalid option\n"));
     assert_eq!(s, 2);
 }
+
+#[test]
+fn redirects_restore_closed_descriptors() {
+    for redirect in ["3>/dev/null", "3<<<value"] {
+        let (_, e, s) = run(&format!("exec 3>&-; : {redirect}; : <&3"));
+        assert_eq!(s, 1, "{redirect} {e}");
+        assert!(e.contains("Bad file descriptor"));
+    }
+    let (o, e, s) = run(
+        "shopt -s varredir_close; : {fd}>/dev/null; : >&$fd; echo $?; exec {fd}>/dev/null; : >&$fd",
+    );
+    assert_eq!((o.as_str(), s), ("1\n", 0), "{e}");
+}
+
+#[test]
+fn closed_stdin_in_pipelines() {
+    for stages in ["", "/bin/cat | ", "/bin/cat | /bin/cat | "] {
+        let (o, e, s) = run(&format!("exec 0<&-; echo hi | {stages}/bin/cat"));
+        assert_eq!((o.as_str(), s), ("hi\n", 0), "{e}");
+    }
+    let (o, e, s) = run("shopt -s lastpipe; exec 0<&-; echo hi | read x; echo $x; : <&0");
+    assert_eq!((o.as_str(), s), ("hi\n", 1), "{e}");
+}
+
+#[test]
+fn redirection_expands_before_temporary_assignment() {
+    let (o, e, s) =
+        run(r#"x=1; f(){ echo "$x"; }; x=2 echo builtin >&"$x"; x=2 f >&"$x"; echo "$x""#);
+    assert_eq!((o.as_str(), e.as_str(), s), ("builtin\n2\n1\n", "", 0));
+}

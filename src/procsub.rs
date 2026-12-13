@@ -43,8 +43,11 @@ impl Shell {
                     }
                 }
                 sys::close(mine);
-                let _ = sys::dup2(theirs, if write { 0 } else { 1 });
-                sys::close(theirs);
+                let target = if write { 0 } else { 1 };
+                let _ = sys::dup2(theirs, target);
+                if theirs != target {
+                    sys::close(theirs);
+                }
                 let status = match self.run_program(prog) {
                     Ok(s) => s,
                     Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,

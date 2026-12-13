@@ -860,7 +860,9 @@ impl Shell {
                     self.ignore_in_background();
                     if let Ok(fd) = sys::open(b"/dev/null", sys::OpenMode::Read) {
                         let _ = sys::dup2(fd, 0);
-                        sys::close(fd);
+                        if fd != 0 {
+                            sys::close(fd);
+                        }
                     }
                 }
                 // An asynchronous command has no jobs of the parent's.
@@ -993,14 +995,14 @@ impl Shell {
             // The last pipe could not be made: as if the rest failed.
             return Ok(self.wait_foreground(job));
         };
-        let saved = if sys::is_open(0) {
+        let saved = if read != 0 && sys::is_open(0) {
             sys::dup_above(0, sys::SAVE_FD_BASE).ok()
         } else {
             None
         };
         // With standard input closed, the pipe may be on it already.
+        let _ = sys::dup2(read, 0);
         if read != 0 {
-            let _ = sys::dup2(read, 0);
             sys::close(read);
         }
         let r = self.run_command(last);
@@ -1081,14 +1083,22 @@ impl Shell {
                     break;
                 }
                 Ok(None) => {
-                    if let Some(r) = prev_read {
-                        let _ = sys::dup2(r, 0);
+                    // The unused end may have taken descriptor 0. Close it
+                    // before installing input from the preceding stage.
+                    if let Some((r, _)) = pipe {
                         sys::close(r);
                     }
-                    if let Some((r, w)) = pipe {
-                        sys::close(r);
+                    if let Some(r) = prev_read {
+                        let _ = sys::dup2(r, 0);
+                        if r != 0 {
+                            sys::close(r);
+                        }
+                    }
+                    if let Some((_, w)) = pipe {
                         let _ = sys::dup2(w, 1);
-                        sys::close(w);
+                        if w != 1 {
+                            sys::close(w);
+                        }
                     }
                     if !run {
                         // Skipped by the `DEBUG` trap (`extdebug`).
@@ -1841,16 +1851,10 @@ impl Shell {
             return self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
         }
         if let Some(body) = self.funcs.get(name).cloned() {
-            let saved = self.push_temp_assigns(&assigns);
-            let r = self.with_redirects(&cmd.redirects, |sh| sh.call_function(&body, &argv));
-            self.pop_temp_assigns(saved);
-            return r;
+            return self.with_command_env(cmd, &assigns, |sh| sh.call_function(&body, &argv));
         }
         if let Some(b) = builtins::regular_enabled(self, name) {
-            let saved = self.push_temp_assigns(&assigns);
-            let r = self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
-            self.pop_temp_assigns(saved);
-            return r;
+            return self.with_command_env(cmd, &assigns, |sh| b(sh, &argv));
         }
         let path = if name.contains(&b'/') {
             if self.opts.restricted {
@@ -1867,12 +1871,9 @@ impl Shell {
         };
         let Some(path) = path else {
             if let Some(applet) = applets::find(name) {
-                let saved = self.push_temp_assigns(&assigns);
-                let r = self.with_redirects(&cmd.redirects, |sh| {
+                return self.with_command_env(cmd, &assigns, |sh| {
                     Ok(applets::run_with_env(applet, &argv, sh.environ_with(&[])))
                 });
-                self.pop_temp_assigns(saved);
-                return r;
             }
             if let Some(handler) = self.funcs.get(&b"command_not_found_handle"[..]).cloned() {
                 return self.run_not_found_handler(cmd, &handler, &assigns, &argv, last);
@@ -2422,6 +2423,21 @@ impl Shell {
                 }
             }
         }
+    }
+
+    // Expand and install redirections with the caller's variables.
+    fn with_command_env(
+        &mut self,
+        cmd: &SimpleCommand,
+        assigns: &[NameValue],
+        f: impl FnOnce(&mut Shell) -> Exec,
+    ) -> Exec {
+        self.with_redirects(&cmd.redirects, |sh| {
+            let saved = sh.push_temp_assigns(assigns);
+            let result = f(sh);
+            sh.pop_temp_assigns(saved);
+            result
+        })
     }
 
     fn with_redirects(&mut self, redirs: &[Redirect], f: impl FnOnce(&mut Shell) -> Exec) -> Exec {
