@@ -124,6 +124,7 @@ const E_COLLATE: &str = "Invalid collation character";
 const E_ESCAPE: &str = "Trailing backslash";
 const E_SUBREG: &str = "Invalid back reference";
 const E_SIZE: &str = "Regular expression too big";
+const E_BADPAT: &str = "Invalid regular expression";
 
 struct Parser<'a> {
     s: &'a [u8],
@@ -349,6 +350,11 @@ impl Parser<'_> {
         let negate = self.peek() == Some(b'^');
         if negate {
             self.i += 1;
+        }
+        // A `[` (or `[^`) that ends the expression: glibc reports the
+        // pattern itself as invalid, not the bracket as unmatched.
+        if self.peek().is_none() {
+            return Err(E_BADPAT);
         }
         let mut items = Vec::new();
         let mut first = true;
@@ -1781,6 +1787,8 @@ mod tests {
             ("(", "Unmatched ( or \\("),
             ("[a", "Unmatched [, [^, [:, [., or [="),
             ("[]", "Unmatched [, [^, [:, [., or [="),
+            ("[", "Invalid regular expression"),
+            ("a[^", "Invalid regular expression"),
             ("[[:foo:]]", "Invalid character class name"),
             ("[z-a]", "Invalid range end"),
             ("[[.period.]]", "Invalid collation character"),
