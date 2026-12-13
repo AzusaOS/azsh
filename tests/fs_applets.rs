@@ -354,3 +354,50 @@ fn ls_color_policy_and_suffixes_preserve_visible_column_widths() {
     assert!(default.status.success());
     assert_eq!(default.stdout, b"\x1b[0m\x1b[01;34mdir\x1b[0m\n");
 }
+
+#[test]
+fn find_limits_traversal_per_operand_and_still_matches_mount_points() {
+    let d = Scratch::new();
+    let Some(other) = d.other_device() else {
+        return;
+    };
+    fs::write(other.path("outside"), b"other device").unwrap();
+    fs::create_dir(d.path("src")).unwrap();
+    symlink(&other.0, d.path("src/mount")).unwrap();
+    for flag in ["-xdev", "-mount"] {
+        let out = d.run(&["find", "-L", "src", "src/mount", flag, "-print"], 0);
+        assert_eq!(
+            out.stdout,
+            b"src\nsrc/mount\nsrc/mount\nsrc/mount/outside\n"
+        );
+    }
+    let out = d.run(&["find", "-L", "src", "-depth", "-xdev"], 0);
+    assert_eq!(out.stdout, b"src/mount\nsrc\n");
+    let out = d.run(&["find", "-L", "src"], 0);
+    assert_eq!(out.stdout, b"src\nsrc/mount\nsrc/mount/outside\n");
+}
+
+#[test]
+fn traversal_options_operate_on_normal_subtrees_and_reject_invalid_modes() {
+    let d = Scratch::new();
+    fs::create_dir_all(d.path("src/sub")).unwrap();
+    fs::write(d.path("src/sub/file"), b"data").unwrap();
+    d.run(&["chmod", "-R", "--preserve-root", "700", "src"], 0);
+    assert_eq!(
+        d.path("src/sub/file").metadata().unwrap().mode() & 0o777,
+        0o700
+    );
+    d.run(&["rm", "-rf", "--preserve-root=bad", "src"], 1);
+    assert_eq!(fs::read(d.path("src/sub/file")).unwrap(), b"data");
+    d.run(
+        &[
+            "rm",
+            "-r",
+            "--one-file-system",
+            "--preserve-root=all",
+            "src",
+        ],
+        0,
+    );
+    assert!(!d.path("src").exists());
+}

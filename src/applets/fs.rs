@@ -244,6 +244,32 @@ struct RmOpts {
     recursive: bool,
     dir: bool,
     verbose: bool,
+    one_file_system: bool,
+}
+
+fn root_warning(name: &str, path: &[u8]) {
+    if path == b"/" {
+        err(name, "it is dangerous to operate recursively on '/'");
+    } else {
+        err(
+            name,
+            format!(
+                "it is dangerous to operate recursively on {} (same as '/')",
+                qf(path)
+            ),
+        );
+    }
+    err(name, "use --no-preserve-root to override this failsafe");
+}
+
+fn protected_root(name: &str, protect: bool) -> Result<Option<fs::Metadata>, i32> {
+    if !protect {
+        return Ok(None);
+    }
+    fs::metadata(&b"/"[..]).map(Some).map_err(|e| {
+        fail(name, b"/", e);
+        1
+    })
 }
 
 /// What `rm -i` calls a file of this kind.
@@ -284,7 +310,7 @@ fn rm_file(o: &RmOpts, p: &[u8], m: &fs::Metadata) -> bool {
 }
 
 /// Removes a directory and what is in it. Returns (removed, failed).
-fn rm_tree(o: &RmOpts, p: &[u8]) -> (bool, bool) {
+fn rm_tree(o: &RmOpts, p: &[u8], device: u64) -> (bool, bool) {
     let mut names = Vec::new();
     match fs::Dir::open(p) {
         Ok(mut d) => {
@@ -324,8 +350,14 @@ fn rm_tree(o: &RmOpts, p: &[u8]) -> (bool, bool) {
                 continue;
             }
         };
-        let (gone, bad) = if m.is_dir() {
-            rm_tree(o, &c)
+        let (gone, bad) = if o.one_file_system && m.device() != device {
+            err(
+                "rm",
+                format!("skipping {}, since it's on a different device", qf(&c)),
+            );
+            (false, true)
+        } else if m.is_dir() {
+            rm_tree(o, &c, device)
         } else {
             let g = rm_file(o, &c, &m);
             (g, !g && !o.interactive)
@@ -382,9 +414,11 @@ pub fn rm(argv: &[Vec<u8>]) -> i32 {
         recursive: false,
         dir: false,
         verbose: false,
+        one_file_system: false,
     };
     let mut once = false;
     let mut preserve_root = true;
+    let mut preserve_mounts = false;
     for (c, v) in &opts {
         match c {
             b'f' => {
@@ -419,8 +453,25 @@ pub fn rm(argv: &[Vec<u8>]) -> i32 {
             b'r' | b'R' => o.recursive = true,
             b'd' => o.dir = true,
             b'v' => o.verbose = true,
-            b'N' => preserve_root = false,
-            b'P' => preserve_root = true,
+            b'x' => o.one_file_system = true,
+            b'N' => {
+                preserve_root = false;
+                preserve_mounts = false;
+            }
+            b'P' => {
+                preserve_root = true;
+                preserve_mounts = match v.as_deref() {
+                    None => false,
+                    Some(b"all") => true,
+                    Some(arg) => {
+                        err(
+                            "rm",
+                            format!("unrecognized --preserve-root argument: {}", qf(arg)),
+                        );
+                        return 1;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -444,6 +495,9 @@ pub fn rm(argv: &[Vec<u8>]) -> i32 {
             return 0;
         }
     }
+    let Ok(root) = protected_root("rm", preserve_root && o.recursive) else {
+        return 1;
+    };
     let mut status = 0;
     for p in ops {
         let m = match fs::symlink_metadata(&p[..]) {
@@ -471,29 +525,28 @@ pub fn rm(argv: &[Vec<u8>]) -> i32 {
             status = 1;
             continue;
         }
-        if m.is_dir()
-            && o.recursive
-            && preserve_root
-            && fs::canonicalize_vec(&p[..]).is_ok_and(|c| c == b"/")
-        {
-            if p == b"/" {
-                err("rm", "it is dangerous to operate recursively on '/'");
-            } else {
-                err(
-                    "rm",
-                    format!(
-                        "it is dangerous to operate recursively on {} (same as '/')",
-                        qf(&p)
-                    ),
-                );
-            }
-            err("rm", "use --no-preserve-root to override this failsafe");
+        if root.as_ref().is_some_and(|r| same_inode(&m, r)) {
+            root_warning("rm", &p);
             status = 1;
             continue;
         }
         if m.is_dir() {
             if o.recursive {
-                if rm_tree(&o, &p).1 {
+                if preserve_mounts
+                    && !fs::metadata(parent_dir(trim_slashes(&p)))
+                        .is_ok_and(|parent| parent.device() == m.device())
+                {
+                    err(
+                        "rm",
+                        format!(
+                            "skipping {}, since it's on a different device from its parent",
+                            qf(&p)
+                        ),
+                    );
+                    status = 1;
+                    continue;
+                }
+                if rm_tree(&o, &p, m.device()).1 {
                     status = 1;
                 }
             } else if o.dir {
@@ -2109,6 +2162,7 @@ struct ChmodOpts {
     verbose: bool,
     changes: bool,
     quiet: bool,
+    root: Option<fs::Metadata>,
 }
 
 /// `0644 (rw-r--r--)`, as chmod's reports show a mode.
@@ -2135,6 +2189,10 @@ fn chmod_one(o: &ChmodOpts, path: &[u8], spec: &ModeSpec, top: bool) -> i32 {
             return 1;
         }
     };
+    if o.root.as_ref().is_some_and(|r| same_inode(&m, r)) {
+        root_warning("chmod", path);
+        return 1;
+    }
     let old = m.raw_mode() & 0o7777;
     let new = match spec {
         ModeSpec::Fixed(v) => *v,
@@ -2220,7 +2278,9 @@ pub fn chmod(argv: &[Vec<u8>]) -> i32 {
         verbose: false,
         changes: false,
         quiet: false,
+        root: None,
     };
+    let mut preserve_root = false;
     let mut reference: Option<Vec<u8>> = None;
     let mut rest = Vec::new();
     let mut i = 1;
@@ -2242,7 +2302,9 @@ pub fn chmod(argv: &[Vec<u8>]) -> i32 {
                 b"verbose" => o.verbose = true,
                 b"changes" => o.changes = true,
                 b"silent" | b"quiet" => o.quiet = true,
-                b"preserve-root" | b"no-preserve-root" | b"dereference" | b"no-dereference" => {}
+                b"preserve-root" => preserve_root = true,
+                b"no-preserve-root" => preserve_root = false,
+                b"dereference" | b"no-dereference" => {}
                 b"reference" => match v.or_else(|| {
                     i += 1;
                     argv.get(i - 1).cloned()
@@ -2310,6 +2372,10 @@ pub fn chmod(argv: &[Vec<u8>]) -> i32 {
     if rest.is_empty() {
         return usage("chmod", "missing operand");
     }
+    let Ok(root) = protected_root("chmod", preserve_root && o.recursive) else {
+        return 1;
+    };
+    o.root = root;
     let mut status = 0;
     for p in rest {
         status |= chmod_one(&o, &p, &spec, true);
@@ -3778,6 +3844,54 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_operations_stop_at_protected_directories() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        // Stand in for a protected root and a foreign device using one
+        // private test directory. No mounts or privileged calls needed.
+        let dir = std::env::temp_dir().join(format!("azsh-protected-{}", sys::getpid()));
+        std::fs::create_dir(&dir).unwrap();
+        let child = dir.join("child");
+        let alias = dir.join("alias");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("kept"), b"kept").unwrap();
+        std::os::unix::fs::symlink("child", &alias).unwrap();
+        let path = child.as_os_str().as_bytes();
+        let protected = fs::metadata(path).unwrap();
+        let opts = ChmodOpts {
+            recursive: true,
+            verbose: false,
+            changes: false,
+            quiet: false,
+            root: Some(protected),
+        };
+        assert_eq!(
+            chmod_one(
+                &opts,
+                alias.as_os_str().as_bytes(),
+                &ModeSpec::Fixed(0o700),
+                true
+            ),
+            1
+        );
+        assert_eq!(fs::metadata(path).unwrap().raw_mode(), protected.raw_mode());
+        std::fs::remove_file(&alias).unwrap();
+
+        let opts = RmOpts {
+            force: true,
+            interactive: false,
+            recursive: true,
+            dir: false,
+            verbose: false,
+            one_file_system: true,
+        };
+        let result = rm_tree(&opts, dir.as_os_str().as_bytes(), protected.device() ^ 1);
+        assert_eq!(result, (false, true));
+        assert_eq!(std::fs::read(child.join("kept")).unwrap(), b"kept");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn modes() {

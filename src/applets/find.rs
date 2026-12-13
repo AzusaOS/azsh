@@ -69,6 +69,9 @@ struct Find {
     max_depth: usize,
     min_depth: usize,
     follow: bool,
+    one_file_system: bool,
+    /// Directory identities along the current path, starting at the operand.
+    ancestors: Vec<(u64, u64)>,
     depth_first: bool,
     now: i64,
     status: i32,
@@ -478,9 +481,11 @@ impl Parser<'_> {
                 Expr::XType(t[0])
             }
             b"-fstype" => Expr::FsType(self.arg(&a)?),
-            b"-xdev"
-            | b"-mount"
-            | b"-noleaf"
+            b"-xdev" | b"-mount" => {
+                self.f.one_file_system = true;
+                Expr::Const(true)
+            }
+            b"-noleaf"
             | b"-ignore_readdir_race"
             | b"-noignore_readdir_race"
             | b"-daystart"
@@ -828,13 +833,27 @@ impl Find {
                 return;
             }
         };
+        let id = (m.device(), m.inode());
+        if m.is_dir() && self.ancestors.contains(&id) {
+            self.complain(format!(
+                "File system loop detected at {}",
+                super::quote(path)
+            ));
+            return;
+        }
         self.depth = depth;
         let mut prune = false;
         let here = depth >= self.min_depth;
         if here && !self.depth_first {
             self.eval(e, path, &m, &mut prune);
         }
-        if m.is_dir() && !prune && depth < self.max_depth {
+        // A mount point is still evaluated. Only the descent is skipped.
+        let crosses_device = self.one_file_system
+            && self
+                .ancestors
+                .first()
+                .is_some_and(|root| root.0 != m.device());
+        if m.is_dir() && !prune && !crosses_device && !self.quit && depth < self.max_depth {
             match fs::Dir::open(path) {
                 Ok(mut d) => {
                     let mut names = Vec::new();
@@ -844,19 +863,21 @@ impl Find {
                             names.push(n.to_vec());
                         }
                     }
+                    self.ancestors.push(id);
                     for n in names {
                         self.walk(e, &join(path, &n), depth + 1);
                         if self.quit {
-                            return;
+                            break;
                         }
                     }
+                    self.ancestors.pop();
                 }
                 Err(err_) => {
                     self.complain(format!("{}: {}", super::quote(path), sys::strerror(err_)));
                 }
             }
         }
-        if here && self.depth_first {
+        if here && self.depth_first && !self.quit {
             self.depth = depth;
             self.eval(e, path, &m, &mut prune);
         }
@@ -886,6 +907,8 @@ pub fn find(argv: &[Vec<u8>]) -> i32 {
         max_depth: usize::MAX,
         min_depth: 0,
         follow: false,
+        one_file_system: false,
+        ancestors: Vec::new(),
         depth_first: false,
         now: crate::tz::now(),
         status: 0,
