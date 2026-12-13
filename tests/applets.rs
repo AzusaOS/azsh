@@ -758,3 +758,41 @@ fn tail_keeps_partial_records_across_blocks() {
         assert_eq!(output.stdout, expected.as_bytes());
     }
 }
+
+#[test]
+fn filters_emit_before_eof() {
+    check_stream(&["cut", "-d:", "-f2"], b"left:right\n", b"right\n");
+    check_stream(&["uniq"], b"item\n", b"item\n");
+    check_stream(&["uniq", "-D", "-i"], b"item\nITEM\n", b"item\nITEM\n");
+    check_stream(&["uniq", "-c"], b"aa\naa\nbb\n", b"      2 aa\n");
+}
+
+#[test]
+fn filters_handle_long_and_unterminated_records() {
+    let d = scratch();
+    let input = format!(
+        "{}:last\n{}:last\nend:partial",
+        "x".repeat(100000),
+        "x".repeat(100000)
+    );
+    let (o, e, s) = run_in(&d, "cut -d: -f2 | uniq -c", &input, "UTC");
+    assert_eq!(
+        (o.as_str(), s),
+        ("      2 last\n      1 partial\n", 0),
+        "{e}"
+    );
+    let (o, e, s) = run_in(
+        &d,
+        "printf 'x\\0X\\0y' | uniq -zi --group=both | tr '\\0' '#'",
+        "",
+        "UTC",
+    );
+    assert_eq!((o.as_str(), s), ("#x#X##y##", 0), "{e}");
+    let path = d.join("data");
+    std::fs::write(&path, &input).unwrap();
+    std::fs::hard_link(&path, d.join("alias")).unwrap();
+    let (_, e, s) = run_in(&d, "uniq data alias", "", "UTC");
+    assert_eq!(s, 1, "{e}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), input);
+    std::fs::remove_dir_all(d).unwrap();
+}

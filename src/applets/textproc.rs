@@ -14,6 +14,68 @@ fn inputs(ops: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     }
 }
 
+/// Read a block at a time. Retain only the current record when it
+/// straddles blocks. A final unterminated record is still delivered.
+struct Records {
+    fd: i32,
+    owned: bool,
+    block: Box<[u8]>,
+    start: usize,
+    end: usize,
+    partial: Vec<u8>,
+}
+
+impl Records {
+    fn open(path: &[u8]) -> sys::Result<Self> {
+        let owned = path != b"-";
+        Ok(Self {
+            fd: if owned {
+                sys::open(path, sys::OpenMode::Read)?
+            } else {
+                0
+            },
+            owned,
+            block: vec![0; 16384].into_boxed_slice(),
+            start: 0,
+            end: 0,
+            partial: Vec::new(),
+        })
+    }
+
+    fn next(&mut self, eol: u8) -> sys::Result<Option<&[u8]>> {
+        self.partial.clear();
+        loop {
+            if self.start == self.end {
+                self.end = sys::read(self.fd, &mut self.block)?;
+                self.start = 0;
+                if self.end == 0 {
+                    return Ok((!self.partial.is_empty()).then_some(&self.partial));
+                }
+            }
+            let rest = &self.block[self.start..self.end];
+            if let Some(i) = rest.iter().position(|&b| b == eol) {
+                let start = self.start;
+                self.start += i + 1;
+                if self.partial.is_empty() {
+                    return Ok(Some(&self.block[start..start + i]));
+                }
+                self.partial.extend_from_slice(&rest[..i]);
+                return Ok(Some(&self.partial));
+            }
+            self.partial.extend_from_slice(rest);
+            self.start = self.end;
+        }
+    }
+}
+
+impl Drop for Records {
+    fn drop(&mut self) {
+        if self.owned {
+            sys::close(self.fd);
+        }
+    }
+}
+
 /// Writes `out`; 1 when that failed.
 fn emit(out: &[u8]) -> i32 {
     i32::from(sys::write_all(1, out).is_err())
@@ -1129,34 +1191,43 @@ pub fn cut(argv: &[Vec<u8>]) -> i32 {
     let selected = |i: usize| list.iter().any(|&(lo, hi)| i >= lo && i <= hi) != complement;
     let mut status = 0;
     let mut out = Vec::new();
-    for p in inputs(ops) {
-        let Some(data) = read_input("cut", &p) else {
-            status = 1;
-            continue;
+    let field_separator = out_delim.as_deref().unwrap_or(std::slice::from_ref(&delim));
+    for path in inputs(ops) {
+        let mut input = match Records::open(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                fail("cut", &path, e);
+                status = 1;
+                continue;
+            }
         };
-        let mut lines: Vec<&[u8]> = data.split(|&b| b == eol).collect();
-        if data.is_empty() || data.last() == Some(&eol) {
-            lines.pop();
-        }
-        for line in lines {
-            if kind == b'f' {
-                if !line.contains(&delim) {
-                    if !only_delimited {
-                        out.extend_from_slice(line);
-                        out.push(eol);
-                    }
-                    continue;
+        loop {
+            let line = match input.next(eol) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(e) => {
+                    fail("cut", &path, e);
+                    status = 1;
+                    break;
                 }
-                let od = out_delim.clone().unwrap_or_else(|| vec![delim]);
-                let mut first = true;
-                for (k, f) in line.split(|&b| b == delim).enumerate() {
-                    if selected(k + 1) {
-                        if !first {
-                            out.extend_from_slice(&od);
+            };
+            out.clear();
+            if kind == b'f' {
+                if line.contains(&delim) {
+                    let mut first = true;
+                    for (k, field) in line.split(|&b| b == delim).enumerate() {
+                        if selected(k + 1) {
+                            if !first {
+                                out.extend_from_slice(field_separator);
+                            }
+                            out.extend_from_slice(field);
+                            first = false;
                         }
-                        out.extend_from_slice(f);
-                        first = false;
                     }
+                } else if only_delimited {
+                    continue;
+                } else {
+                    out.extend_from_slice(line);
                 }
             } else {
                 let mut prev_sel = false;
@@ -1165,8 +1236,6 @@ pub fn cut(argv: &[Vec<u8>]) -> i32 {
                     if sel {
                         if let Some(od) = &out_delim
                             && !prev_sel
-                            && k > 0
-                            && out.last() != Some(&eol)
                             && !out.is_empty()
                         {
                             out.extend_from_slice(od);
@@ -1177,10 +1246,10 @@ pub fn cut(argv: &[Vec<u8>]) -> i32 {
                 }
             }
             out.push(eol);
+            if !super::write_output("cut", &out) {
+                return 1;
+            }
         }
-    }
-    if emit(&out) != 0 {
-        return 1;
     }
     status
 }
@@ -1914,8 +1983,33 @@ pub fn uniq(argv: &[Vec<u8>]) -> i32 {
     }
     let eol = if zero { 0 } else { b'\n' };
     let input = ops.first().cloned().unwrap_or_else(|| b"-".to_vec());
-    let Some(data) = read_input("uniq", &input) else {
-        return 1;
+    let mut records = match Records::open(&input) {
+        Ok(r) => r,
+        Err(e) => {
+            fail("uniq", &input, e);
+            return 1;
+        }
+    };
+    let output = ops.get(1).filter(|p| *p != b"-");
+    let fd = if let Some(path) = output {
+        if let (Ok(src), Ok(dst)) = (
+            oscall::fs::handle_metadata(handle(records.fd)),
+            oscall::fs::metadata(&path[..]),
+        ) && src.is_file()
+            && (src.device(), src.inode()) == (dst.device(), dst.inode())
+        {
+            err("uniq", "input and output are the same file");
+            return 1;
+        }
+        match sys::open(path, sys::OpenMode::Truncate) {
+            Ok(fd) => fd,
+            Err(e) => {
+                fail("uniq", path, e);
+                return 1;
+            }
+        }
+    } else {
+        1
     };
     let key = |l: &[u8]| -> Vec<u8> {
         let mut s = l;
@@ -1939,68 +2033,95 @@ pub fn uniq(argv: &[Vec<u8>]) -> i32 {
             s.to_vec()
         }
     };
-    let mut lines: Vec<&[u8]> = data.split(|&b| b == eol).collect();
-    if data.is_empty() || data.last() == Some(&eol) {
-        lines.pop();
-    }
+    // Keep one representative, never a whole run of duplicates. -D
+    // needs the first record when the second arrives. -c and -u wait
+    // until a different key or EOF establishes the final count.
+    let mut first = Vec::new();
+    let mut last_key = Vec::new();
+    let mut n = 0u64;
+    let mut printed_group = false;
     let mut out = Vec::new();
-    let mut i = 0;
-    let mut first_group = true;
-    while i < lines.len() {
-        let k = key(lines[i]);
-        let mut j = i + 1;
-        while j < lines.len() && key(lines[j]) == k {
-            j += 1;
-        }
-        let n = j - i;
-        if group > 0 {
-            // A delimiter between groups, and before the first
-            // (prepend, both) and after the last (append, both).
-            if !first_group || matches!(group, 2 | 4) {
-                out.push(eol);
-            }
-            for l in &lines[i..j] {
-                out.extend_from_slice(l);
-                out.push(eol);
-            }
-            if matches!(group, 3 | 4) && j == lines.len() {
-                out.push(eol);
-            }
-            first_group = false;
-        } else if all_rep > 0 {
-            if n > 1 {
-                if (all_rep == 3 && !first_group) || all_rep == 2 {
-                    out.push(eol);
-                }
-                for l in &lines[i..j] {
-                    out.extend_from_slice(l);
-                    out.push(eol);
-                }
-                first_group = false;
-            }
-        } else if (!dups || n > 1) && (!uniques || n == 1) {
-            if count {
-                out.extend_from_slice(format!("{n:>7} ").as_bytes());
-            }
-            out.extend_from_slice(lines[i]);
-            out.push(eol);
-        }
-        i = j;
-    }
-    if let Some(path) = ops.get(1) {
-        return match sys::open(path, sys::OpenMode::Truncate) {
-            Ok(fd) => {
-                let r = sys::write_all(fd, &out);
-                sys::close(fd);
-                i32::from(r.is_err())
-            }
+    let mut status = 0;
+    loop {
+        let line = match records.next(eol) {
+            Ok(l) => l,
             Err(e) => {
-                fail("uniq", path, e);
-                1
+                fail("uniq", &input, e);
+                status = 1;
+                None
             }
         };
+        let next_key = line.map(&key);
+        out.clear();
+        if n != 0 && next_key.as_ref() != Some(&last_key) {
+            if group == 0
+                && all_rep == 0
+                && (count || uniques)
+                && (!dups || n > 1)
+                && (!uniques || n == 1)
+            {
+                if count {
+                    out.extend_from_slice(format!("{n:>7} ").as_bytes());
+                }
+                out.extend_from_slice(&first);
+                out.push(eol);
+            }
+            if line.is_none() && matches!(group, 3 | 4) {
+                out.push(eol);
+            }
+            n = 0;
+        }
+        if let (Some(line), Some(next_key)) = (line, next_key) {
+            n += 1;
+            if n == 1 {
+                last_key = next_key;
+                first.clear();
+                first.extend_from_slice(line);
+            }
+            let print = if group > 0 {
+                if n == 1 && (printed_group || matches!(group, 2 | 4)) {
+                    out.push(eol);
+                }
+                printed_group = true;
+                true
+            } else if all_rep > 0 {
+                if n == 2 {
+                    if all_rep == 2 || (all_rep == 3 && printed_group) {
+                        out.push(eol);
+                    }
+                    out.extend_from_slice(&first);
+                    out.push(eol);
+                    printed_group = true;
+                }
+                n > 1
+            } else {
+                !count && !uniques && n == if dups { 2 } else { 1 }
+            };
+            if print {
+                out.extend_from_slice(if group == 0 && all_rep == 0 {
+                    &first
+                } else {
+                    line
+                });
+                out.push(eol);
+            }
+        }
+        if let Err(e) = sys::write_all(fd, &out) {
+            err("uniq", format!("write error: {}", sys::strerror(e)));
+            status = 1;
+            break;
+        }
+        if line.is_none() {
+            break;
+        }
     }
-    emit(&out)
+    if let Some(path) = output
+        && let Err(e) = sys::close_checked(fd)
+    {
+        fail("uniq", path, e);
+        return 1;
+    }
+    status
 }
 
 // ---- seq --------------------------------------------------------------------------
