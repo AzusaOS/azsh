@@ -8,6 +8,11 @@ print_spec_misc.sh: line 13: $a: ambiguous redirect
 print_spec_misc.sh: line 14: $a: ambiguous redirect
 print_spec_misc.sh: line 15: "${a}"x$a: ambiguous redirect
 print_spec_misc.sh: line 16: $b: Bad file descriptor
+print_spec_misc.sh: line 17: `a[ $i + 1 ]': not a valid identifier
+hi
+print_spec_misc.sh: line 19: -5: substring expression < 0
+print_spec_misc.sh: line 20:  $(echo -5; :) : substring expression < 0
+print_spec_misc.sh: line 21: "-5": substring expression < 0
 == xtrace
 + for i in a "b  c" $x
 + :

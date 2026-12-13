@@ -14,6 +14,11 @@ echo hi > $a
 echo hi >&$a
 echo hi > "${a}"x$a
 b=7; echo >&$b
+a[ $i + 1 ]=x echo hi
+x=abc
+echo ${x:1:-5}
+echo ${x:1: $(echo -5;:) }
+echo ${x:1:"-5"}
 echo == xtrace
 x=1
 set -x
