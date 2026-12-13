@@ -880,3 +880,39 @@ fn caller_in_script() {
     assert_eq!(o, format!("2 {script}\n2 main {script}\n"));
     assert_eq!(s, 0);
 }
+
+#[test]
+fn read_character_counts_and_implicit_reply() {
+    for opt in ["-n", "-N"] {
+        let cmd = format!("read {opt} 1 x; read {opt} 1 y; read z; echo \"$x:$y:$z\"");
+        assert_eq!(
+            run(&["-c", &cmd], "あ😀AB\n"),
+            ("あ:😀:AB\n".to_string(), 0)
+        );
+        let cmd = format!("LC_ALL=C read {opt} 1 x; read y; printf %s \"$x\" | /usr/bin/wc -c");
+        assert_eq!(run(&["-c", &cmd], "あAB\n"), ("1\n".to_string(), 0));
+    }
+    assert_eq!(
+        run(
+            &[
+                "-c",
+                r#"read -r; echo "[$REPLY]"; read -r x; echo "[$x]"; read -rd '' x; echo "[$x]"; read y; echo "[$y]""#
+            ],
+            "  abc  \n a\0b \nc\0d\n"
+        ),
+        ("[  abc  ]\n[ab]\n[c]\n[d]\n".to_string(), 0)
+    );
+}
+
+#[test]
+fn builtin_io_errors() {
+    let (o, e, s) = run_full(
+        &[
+            "-c",
+            "x=old; read x < .; echo \"$?:$x\"; echo test >/dev/full",
+        ],
+        "",
+    );
+    assert_eq!((o.as_str(), s), ("1:old\n", 1));
+    assert!(e.contains("read error") && e.contains("write error"), "{e}");
+}

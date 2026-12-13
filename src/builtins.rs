@@ -946,7 +946,8 @@ fn echo(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         if interpret {
             if !escapes(arg, &mut buf) {
-                return Ok(out(&buf));
+                newline = false;
+                break;
             }
         } else {
             buf.extend_from_slice(arg);
@@ -955,7 +956,11 @@ fn echo(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if newline {
         buf.push(b'\n');
     }
-    Ok(out(&buf))
+    if let Err(e) = sys::write_all(1, &buf) {
+        sh.error(format!("echo: write error: {}", sys::strerror(e)));
+        return Ok(1);
+    }
+    Ok(0)
 }
 
 fn bracket(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
@@ -1583,6 +1588,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         i += 1;
     }
+    let implicit_reply = i == a.len() && array.is_none();
     let names: Vec<Vec<u8>> = if i < a.len() {
         a[i..].to_vec()
     } else {
@@ -1641,118 +1647,76 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut line = Vec::new();
     let mut got_eof = true;
     let mut timed_out = false;
-    let mut count = 0usize;
-    let mut b = [0u8; 1];
-    let mut next = |b: &mut [u8; 1]| -> Option<bool> {
-        if let Some(q) = edited.as_mut() {
-            return Some(match q.pop_front() {
-                Some(c) => {
-                    b[0] = c;
-                    true
-                }
-                None => false,
+    let utf8 = nchars.is_some()
+        && [&b"LC_ALL"[..], b"LC_CTYPE", b"LANG"]
+            .iter()
+            .find_map(|n| sh.vars.get(n).filter(|v| !v.is_empty()))
+            .is_some_and(|locale| {
+                locale.windows(5).any(|w| w.eq_ignore_ascii_case(b"UTF-8"))
+                    || locale.windows(4).any(|w| w.eq_ignore_ascii_case(b"UTF8"))
             });
-        }
-        if let Some(d) = deadline {
-            let left = d.saturating_sub(crate::builtins_misc::monotonic_now());
-            if left.is_zero() || !wait_readable(fd, left) {
-                return None;
-            }
-        }
-        Some(matches!(sys::read(fd, b), Ok(1)))
-    };
+    let mut count = 0usize;
+    let mut remaining = 0;
+    let mut escaped = Vec::new();
+    let mut quote_next = false;
     loop {
-        if let Some(n) = nchars
-            && count >= n
-        {
+        if nchars.is_some_and(|n| count >= n) && remaining == 0 {
             got_eof = false;
             break;
         }
-        match next(&mut b) {
-            None => {
-                timed_out = true;
-                break;
-            }
-            Some(false) => break,
-            Some(true) => {}
-        }
-        let c = b[0];
-        if c & 0xc0 != 0x80 {
-            count += 1;
-        }
-        if c == b'\\' && !raw && !exact {
-            match next(&mut b) {
-                None => {
+        let c = if let Some(q) = edited.as_mut() {
+            let Some(c) = q.pop_front() else { break };
+            c
+        } else {
+            if let Some(d) = deadline {
+                let left = d.saturating_sub(crate::builtins_misc::monotonic_now());
+                if left.is_zero() || !wait_readable(fd, left) {
                     timed_out = true;
                     break;
                 }
-                Some(false) => break,
-                Some(true) => {}
             }
-            if b[0] != b'\n' {
-                line.push(0xff);
-                line.push(b[0]);
-            } else {
-                count -= 1;
+            let mut b = [0u8; 1];
+            match sys::read(fd, &mut b) {
+                Ok(0) => break,
+                Ok(_) => b[0],
+                Err(e) => {
+                    sh.error(format!("read: {fd}: read error: {}", sys::strerror(e)));
+                    return Ok(1);
+                }
             }
+        };
+        if c == 0 && (delim != 0 || exact) {
             continue;
         }
-        if c == delim && !exact {
+        if quote_next {
+            quote_next = false;
+            if c == b'\n' {
+                continue;
+            }
+            escaped.push(line.len());
+        } else if c == b'\\' && !raw && !exact {
+            quote_next = true;
+            continue;
+        } else if c == delim && !exact {
             got_eof = false;
             break;
+        }
+        // Count a character once and consume its continuation bytes before
+        // honoring -n or -N. In the C locale each byte counts separately.
+        if remaining > 0 && c & 0xc0 == 0x80 {
+            remaining -= 1;
+        } else {
+            count += 1;
+            remaining = match c {
+                0xc2..=0xdf if utf8 => 1,
+                0xe0..=0xef if utf8 => 2,
+                0xf0..=0xf4 if utf8 => 3,
+                _ => 0,
+            };
         }
         line.push(c);
     }
     drop(guard);
-    if exact {
-        let v = line.clone();
-        sh.set_var(&names[0], v)?;
-        for name in &names[1..] {
-            sh.set_var(name, Vec::new())?;
-        }
-        return Ok(if timed_out {
-            142
-        } else if got_eof {
-            1
-        } else {
-            0
-        });
-    }
-    // 0xff marks an escaped byte (not a separator); drop the markers when
-    // storing. Bytes 0xff in the input are kept only with -r.
-    let ifs = sh.ifs();
-    let is_sep = |l: &[u8], k: usize| ifs.contains(&l[k]) && (raw || k == 0 || l[k - 1] != 0xff);
-    let unmark = |s: &[u8]| -> Vec<u8> {
-        if raw {
-            return s.to_vec();
-        }
-        let mut o = Vec::with_capacity(s.len());
-        let mut k = 0;
-        while k < s.len() {
-            if s[k] == 0xff && k + 1 < s.len() {
-                k += 1;
-            }
-            o.push(s[k]);
-            k += 1;
-        }
-        o
-    };
-    let mut pos = 0;
-    let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\n') && ifs.contains(&c);
-    // Past the separator at `k`: IFS whitespace, at most one other IFS
-    // character, IFS whitespace.
-    let skip_sep = |l: &[u8], mut k: usize| {
-        while k < l.len() && ws(l[k]) {
-            k += 1;
-        }
-        if k < l.len() && is_sep(l, k) && !ws(l[k]) {
-            k += 1;
-            while k < l.len() && ws(l[k]) {
-                k += 1;
-            }
-        }
-        k
-    };
     let status = if timed_out {
         142
     } else if got_eof {
@@ -1760,11 +1724,37 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     } else {
         0
     };
+    if exact || implicit_reply {
+        sh.set_var(&names[0], line)?;
+        for name in &names[1..] {
+            sh.set_var(name, Vec::new())?;
+        }
+        return Ok(status);
+    }
+    // Keep quoted positions separate so all byte values survive splitting.
+    let ifs = sh.ifs();
+    let is_sep = |l: &[u8], k: usize| ifs.contains(&l[k]) && escaped.binary_search(&k).is_err();
+    let mut pos = 0;
+    let ws = |l: &[u8], k: usize| matches!(l[k], b' ' | b'\t' | b'\n') && is_sep(l, k);
+    // Past the separator at `k`: IFS whitespace, at most one other IFS
+    // character, IFS whitespace.
+    let skip_sep = |l: &[u8], mut k: usize| {
+        while k < l.len() && ws(l, k) {
+            k += 1;
+        }
+        if k < l.len() && is_sep(l, k) && !ws(l, k) {
+            k += 1;
+            while k < l.len() && ws(l, k) {
+                k += 1;
+            }
+        }
+        k
+    };
     if let Some(name) = array {
         // `read -a`: every field is an element.
         let mut fields = Vec::new();
         loop {
-            while pos < line.len() && ws(line[pos]) {
+            while pos < line.len() && ws(&line, pos) {
                 pos += 1;
             }
             if pos >= line.len() {
@@ -1774,19 +1764,19 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             while pos < line.len() && !is_sep(&line, pos) {
                 pos += 1;
             }
-            fields.push(unmark(&line[start..pos]));
+            fields.push(line[start..pos].to_vec());
             pos = skip_sep(&line, pos);
         }
         sh.set_array_var(&name, fields)?;
         return Ok(status);
     }
     for (n, name) in names.iter().enumerate() {
-        while pos < line.len() && ws(line[pos]) {
+        while pos < line.len() && ws(&line, pos) {
             pos += 1;
         }
         let value = if n + 1 == names.len() {
             let mut end = line.len();
-            while end > pos && ws(line[end - 1]) && (raw || end < 2 || line[end - 2] != 0xff) {
+            while end > pos && ws(&line, end - 1) {
                 end -= 1;
             }
             // One field and the separator after it: the separator goes
@@ -1799,7 +1789,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             if field_end < end && skip_sep(rest, field_end) == end {
                 end = field_end;
             }
-            let v = unmark(&line[pos..end]);
+            let v = line[pos..end].to_vec();
             pos = line.len();
             v
         } else {
@@ -1807,7 +1797,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             while pos < line.len() && !is_sep(&line, pos) {
                 pos += 1;
             }
-            let v = unmark(&line[start..pos]);
+            let v = line[start..pos].to_vec();
             pos = skip_sep(&line, pos);
             v
         };
