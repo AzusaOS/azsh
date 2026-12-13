@@ -448,6 +448,34 @@ fn range_or_char(pat: &[u8], lo: u32, next: usize, items: &mut Vec<Item>) -> Opt
     }
 }
 
+/// The patterns of a `GLOBIGNORE` value: split at colons, except those
+/// of a bracket expression (`[[:alnum:]]`), as bash does.
+pub(crate) fn split_ignore(v: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < v.len() {
+        match v[i] {
+            b'\\' => i += 1,
+            b'[' => {
+                if let Some((_, next)) = parse_bracket(v, i + 1) {
+                    i = next;
+                    continue;
+                }
+            }
+            b':' => {
+                out.push(v[start..i].to_vec());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(v[start.min(v.len())..].to_vec());
+    out.retain(|p| !p.is_empty());
+    out
+}
+
 /// Where the extended group whose `(` is at `pat[open]` ends: the index
 /// of its `)`.
 fn group_end(pat: &[u8], open: usize) -> Option<usize> {
@@ -456,12 +484,14 @@ fn group_end(pat: &[u8], open: usize) -> Option<usize> {
     while i < pat.len() {
         match pat[i] {
             b'\\' => i += 1,
-            b'[' => {
-                if let Some((_, next)) = parse_bracket(pat, i + 1) {
+            // As bash, a `[` with no `]` leaves the group unclosed.
+            b'[' => match parse_bracket(pat, i + 1) {
+                Some((_, next)) => {
                     i = next;
                     continue;
                 }
-            }
+                None => return None,
+            },
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
@@ -887,6 +917,9 @@ impl Matcher<'_> {
                 }
                 sort_dedup(out)
             }
+            // As bash, `!(...)` never matches the leading `.` of a name
+            // that only a literal `.` may match, not even empty.
+            Ext::Not if self.guarded(pos) => Vec::new(),
             Ext::Not => {
                 let hit = self.alts(alts, pos);
                 let last = if self.guarded(pos) {
@@ -1158,8 +1191,30 @@ pub fn glob_with(pat: &[u8], o: &GlobOpts) -> Vec<Vec<u8>> {
         }
         magic_before = true;
         let pattern = Pattern::new(comp, mopts);
-        let explicit_dot =
-            comp.first() == Some(&b'.') || (comp.starts_with(b"\\.") && comp.len() > 1);
+        // `@(.?)`: a group with alternatives starting with `.`; `.` and
+        // `..` are names only those match (as bash).
+        let dot_alts = if o.extglob
+            && matches!(comp.first(), Some(b'?' | b'*' | b'+' | b'@'))
+            && comp.get(1) == Some(&b'(')
+            && let Some(e) = group_end(comp, 1)
+        {
+            let alts: Vec<&[u8]> = comp[2..e]
+                .split(|&b| b == b'|')
+                .filter(|a| a.first() == Some(&b'.'))
+                .collect();
+            (!alts.is_empty()).then(|| {
+                let mut p = b"@(".to_vec();
+                p.extend_from_slice(&alts.join(&b'|'));
+                p.push(b')');
+                p.extend_from_slice(&comp[e + 1..]);
+                Pattern::new(&p, mopts)
+            })
+        } else {
+            None
+        };
+        let explicit_dot = comp.first() == Some(&b'.')
+            || (comp.starts_with(b"\\.") && comp.len() > 1)
+            || dot_alts.is_some();
         for base in &bases {
             let mut entries = list(base);
             if o.no_skipdots && o.ignore.is_empty() && explicit_dot {
@@ -1168,6 +1223,12 @@ pub fn glob_with(pat: &[u8], o: &GlobOpts) -> Vec<Vec<u8>> {
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
             }
             for (name, ft) in entries {
+                if let Some(dp) = &dot_alts
+                    && (name == b"." || name == b"..")
+                    && !dp.matches(&name)
+                {
+                    continue;
+                }
                 if !pattern.matches(&name) {
                     continue;
                 }

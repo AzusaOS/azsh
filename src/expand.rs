@@ -1218,12 +1218,7 @@ impl Shell {
         let ignore = self
             .vars
             .get(b"GLOBIGNORE")
-            .map(|v| {
-                v.split(|&b| b == b':')
-                    .filter(|p| !p.is_empty())
-                    .map(<[u8]>::to_vec)
-                    .collect()
-            })
+            .map(glob::split_ignore)
             .unwrap_or_default();
         glob::GlobOpts {
             extglob: o.extglob,

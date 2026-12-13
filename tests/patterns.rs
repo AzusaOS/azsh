@@ -390,3 +390,32 @@ fn globstar_after_patterns() {
          a a/a a/a/a b\na a/a a/a/a b\na/ a/a/ a/a/a/\na/a/a\n"
     );
 }
+
+#[test]
+fn extglob_dots_brackets_globignore() {
+    // As bash: `.` and `..` only for group alternatives starting with
+    // `.`; `!(...)` never matches a leading `.`; a `[` without `]` leaves
+    // a group unclosed; GLOBIGNORE keeps the colons of `[[:alnum:]]`.
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("extglob-dots");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for f in [".foo", "bar", ".a", "abcx", ";", "++"] {
+        std::fs::write(root.join(f), "").unwrap();
+    }
+    let script = "shopt -s extglob dotglob; shopt -u globskipdots
+echo @(.?) !(.foo) @(.foo|*) @(?|.?) @(?|.*)
+shopt -u dotglob
+echo .? @(.?) !(.?) !(bar).foo *(bar).foo ?(bar).foo @(?|.?) @(?|.*)
+shopt -s globskipdots
+echo !([*)* +(a|b[)*
+GLOBIGNORE='+([^[:alnum:]]):@([-.,:; _]):[![:alnum:]]'; echo *";
+    let (o, e, st) = run_in(&root, script);
+    assert_eq!(e, "");
+    assert_eq!(st, 0);
+    assert_eq!(
+        o,
+        ".. .a ++ .a ; abcx bar ++ .a .foo ; abcx bar .. .a ; . .. .a .foo ;\n\
+         .. .a .. .a ++ ; abcx bar !(bar).foo .foo .foo .. .a ; . .. .a .foo ;\n\
+         !([*)* +(a|b[)*\n.a .foo abcx bar\n"
+    );
+}
