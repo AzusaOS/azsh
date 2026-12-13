@@ -41,3 +41,6 @@ FOO=q read x < <(echo $FOO:1); echo "[$x]"; f() { read y; echo "[$y]"; }; FOO=w 
 # set -o ignoreeof is IGNOREEOF.
 set -o ignoreeof; echo "$IGNOREEOF"; IGNOREEOF=3; set -o | while read -r a b; do [[ $a = ignoreeof ]] && echo $b; done
 unset IGNOREEOF; shopt -po ignoreeof; set +o ignoreeof; echo ${IGNOREEOF-unset}
+# BASH_ARGC/BASH_ARGV: the script's arguments (none here), whatever runs.
+declare -p BASH_ARGC BASH_ARGV; f() { declare -p BASH_ARGC BASH_ARGV; }; f 1 2; set -- z; declare -p BASH_ARGC BASH_ARGV
+f() { echo "${BASH_ARGV[*]} | ${BASH_ARGC[*]}"; g x y; }; g() { echo "${BASH_ARGV[*]} | ${BASH_ARGC[*]}"; }; (set -- a b; f 1 2 3; echo "${BASH_ARGV[*]}"; f 1 2 3)
