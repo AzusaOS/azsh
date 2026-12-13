@@ -576,112 +576,55 @@ pub fn popd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 // ---- help, enable, caller, logout -----------------------------------------
 
-/// Synopsis of each builtin, as `help` shows it.
-pub const HELP: &[(&str, &str, &str)] = &[
-    (":", ": [arguments]", ""),
-    (".", ". filename [arguments]", ""),
-    ("[", "[ arg... ]", ""),
-    ("alias", "alias [-p] [name[=value] ... ]", ""),
-    ("break", "break [n]", ""),
-    ("builtin", "builtin [shell-builtin [arg ...]]", ""),
-    ("caller", "caller [expr]", ""),
-    ("cd", "cd [-L|[-P [-e]]] [-@] [dir]", ""),
-    ("command", "command [-pVv] command [arg ...]", ""),
-    ("continue", "continue [n]", ""),
-    ("dirs", "dirs [-clpv] [+N] [-N]", ""),
-    ("echo", "echo [-neE] [arg ...]", ""),
-    ("enable", "enable [-a] [-dnps] [-f filename] [name ...]", ""),
-    ("eval", "eval [arg ...]", ""),
-    (
-        "exec",
-        "exec [-cl] [-a name] [command [argument ...]] [redirection ...]",
-        "",
-    ),
-    ("exit", "exit [n]", ""),
-    ("export", "export [-fn] [name[=value] ...] or export -p", ""),
-    ("false", "false", ""),
-    ("getopts", "getopts optstring name [arg ...]", ""),
-    ("hash", "hash [-lr] [-p pathname] [-dt] [name ...]", ""),
-    ("help", "help [-dms] [pattern ...]", ""),
-    ("local", "local [option] name[=value] ...", ""),
-    ("logout", "logout [n]", ""),
-    ("popd", "popd [-n] [+N | -N]", ""),
-    ("printf", "printf [-v var] format [arguments]", ""),
-    ("pushd", "pushd [-n] [+N | -N | dir]", ""),
-    ("pwd", "pwd [-LP]", ""),
-    (
-        "read",
-        "read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
-        "",
-    ),
-    (
-        "readonly",
-        "readonly [-aAf] [name[=value] ...] or readonly -p",
-        "",
-    ),
-    ("return", "return [n]", ""),
-    (
-        "set",
-        "set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]",
-        "",
-    ),
-    ("shift", "shift [n]", ""),
-    ("source", "source filename [arguments]", ""),
-    ("test", "test [expr]", ""),
-    ("time", "time [-p] pipeline", ""),
-    ("trap", "trap [-lp] [[action] signal_spec ...]", ""),
-    ("true", "true", ""),
-    ("type", "type [-afptP] name [name ...]", ""),
-    ("umask", "umask [-p] [-S] [mode]", ""),
-    ("unalias", "unalias [-a] name [name ...]", ""),
-    ("unset", "unset [-f] [-v] [-n] [name ...]", ""),
-    ("wait", "wait [-fn] [-p var] [id ...]", ""),
-];
-
-/// `help [-ds] [pattern ...]`
+/// `help [-dms] [pattern ...]`: the texts of [`crate::help`].
 pub fn help(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let mut short = false;
-    let mut desc = false;
+    let (mut short, mut desc, mut man) = (false, false, false);
     let mut pats = Vec::new();
+    let mut opts_done = false;
     for arg in &a[1..] {
-        match arg.as_slice() {
-            b"-s" => short = true,
-            b"-d" => desc = true,
-            b"-m" => {}
-            _ => pats.push(arg.clone()),
+        if !opts_done && arg.len() > 1 && arg[0] == b'-' {
+            if arg == b"--" {
+                opts_done = true;
+                continue;
+            }
+            for &c in &arg[1..] {
+                match c {
+                    b's' => short = true,
+                    b'd' => desc = true,
+                    b'm' => man = true,
+                    _ => {
+                        sh.error(format!("help: -{}: invalid option", c as char));
+                        crate::builtins::usage("help: usage: help [-dms] [pattern ...]");
+                        return Ok(2);
+                    }
+                }
+            }
+            continue;
         }
+        opts_done = true;
+        pats.push(arg.clone());
     }
-    // The topics: these, and those of the interactive builtins (with
-    // their long texts), by name.
-    let mut topics: Vec<(&str, &str, &str, &str)> =
-        HELP.iter().map(|&(n, s, d)| (n, s, d, "")).collect();
-    for &t in crate::builtins_interactive::HELP {
-        let at = topics
-            .iter()
-            .position(|o| o.0.starts_with(|c: char| c.is_ascii_alphabetic()) && o.0 > t.0)
-            .unwrap_or(topics.len());
-        topics.insert(at, t);
-    }
-    let mut buf = Vec::new();
+    let topics = crate::help::TOPICS;
+    let mut buf = String::new();
     if pats.is_empty() {
-        buf.extend_from_slice(
-            format!(
-                "azsh, version {}\nShell builtins (`help name` for one of them):\n\n",
-                crate::VERSION
-            )
-            .as_bytes(),
-        );
-        for (_, syn, _, _) in &topics {
-            buf.extend_from_slice(syn.as_bytes());
-            buf.push(b'\n');
+        buf.push_str(&format!(
+            "azsh, version {}\n\
+             These commands are built into the shell. `help NAME' describes NAME;\n\
+             `help -m NAME' shows it as a manual page, `help -s NAME' its usage.\n\n",
+            crate::VERSION
+        ));
+        let width = topics.iter().map(|t| t.name.len()).max().unwrap_or(0);
+        for t in topics {
+            buf.push_str(&format!("  {:width$}  {}\n", t.name, t.summary));
         }
-        return Ok(out(&buf));
+        return Ok(out(buf.as_bytes()));
     }
     let mut status = 0;
+    let mut first = true;
     for p in &pats {
         let hits: Vec<_> = topics
             .iter()
-            .filter(|(n, _, _, _)| crate::glob::matches(p, n.as_bytes()))
+            .filter(|t| crate::glob::matches(p, t.name.as_bytes()))
             .collect();
         if hits.is_empty() {
             sh.error(format!(
@@ -693,22 +636,27 @@ pub fn help(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             status = 1;
             continue;
         }
-        for (n, syn, d, body) in hits {
-            let line = if short {
-                format!("{n}: {syn}\n")
+        for t in hits {
+            if short {
+                buf.push_str(&format!("{}: {}\n", t.name, t.synopsis));
             } else if desc {
-                format!("{n} - {d}\n")
+                buf.push_str(&format!("{} - {}\n", t.name, t.summary));
             } else {
-                let mut t = format!("{n}: {syn}\n    {d}\n");
-                for l in body.lines() {
-                    t.push_str(&format!("    {l}\n"));
+                if !first {
+                    buf.push('\n');
                 }
-                t
-            };
-            buf.extend_from_slice(line.as_bytes());
+                buf.push_str(&if man {
+                    crate::help::manual(t)
+                } else {
+                    crate::help::page(t)
+                });
+            }
+            first = false;
         }
     }
-    out(&buf);
+    if out(buf.as_bytes()) != 0 {
+        status = 1;
+    }
     Ok(status)
 }
 

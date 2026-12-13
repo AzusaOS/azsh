@@ -38,6 +38,7 @@ mod builtins_vars;
 pub mod edit;
 mod expand;
 pub mod glob;
+pub mod help;
 pub mod jobs;
 pub mod params;
 pub mod parser;

@@ -699,6 +699,42 @@ enable [
     );
 }
 
+/// `help` prints azsh's own texts, from `azsh::help`.
+#[test]
+fn help_texts() {
+    use azsh::help::{TOPICS, find, manual, page};
+    let (o, s) = run(&["-c", "help cd; help -m 'comp*'; help -d bg fg"], "");
+    let mut want = page(find("cd").unwrap());
+    // Topics of one call are separated by a blank line.
+    for (i, n) in ["compgen", "complete", "compopt"].iter().enumerate() {
+        if i > 0 {
+            want.push('\n');
+        }
+        want.push_str(&manual(find(n).unwrap()));
+    }
+    want.push_str("bg - Resume stopped jobs in the background.\n");
+    want.push_str("fg - Bring a job to the foreground.\n");
+    assert_eq!(o, want);
+    assert_eq!(s, 0);
+    // With no pattern: every topic, with its summary.
+    let (o, s) = run(&["-c", "help"], "");
+    assert_eq!(s, 0);
+    for t in TOPICS {
+        assert!(
+            o.lines()
+                .any(|l| l.trim_start().starts_with(t.name) && l.ends_with(t.summary)),
+            "{} missing from `help`",
+            t.name
+        );
+    }
+    let (o, s) = run(&["-c", "help -s readarray"], "");
+    assert_eq!(
+        o,
+        format!("readarray: {}\n", find("readarray").unwrap().synopsis)
+    );
+    assert_eq!(s, 0);
+}
+
 #[test]
 fn help_lines() {
     check(

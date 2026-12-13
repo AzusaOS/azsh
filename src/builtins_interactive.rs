@@ -22,47 +22,6 @@ fn parse_i64(s: &[u8]) -> Option<i64> {
     std::str::from_utf8(s).ok()?.parse().ok()
 }
 
-/// `help` for the builtins of this module, as bash 5.3 has it: name,
-/// synopsis, description, and the text after it.
-pub const HELP: &[(&str, &str, &str, &str)] = &[
-    (
-        "bind",
-        r#"bind [-lpsvPSVX] [-m keymap] [-f filename] [-q name] [-u name] [-r keyseq] [-x keyseq:shell-command] [keyseq:readline-function or readline-command]"#,
-        "",
-        "",
-    ),
-    (
-        "history",
-        r#"history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]"#,
-        "",
-        "",
-    ),
-    (
-        "fc",
-        r#"fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]"#,
-        "",
-        "",
-    ),
-    (
-        "complete",
-        r#"complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]"#,
-        "",
-        "",
-    ),
-    (
-        "compgen",
-        r#"compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] [-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]"#,
-        "",
-        "",
-    ),
-    (
-        "compopt",
-        r#"compopt [-o|+o option] [-DEI] [name ...]"#,
-        "",
-        "",
-    ),
-];
-
 const HISTORY_USAGE: &str = "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]";
 const FC_USAGE: &str =
     "fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]";

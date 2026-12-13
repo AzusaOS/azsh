@@ -152,11 +152,11 @@ instead of `~/.bash_logout`, `BASH_VERSION` and `\v` as azsh sets them.
   `printf` with every conversion and `%(fmt)T` (local time from TZif
   files), `getopts`, `read` with its options, `mapfile`, `declare`, `let`,
   `shopt`, `pushd`/`popd`/`dirs`, `ulimit`, `times`, `help`, `enable`,
-  `caller`
+  `caller`; `help` has azsh's own description of each, also in
+  [docs/builtins.md](docs/builtins.md)
 
 ## Not yet
 
-- `help` long texts for most builtins (only a synopsis)
 - `bash --pretty-print`
 - Locale-aware collation (sorting is by byte); locales other than UTF-8
 
