@@ -241,19 +241,8 @@ pub fn getopts(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     return Err(crate::shell::Flow::Exit(n));
                 }
             }
-            // A valid option without an argument: set, with no value.
-            None if opt != b"?" && opt != b":" => {
-                if sh.vars.var(b"OPTARG").is_some_and(|v| v.readonly) {
-                    if let Err(crate::shell::Flow::Exit(n)) = sh.set_var(b"OPTARG", Vec::new()) {
-                        return Err(crate::shell::Flow::Exit(n));
-                    }
-                } else {
-                    sh.vars.entry(b"OPTARG").value = None;
-                }
-            }
             None => {
-                // Read-only or not (as bash).
-                sh.vars.unbind(b"OPTARG");
+                let _ = sh.vars.unset(b"OPTARG");
             }
         }
         if !crate::parser::is_name(&name) {

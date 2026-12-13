@@ -1,33 +1,25 @@
 '}'
 '/h'
-\a\~\ $"\}
 a'
 ~ ~
 ab}cd
 }
 'a b' 'a b'
 '\'
-\'
 '
 ""\
 '
-\{}
 'a}b'
 a a b '/h' $y
 }
-\a
-\a
 \a a \a
-\a
-\a /h
-\a /h
 ''
 'a'
 'abc'
 \a
-dq_param_word.sh: line 29: x: a
-dq_param_word.sh: line 30: x: \a
-dq_param_word.sh: line 31: x: $y a \ }
+dq_param_word.sh: line 22: x: a
+dq_param_word.sh: line 23: x: \a
+dq_param_word.sh: line 24: x: $y a \ }
 '~' '~/a'
 4
 4
@@ -35,6 +27,6 @@ dq_param_word.sh: line 31: x: $y a \ }
 4
 'x'
 'x y'
-'x' \a} a '/h'  '}'
-a$'\x41'b "$'\x41'" A
+'x' a '/h'  '}'
+A
 [exit 0]

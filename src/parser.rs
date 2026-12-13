@@ -2180,12 +2180,6 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                             lit.push(b'\\');
                         }
-                        (Mode::Brace, Some(c))
-                            if dq_word && !matches!(c, b'$' | b'`' | b'"' | b'\\' | b'}') =>
-                        {
-                            self.pos += 2;
-                            lit.extend_from_slice(&[b'\\', c]);
-                        }
                         (_, Some(c)) => {
                             flush(&mut parts, &mut lit, text_quoted);
                             parts.push(WordPart::Escaped(vec![c]));

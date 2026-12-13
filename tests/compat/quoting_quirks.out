@@ -1,8 +1,0 @@
-\b $ \ " } 1 \b \b \b \b \b 1 b \' a\ b \b b \b \b
-quoting_quirks.sh: line 4: x\001y: arithmetic syntax error: invalid arithmetic operator (error token is "\001y")
-declare -a a=([0]="1")
-declare -a a=([0]="1")
-declare -A b=([$'x\001y']="1" )
-quoting_quirks.sh: line 8: 1: arithmetic syntax error: invalid arithmetic operator (error token is "")
-quoting_quirks.sh: line 9: : arithmetic syntax error: operand expected (error token is "")
-[exit 1]

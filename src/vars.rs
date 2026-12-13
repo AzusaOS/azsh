@@ -612,12 +612,6 @@ impl Vars {
         Ok(())
     }
 
-    /// Unsets `name` itself even if it is read-only (bash's
-    /// `unbind_variable_noref`, as `getopts` does to `OPTARG`).
-    pub fn unbind(&mut self, name: &[u8]) {
-        self.map.remove(name);
-    }
-
     /// Marks `name` exported (creating it unset if needed).
     pub fn export(&mut self, name: &[u8], on: bool) {
         let n = self.resolve(name).to_vec();
