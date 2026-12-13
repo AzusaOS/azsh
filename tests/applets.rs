@@ -443,10 +443,12 @@ fn file_ops_gnu_messages() {
         "(rm nonex; rm d; rm -f nonex; echo $?; rm; rm -v f; rm -r .; rm -r /; rm f/ g/; rm -rv d; echo $?) 2>&1",
         "rm: cannot remove 'nonex': No such file or directory\nrm: cannot remove 'd': Is a directory\n0\nrm: missing operand\nTry 'rm --help' for more information.\nremoved 'f'\nrm: refusing to remove '.' or '..' directory: skipping '.'\nrm: it is dangerous to operate recursively on '/'\nrm: use --no-preserve-root to override this failsafe\nrm: cannot remove 'f/': No such file or directory\nrm: cannot remove 'g/': Not a directory\nremoved directory 'd/e'\nremoved directory 'd'\n0\n",
     );
+    // Recursive verbose output follows inode order. Sort only that
+    // portion and check both the copy status and the resulting tree.
     check(
         "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
-        "(cp f; cp nonex g; cp d g; cp -r d g; cp f f; cp -v f g; cp f g h; cp -r d d; cp -rv d n; ls n; echo $?) 2>&1",
-        "cp: missing destination file operand after 'f'\nTry 'cp --help' for more information.\ncp: cannot stat 'nonex': No such file or directory\ncp: -r not specified; omitting directory 'd'\ncp: cannot overwrite non-directory 'g' with directory 'd'\ncp: 'f' and 'f' are the same file\n'f' -> 'g'\ncp: target 'h': No such file or directory\ncp: cannot copy a directory, 'd', into itself, 'd/d'\n'd' -> 'n'\n'd/e' -> 'n/e'\n'd/d' -> 'n/d'\n'd/d/e' -> 'n/d/e'\nd\ne\n0\n",
+        "(cp f; cp nonex g; cp d g; cp -r d g; cp f f; cp -v f g; cp f g h; cp -r d d; cp -rv d n | sort; echo ${PIPESTATUS[0]}; ls n; test -d n/d/e; echo $?) 2>&1",
+        "cp: missing destination file operand after 'f'\nTry 'cp --help' for more information.\ncp: cannot stat 'nonex': No such file or directory\ncp: -r not specified; omitting directory 'd'\ncp: cannot overwrite non-directory 'g' with directory 'd'\ncp: 'f' and 'f' are the same file\n'f' -> 'g'\ncp: target 'h': No such file or directory\ncp: cannot copy a directory, 'd', into itself, 'd/d'\n'd' -> 'n'\n'd/d' -> 'n/d'\n'd/d/e' -> 'n/d/e'\n'd/e' -> 'n/e'\n0\nd\ne\n0\n",
     );
     check(
         "mkdir -p d/e; echo hi > f; echo ho > g; umask 022",
