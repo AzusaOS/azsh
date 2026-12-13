@@ -323,3 +323,34 @@ fn failed_install_preserves_original_destination_and_backup() {
     assert_eq!(fs::read(d.path("out~")).unwrap(), b"prior");
     assert_eq!(fs::read_dir(&d.0).unwrap().count(), 3);
 }
+
+#[test]
+fn ls_color_policy_and_suffixes_preserve_visible_column_widths() {
+    let d = Scratch::new();
+    fs::create_dir(d.path("dir")).unwrap();
+    fs::write(d.path("a.TXT"), b"data").unwrap();
+    symlink("dir", d.path("link")).unwrap();
+    symlink("missing", d.path("bad")).unwrap();
+    let listing = |option| {
+        let out = d
+            .command(&["ls", "-CF", "-w26", option])
+            .env("LS_COLORS", "di=34:ln=target:or=31:*.txt=33")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    assert_eq!(listing("--color=auto"), listing("--color=never"));
+    assert_eq!(listing("--color=never"), b"a.TXT  bad@  dir/  link@\n");
+    assert_eq!(
+        listing("--color=always"),
+        b"\x1b[0m\x1b[33ma.TXT\x1b[0m  \x1b[31mbad\x1b[0m@  \x1b[34mdir\x1b[0m/  \x1b[34mlink\x1b[0m@\n"
+    );
+    let default = d
+        .command(&["ls", "-1d", "--color", "dir"])
+        .env("TERM", "xterm-256color")
+        .output()
+        .unwrap();
+    assert!(default.status.success());
+    assert_eq!(default.stdout, b"\x1b[0m\x1b[01;34mdir\x1b[0m\n");
+}

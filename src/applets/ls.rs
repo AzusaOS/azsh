@@ -4,8 +4,10 @@
 //! (`-s -h --si -k --block-size`), times (`-c -u --time --time-style
 //! --full-time`), quoting styles (`-b -N -q -Q --quoting-style`, shell
 //! escapes on a terminal), `-i -n -g -o -G -L -H -R -d -w -T --zero`.
-//! `--color` is accepted and never colors. Dates are in local time (`TZ`):
+//! `--color[=WHEN]` uses `LS_COLORS`. Dates are in local time (`TZ`):
 //! `Mon DD HH:MM` for the last six months and `Mon DD  YYYY` otherwise.
+
+mod color;
 
 use super::{err, getenv, join, quote, usage_hint};
 use crate::sys;
@@ -105,6 +107,7 @@ struct Opts {
     width: usize,
     tabsize: usize,
     zero: bool,
+    colors: Option<color::Colors>,
 }
 
 /// One name to show.
@@ -501,13 +504,18 @@ fn width_of(s: &[u8]) -> usize {
 /// Lays cells out in columns for a line of `width`: down the columns
 /// (`across` false, `-C`) or across (`-x`). Each column is as wide as
 /// its widest cell plus two.
-fn columns(cells: &[Vec<u8>], width: usize, across: bool, tabsize: usize) -> Vec<u8> {
+fn columns(
+    lens: &[usize],
+    width: usize,
+    across: bool,
+    tabsize: usize,
+    render: impl Fn(usize, &mut Vec<u8>),
+) -> Vec<u8> {
     let mut out = Vec::new();
-    let n = cells.len();
+    let n = lens.len();
     if n == 0 {
         return out;
     }
-    let lens: Vec<usize> = cells.iter().map(|c| width_of(c)).collect();
     let mut best: (usize, Vec<usize>) = (1, vec![lens.iter().copied().max().unwrap_or(0)]);
     let max_cols = if width == 0 { n } else { n.min(width / 3 + 1) };
     for cols in (2..=max_cols).rev() {
@@ -532,10 +540,10 @@ fn columns(cells: &[Vec<u8>], width: usize, across: bool, tabsize: usize) -> Vec
         let mut pos = 0;
         for (c, &cw) in widths.iter().enumerate() {
             let i = if across { r * cols + c } else { c * rows + r };
-            let Some(cell) = cells.get(i) else {
+            if i >= n {
                 break;
-            };
-            out.extend_from_slice(cell);
+            }
+            render(i, &mut out);
             let next = if across { i + 1 } else { i + rows };
             let last_in_row = if across {
                 c + 1 == cols || next >= n
@@ -707,23 +715,26 @@ fn print_entries(
             .iter()
             .zip(entries)
             .any(|(q, e)| q != &e.name && matches!(q.first(), Some(b'\'' | b'"')));
-    let name_cell = |k: usize| -> Vec<u8> {
-        let q = &names[k];
-        let mut c = Vec::new();
-        if align && !matches!(q.first(), Some(b'\'' | b'"')) {
-            c.push(b' ');
+    let indent_name = |k: usize| align && !matches!(names[k].first(), Some(b'\'' | b'"'));
+    let write_name = |k: usize, out: &mut Vec<u8>| {
+        if indent_name(k) {
+            out.push(b' ');
         }
-        c.extend_from_slice(q);
-        c
+        if let Some(colors) = &o.colors
+            && let Some(style) = colors.entry_style(&entries[k])
+        {
+            colors.paint(out, style, &names[k]);
+        } else {
+            out.extend_from_slice(&names[k]);
+        }
     };
     let eol = if o.zero { 0 } else { b'\n' };
     if o.format == Format::Long {
         print_long(
             o,
             entries,
-            &names,
             &prefix,
-            &name_cell,
+            &write_name,
             ids,
             now,
             tz.as_deref(),
@@ -731,31 +742,36 @@ fn print_entries(
         );
         return;
     }
-    let cells: Vec<Vec<u8>> = entries
-        .iter()
-        .enumerate()
-        .map(|(k, e)| {
-            let mut c = prefix(e).into_bytes();
-            c.extend_from_slice(&name_cell(k));
-            if let Some(m) = e.meta.as_ref() {
-                c.extend_from_slice(indicator(o, m).as_bytes());
-            }
-            c
-        })
-        .collect();
+    let render = |k: usize, out: &mut Vec<u8>| {
+        let e = &entries[k];
+        out.extend_from_slice(prefix(e).as_bytes());
+        write_name(k, out);
+        if let Some(m) = e.meta.as_ref() {
+            out.extend_from_slice(indicator(o, m).as_bytes());
+        }
+    };
+    let cell_width = |k: usize| {
+        let e = &entries[k];
+        prefix(e).len()
+            + usize::from(indent_name(k))
+            + width_of(&names[k])
+            + e.meta.as_ref().map_or(0, |m| indicator(o, m).len())
+    };
     match o.format {
         Format::Columns | Format::Across if !o.zero => {
+            let widths: Vec<_> = (0..entries.len()).map(cell_width).collect();
             out.extend_from_slice(&columns(
-                &cells,
+                &widths,
                 o.width,
                 o.format == Format::Across,
                 o.tabsize,
+                render,
             ));
         }
         Format::Commas => {
             let mut pos = 0;
-            for (k, c) in cells.iter().enumerate() {
-                let len = width_of(c);
+            for k in 0..entries.len() {
+                let len = cell_width(k);
                 if k > 0 {
                     out.push(b',');
                     if o.width == 0 || pos + len + 2 < o.width {
@@ -766,16 +782,16 @@ fn print_entries(
                         pos = 0;
                     }
                 }
-                out.extend_from_slice(c);
+                render(k, out);
                 pos += len;
             }
-            if !cells.is_empty() {
+            if !entries.is_empty() {
                 out.push(eol);
             }
         }
         _ => {
-            for c in cells {
-                out.extend_from_slice(&c);
+            for k in 0..entries.len() {
+                render(k, out);
                 out.push(eol);
             }
         }
@@ -787,15 +803,13 @@ fn print_entries(
 fn print_long(
     o: &Opts,
     entries: &[Entry],
-    names: &[Vec<u8>],
     prefix: &dyn Fn(&Entry) -> String,
-    name_cell: &dyn Fn(usize) -> Vec<u8>,
+    write_name: &dyn Fn(usize, &mut Vec<u8>),
     ids: &mut Vec<(bool, u32, String)>,
     now: i64,
     tz: Option<&[u8]>,
     out: &mut Vec<u8>,
 ) {
-    let _ = names;
     struct Row {
         pre: String,
         mode: String,
@@ -907,12 +921,19 @@ fn print_long(
             line.push_str(&format!("{:<dw$} ", r.date));
         }
         out.extend_from_slice(line.as_bytes());
-        out.extend_from_slice(&name_cell(k));
+        write_name(k, out);
         match e.meta.as_ref() {
             Some(m) if m.is_symlink() => {
                 if let Ok(t) = fs::read_link_vec(&e.path[..]) {
                     out.extend_from_slice(b" -> ");
-                    out.extend_from_slice(&quote_name(o, &t));
+                    let quoted = quote_name(o, &t);
+                    if let Some(colors) = &o.colors
+                        && let Some(style) = colors.target_style(&e.path, &t)
+                    {
+                        colors.paint(out, style, &quoted);
+                    } else {
+                        out.extend_from_slice(&quoted);
+                    }
                     if o.indicator != Indicator::None
                         && let Ok(tm) = fs::metadata(&e.path[..])
                     {
@@ -1005,6 +1026,7 @@ fn entry(o: &Opts, name: Vec<u8>, path: Vec<u8>, follow: bool) -> (Entry, Option
 /// Whether `-l`-style details (and so a `stat` of each entry) are shown.
 fn needs_details(o: &Opts) -> bool {
     o.format == Format::Long
+        || o.colors.is_some()
         || o.inode
         || o.size
         || !matches!(
@@ -1221,6 +1243,7 @@ pub fn ls(argv: &[Vec<u8>]) -> i32 {
         return 2;
     };
     let tty = sys::isatty(1);
+    let mut color = false;
     let mut o = Opts {
         all: false,
         almost_all: false,
@@ -1257,6 +1280,7 @@ pub fn ls(argv: &[Vec<u8>]) -> i32 {
         width: 80,
         tabsize: 8,
         zero: false,
+        colors: None,
     };
     if let Some(q) = getenv(b"QUOTING_STYLE") {
         match parse_quoting(&q) {
@@ -1331,8 +1355,9 @@ pub fn ls(argv: &[Vec<u8>]) -> i32 {
                 time_given = true;
             }
             0x82 => match v.as_slice() {
-                b"" | b"always" | b"yes" | b"force" | b"never" | b"no" | b"none" | b"auto"
-                | b"tty" | b"if-tty" => {}
+                b"" | b"always" | b"yes" | b"force" => color = true,
+                b"never" | b"no" | b"none" => color = false,
+                b"auto" | b"tty" | b"if-tty" => color = tty,
                 _ => {
                     return bad_arg("--color", &v, WHEN);
                 }
@@ -1554,12 +1579,19 @@ pub fn ls(argv: &[Vec<u8>]) -> i32 {
             b'Z' => {}
             0x91 => {
                 o.zero = true;
+                color = false;
                 o.hide_control = false;
                 o.quoting = Quoting::Literal;
             }
             0x92 => return super::help("ls", "[OPTION]... [FILE]..."),
             0x93 => return super::version("ls"),
             _ => {}
+        }
+    }
+    if color {
+        o.colors = color::Colors::load();
+        if o.colors.is_some() {
+            o.tabsize = 0;
         }
     }
     let style = o
@@ -1674,8 +1706,14 @@ pub fn ls(argv: &[Vec<u8>]) -> i32 {
             queue.extend(subs.into_iter().rev().map(|s| (s, false)));
         }
         if out.len() > 1 << 16 {
-            flush(&mut out);
+            if !super::write_output("ls", &out) {
+                return 2;
+            }
+            out.clear();
         }
+    }
+    if let Some(colors) = &o.colors {
+        colors.finish(&mut out);
     }
     if let Err(e) = sys::write_all(1, &out) {
         err("ls", format!("write error: {}", sys::strerror(e)));
@@ -1705,9 +1743,20 @@ mod tests {
             .iter()
             .map(|s| s.as_bytes().to_vec())
             .collect();
-        assert_eq!(columns(&names, 80, false, 8), b"d  dangling  f\tl\n");
-        assert_eq!(columns(&names, 80, true, 8), b"d  dangling  f\tl\n");
-        assert_eq!(columns(&names, 4, false, 8), b"d\ndangling\nf\nl\n");
+        let widths: Vec<_> = names.iter().map(|s| width_of(s)).collect();
+        let render = |i: usize, out: &mut Vec<u8>| out.extend_from_slice(&names[i]);
+        assert_eq!(
+            columns(&widths, 80, false, 8, render),
+            b"d  dangling  f\tl\n"
+        );
+        assert_eq!(
+            columns(&widths, 80, true, 8, render),
+            b"d  dangling  f\tl\n"
+        );
+        assert_eq!(
+            columns(&widths, 4, false, 8, render),
+            b"d\ndangling\nf\nl\n"
+        );
     }
 
     #[test]
