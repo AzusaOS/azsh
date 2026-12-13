@@ -796,3 +796,49 @@ fn filters_handle_long_and_unterminated_records() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), input);
     std::fs::remove_dir_all(d).unwrap();
 }
+
+#[test]
+fn text_filters_and_system_information_report_write_errors() {
+    use std::io::Write;
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+    for (args, input, code) in [
+        (&["date", "-f", "-"][..], "@123\n", 1),
+        (&["date"], "", 1),
+        (&["pwd"], "", 1),
+        (&["uname"], "", 1),
+        (&["id", "-u"], "", 1),
+        (&["sort"], "b\na\n", 2),
+        (&["seq", "3"], "", 1),
+        (&["tr", "a", "b"], "a\n", 1),
+        (&["cut", "-b1"], "a\n", 1),
+        (&["uniq"], "a\n", 1),
+        (&["tee"], "a\n", 1),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+            .arg("--applet")
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{args:?} {err}");
+        assert!(err.contains("No space left on device"), "{args:?} {err}");
+    }
+}

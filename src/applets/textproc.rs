@@ -1,7 +1,7 @@
 //! Applets that filter text: tail, tee, tr, cut, sort, uniq, seq, yes.
 //! Byte-oriented, as GNU coreutils in the C locale.
 
-use super::{err, fail, number, qf, quote, read_input};
+use super::{err, fail, number, qf, quote, read_input, write_output};
 use crate::sys;
 use std::collections::VecDeque;
 
@@ -74,11 +74,6 @@ impl Drop for Records {
             sys::close(self.fd);
         }
     }
-}
-
-/// Writes `out`; 1 when that failed.
-fn emit(out: &[u8]) -> i32 {
-    i32::from(sys::write_all(1, out).is_err())
 }
 
 // ---- tail -------------------------------------------------------------------------
@@ -718,26 +713,32 @@ pub fn tee(argv: &[Vec<u8>]) -> i32 {
     let mut fds = Vec::new();
     for p in &ops {
         match sys::open(p, mode) {
-            Ok(fd) => fds.push(fd),
+            Ok(fd) => fds.push((fd, p)),
             Err(e) => {
                 fail("tee", p, e);
                 status = 1;
             }
         }
     }
+    let mut stdout = true;
     let mut buf = vec![0u8; 64 * 1024];
-    loop {
+    while stdout || !fds.is_empty() {
         match sys::read(0, &mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if sys::write_all(1, &buf[..n]).is_err() {
+                if stdout && !write_output("tee", &buf[..n]) {
                     status = 1;
+                    stdout = false;
                 }
-                for &fd in &fds {
-                    if sys::write_all(fd, &buf[..n]).is_err() {
+                fds.retain(|&(fd, path)| {
+                    if let Err(e) = sys::write_all(fd, &buf[..n]) {
+                        fail("tee", path, e);
+                        sys::close(fd);
                         status = 1;
+                        return false;
                     }
-                }
+                    true
+                });
             }
             Err(e) => {
                 fail("tee", b"standard input", e);
@@ -746,8 +747,11 @@ pub fn tee(argv: &[Vec<u8>]) -> i32 {
             }
         }
     }
-    for fd in fds {
-        sys::close(fd);
+    for (fd, path) in fds {
+        if let Err(e) = sys::close_checked(fd) {
+            fail("tee", path, e);
+            status = 1;
+        }
     }
     status
 }
@@ -1032,7 +1036,7 @@ pub fn tr(argv: &[Vec<u8>]) -> i32 {
             last = Some(c);
             out.push(c);
         }
-        if emit(&out) != 0 {
+        if !write_output("tr", &out) {
             return 1;
         }
     }
@@ -1851,9 +1855,12 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
     if let Some(path) = output {
         return match sys::open(&path, sys::OpenMode::Truncate) {
             Ok(fd) => {
-                let r = sys::write_all(fd, &out);
-                sys::close(fd);
-                if r.is_err() { 2 } else { 0 }
+                let r = sys::write_all(fd, &out).and(sys::close_checked(fd));
+                if let Err(e) = r {
+                    fail("sort", &path, e);
+                    return 2;
+                }
+                0
             }
             Err(e) => {
                 fail("sort", &path, e);
@@ -1861,7 +1868,7 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
             }
         };
     }
-    if emit(&out) != 0 { 2 } else { 0 }
+    if write_output("sort", &out) { 0 } else { 2 }
 }
 
 // ---- uniq -------------------------------------------------------------------------
@@ -2307,7 +2314,7 @@ pub fn seq(argv: &[Vec<u8>]) -> i32 {
         }
         out.extend_from_slice(&t);
         if out.len() > 1 << 16 {
-            if emit(&out) != 0 {
+            if !write_output("seq", &out) {
                 return 1;
             }
             out.clear();
@@ -2320,7 +2327,7 @@ pub fn seq(argv: &[Vec<u8>]) -> i32 {
     if any {
         out.push(b'\n');
     }
-    emit(&out)
+    i32::from(!write_output("seq", &out))
 }
 
 // ---- yes --------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 //! echo, printf, test, `[`, true, false, kill (through the builtins), env,
 //! pwd, uname, id, date, which, clear.
 
-use super::{environ, err, getenv, number, spawn, which_in};
+use super::{environ, err, getenv, number, spawn, which_in, write_output};
 use crate::Shell;
 use crate::builtins::Builtin;
 use crate::sys;
@@ -133,7 +133,7 @@ pub fn env(argv: &[Vec<u8>]) -> i32 {
             out.extend_from_slice(e);
             out.push(if nul { 0 } else { b'\n' });
         }
-        return i32::from(sys::write_all(1, &out).is_err());
+        return i32::from(!write_output("env", &out));
     }
     if nul {
         err("env", "cannot specify --null (-0) with command");
@@ -186,7 +186,7 @@ pub fn pwd(argv: &[Vec<u8>]) -> i32 {
         out = p;
     }
     out.push(b'\n');
-    i32::from(sys::write_all(1, &out).is_err())
+    i32::from(!write_output("pwd", &out))
 }
 
 /// `uname [-asnrvmpio]`
@@ -267,7 +267,7 @@ pub fn uname(argv: &[Vec<u8>]) -> i32 {
     }
     let mut out = parts.join(&b' ');
     out.push(b'\n');
-    i32::from(sys::write_all(1, &out).is_err())
+    i32::from(!write_output("uname", &out))
 }
 
 /// The name of user or group `id` in `/etc/passwd` or `/etc/group`.
@@ -378,7 +378,7 @@ pub fn id(argv: &[Vec<u8>]) -> i32 {
             gl.join(",")
         )
     };
-    i32::from(sys::write_all(1, format!("{line}\n").as_bytes()).is_err())
+    i32::from(!write_output("id", format!("{line}\n").as_bytes()))
 }
 
 /// The time now, seconds and nanoseconds.
@@ -588,14 +588,18 @@ pub fn date(argv: &[Vec<u8>]) -> i32 {
             match super::datetime::parse(line, tz.as_deref(), now()) {
                 Some(t) => show(t, &mut out),
                 None => {
-                    let _ = sys::write_all(1, &out);
+                    if !write_output("date", &out) {
+                        return 1;
+                    }
                     out.clear();
                     err("date", format!("invalid date {}", quote(line)));
                     status = 1;
                 }
             }
         }
-        let _ = sys::write_all(1, &out);
+        if !write_output("date", &out) {
+            return 1;
+        }
         return status;
     }
     let t = if let Some(r) = reference {
@@ -623,7 +627,7 @@ pub fn date(argv: &[Vec<u8>]) -> i32 {
         now()
     };
     show(t, &mut out);
-    i32::from(sys::write_all(1, &out).is_err())
+    i32::from(!write_output("date", &out))
 }
 
 /// `which [-a] NAME...`
@@ -665,7 +669,7 @@ pub fn which(argv: &[Vec<u8>]) -> i32 {
             out.push(b'\n');
         }
     }
-    if !super::write_output("which", &out) {
+    if !write_output("which", &out) {
         return 1;
     }
     status
@@ -673,5 +677,5 @@ pub fn which(argv: &[Vec<u8>]) -> i32 {
 
 /// `clear`: clears an ANSI terminal.
 pub fn clear(_: &[Vec<u8>]) -> i32 {
-    i32::from(sys::write_all(1, b"\x1b[H\x1b[2J\x1b[3J").is_err())
+    i32::from(!write_output("clear", b"\x1b[H\x1b[2J\x1b[3J"))
 }
