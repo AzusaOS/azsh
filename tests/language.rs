@@ -41,6 +41,30 @@ fn nested_printers_inherit_posix_mode() {
 }
 
 #[test]
+fn independent_shells_keep_their_own_function_printing_mode() {
+    fn exported(sh: &azsh::Shell) -> String {
+        let mut env = Vec::new();
+        sh.function_environ(&mut env);
+        let entry = env
+            .iter()
+            .find(|entry| entry.starts_with(b"BASH_FUNC_outer%%="))
+            .unwrap();
+        String::from_utf8(entry.clone()).unwrap()
+    }
+
+    let mut first = azsh::Shell::new(b"first".to_vec(), true);
+    let mut second = azsh::Shell::new(b"second".to_vec(), true);
+    let define = b"outer(){ inner(){ :; }; }; export -f outer";
+    assert_eq!(first.run_source(define), Ok(0));
+    let original = exported(&first);
+    assert!(original.contains("function inner"));
+    assert_eq!(second.run_source(b"set -o posix"), Ok(0));
+    assert_eq!(second.run_source(define), Ok(0));
+    assert!(!exported(&second).contains("function inner"));
+    assert_eq!(exported(&first), original);
+}
+
+#[test]
 fn capture_file_supports_large_binary_output() {
     use azsh::sys;
     let fd = sys::capture_file().unwrap();
@@ -90,9 +114,10 @@ fn nulls_are_ignored_once_per_command_or_file_substitution() {
 echo "$? <$x>"
 printf 'x\0y\0\n\0' > language-nuls
 y=$(<language-nuls)
-echo "$? <$y>""#);
+echo "$? <$y>"
+/usr/bin/printf '<%s> <%s>\n' "$x" "$y""#);
     assert_eq!(code, 0);
-    assert_eq!(out, "1 <ab>\n0 <xy>\n");
+    assert_eq!(out, "1 <ab>\n0 <xy>\n<ab> <xy>\n");
     assert_eq!(
         err.matches("ignored null byte in input").count(),
         2,
