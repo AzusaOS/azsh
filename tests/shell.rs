@@ -470,7 +470,7 @@ PATH=a; probe; PATH=b probe; probe
 f(){ local PATH=b; probe; }; f; probe
 g(){ probe; }; PATH=b g; probe
 result=${ local PATH=b; probe; }; echo "$result"; probe
-hash -p b/probe probe; PATH=a probe; probe
+hash -p b/probe probe; PATH=a probe; hash -t probe 2>/dev/null || echo cleared; probe
 (PATH=a exec probe)
 : >a/denied; denied; echo $?
 : >a/second; /bin/cp b/probe b/second; PATH=a:b second
@@ -478,10 +478,10 @@ hash -p b/probe probe; PATH=a probe; probe
     let (o, e, s) = run(script);
     assert_eq!(
         (o.as_str(), s),
-        ("a\nb\na\nb\na\nb\na\nb\na\na\nb\na\n126\nb\n", 0),
+        ("a\nb\na\nb\na\nb\na\nb\na\na\ncleared\na\na\n126\nb\n", 0),
         "{e}"
     );
-    assert!(e.contains("Permission denied"), "{e}");
+    assert!(e.contains("a/denied: Permission denied"), "{e}");
 }
 
 #[test]

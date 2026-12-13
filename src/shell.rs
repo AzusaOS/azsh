@@ -1837,6 +1837,10 @@ impl Shell {
                         .is_some_and(|v| v.readonly || v.dynamic || v.nameref)
                     {
                         visible.push((a.name.clone(), self.vars.var(&a.name).cloned()));
+                        if a.name == b"PATH" {
+                            // Later assignments may themselves run commands.
+                            self.resolver.clear();
+                        }
                         let _ = self.vars.set(&a.name, v.clone());
                     }
                     assigns.push((a.name.clone(), v));
@@ -1846,11 +1850,11 @@ impl Shell {
                 self.run_assignment(a).map(drop)
             };
             if let Err(f) = r {
-                self.restore_vars(visible);
+                self.pop_temp_assigns(visible);
                 return flow_status(f);
             }
         }
-        self.restore_vars(visible);
+        self.pop_temp_assigns(visible);
         if self.opts.xtrace {
             self.trace(&assigns, &argv);
         }
@@ -1944,7 +1948,7 @@ impl Shell {
                 return flow_status(f);
             }
             self.reset_signals_for_exec();
-            self.exec_external(&path, &argv, &env, name)
+            self.exec_external(&path, &argv, &env, &path)
         } else {
             let text = || crate::print::command(&Command::Simple(cmd.clone()));
             match self.fork_foreground(text) {
@@ -1960,7 +1964,7 @@ impl Shell {
                         sys::exit(1);
                     }
                     self.reset_signals_for_exec();
-                    let status = self.exec_external(&path, &argv, &env, name).unwrap_or(1);
+                    let status = self.exec_external(&path, &argv, &env, &path).unwrap_or(1);
                     sys::exit(status)
                 }
             }
@@ -2500,10 +2504,6 @@ impl Shell {
         if saved.iter().any(|(name, _)| name == b"PATH") {
             self.resolver.clear();
         }
-        self.restore_vars(saved);
-    }
-
-    fn restore_vars(&mut self, saved: Vec<(Vec<u8>, Option<crate::vars::Var>)>) {
         for (k, old) in saved.into_iter().rev() {
             match old {
                 Some(var) => *self.vars.entry(&k) = var,
@@ -2699,7 +2699,11 @@ impl Shell {
             Ok(s) => s,
             Err(e) => {
                 let e = sys::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0));
-                self.error(format!("{}: {}", lossy(path), sys::strerror(e)));
+                if e.raw_os_error() == oscall::raw::linux::errno::EISDIR {
+                    self.error(format!("{name}: {}: is a directory", lossy(path)));
+                } else {
+                    self.error(format!("{}: {}", lossy(path), sys::strerror(e)));
+                }
                 if self.opts.posix && !self.specials.interactive_shell {
                     return Err(Flow::Exit(1));
                 }
