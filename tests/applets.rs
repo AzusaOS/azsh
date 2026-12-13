@@ -46,14 +46,22 @@ fn run_in(dir: &std::path::Path, script: &str, stdin: &str, tz: &str) -> (String
 }
 
 /// `script` (with `setup` run first, its output dropped) prints `stdout`.
+#[track_caller]
 fn check(setup: &str, script: &str, stdout: &str) {
+    check_status(setup, script, stdout, 0);
+}
+
+#[track_caller]
+fn check_status(setup: &str, script: &str, stdout: &str, expected: i32) {
     let d = scratch();
     if !setup.is_empty() {
-        run_in(&d, setup, "", "UTC");
+        let (_, e, status) = run_in(&d, &format!("set -e; {setup}"), "", "UTC");
+        assert_eq!(status, 0, "setup: {setup}\nstderr: {e}");
     }
-    let (o, e, _) = run_in(&d, script, "", "UTC");
+    let (o, e, status) = run_in(&d, script, "", "UTC");
     let _ = std::fs::remove_dir_all(&d);
     assert_eq!(o, stdout, "script: {script}\nstderr: {e}");
+    assert_eq!(status, expected, "script: {script}\nstderr: {e}");
 }
 
 const SORT_INPUT: &str = "printf 'b 2\\na 10\\nc 1\\na 10\\nB 3\\n' > s.txt";
@@ -196,7 +204,7 @@ const TREE: &str = "mkdir -p a/b d; touch x.txt a/y.txt a/b/z.c f; ln -s x.txt l
 
 #[test]
 fn find() {
-    check(
+    check_status(
         TREE,
         r#"find . | sort; find . -name '*.txt' | sort; find . -type d | sort
            find . -maxdepth 1 -type f | sort; find . -mindepth 2 | sort; find . -type l
@@ -208,6 +216,7 @@ fn find() {
          .\n./a\n./a/b\n./d\n./f\n./x.txt\n./a/b\n./a/b/z.c\n./a/y.txt\n./lnk\n./a/b/z.c\n\
          ./a/y.txt\n./x.txt\n./a/b/z.c\n./f\n./a/b\n./a/b/z.c\n./a/y.txt\n./x.txt\n\
          got ./a/y.txt\n./a/b/z.c\n./d\n",
+        1,
     );
 }
 
@@ -482,10 +491,11 @@ fn head_tail_cat_gnu() {
         "(head -n -17 n.txt; head -c -45 n.txt; head -q -n1 n.txt s.txt; head -n1 nonex s.txt; head -5c n.txt; echo; head -x; { head -n 2; cat; } < s.txt; head -n1 d; echo $?) 2>&1",
         "1\n2\n3\n1\n2\n3\n1\nx\nhead: cannot open 'nonex' for reading: No such file or directory\n==> s.txt <==\nx\n1\n2\n3\nhead: invalid option -- 'x'\nTry 'head --help' for more information.\nx\ny\nhead: error reading 'd': Is a directory\n1\n",
     );
-    check(
+    check_status(
         "printf \"a\\n\\n\\n\\tb\\x01\\x7f\\xc3\\xa9\\n\\nc\" > f; printf \"x\\ty\\n\" > g",
         "(cat -n f; cat -b f; cat -s f; cat -A f; cat -e f g; cat -ns f g; cat -x) 2>&1",
         "     1	a\n     2	\n     3	\n     4		bé\n     5	\n     6	c     1	a\n\n\n     2		bé\n\n     3	ca\n\n	bé\n\nca$\n$\n$\n^Ib^A^?M-CM-)$\n$\nca$\n$\n$\n	b^A^?M-CM-)$\n$\ncx	y$\n     1	a\n     2	\n     3		bé\n     4	\n     5	cx	y\ncat: invalid option -- 'x'\nTry 'cat --help' for more information.\n",
+        1,
     );
     check(
         "",
@@ -619,10 +629,11 @@ fn find_and_misc_gnu() {
         "(find d -name \"*.c\" | sort; find d -type l; find d -empty | sort; find d -perm 755 | sort; find nonex; echo rc=$?; find d -foo; find d -name; find d -type d -printf \"%p %f %h %d %y %m\\n\" -o -printf \"%p %s %f %h %d %y %m\\n\" | sort; find d -regex \".*\\.c\" | sort; find d -regextype posix-extended -regex \"d/(a|b)\\..*\" | sort; find d -quit; find d -samefile d/a.c; find d/sub -print -quit; find d -name \"*.c\" -exec echo X {} \\; | sort; find d -type f -newermt 2000-01-01 | wc -l) 2>&1",
         "d/a.c\nd/sub/c.c\nd/l\nd/a.c\nd/b.h\nd/old\nd/sub/c.c\nd/sub/deep/x\nd\nd/b.h\nd/sub\nd/sub/deep\nfind: 'nonex': No such file or directory\nrc=1\nfind: unknown predicate `-foo'\nfind: missing argument to `-name'\nd d . 0 d 755\nd/a.c 0 a.c d 1 f 644\nd/b.h 0 b.h d 1 f 755\nd/l 3 l d 1 l 777\nd/old 0 old d 1 f 644\nd/sub sub d 1 d 755\nd/sub/c.c 0 c.c d/sub 2 f 644\nd/sub/deep deep d/sub 2 d 755\nd/sub/deep/x 0 x d/sub/deep 3 f 644\nd/sz 5 sz d 1 f 644\nd/a.c\nd/sub/c.c\nd/a.c\nd/b.h\nd/a.c\nd/sub\nX d/a.c\nX d/sub/c.c\n5\n",
     );
-    check(
+    check_status(
         "",
         "(mktemp XXX | wc -c; echo rc=$?; mktemp -t a/bXXX; mktemp --suffix=x aXX; mktemp a b; sleep; sleep x; echo rc=$?; sleep 0.1s 0; id nosuchuser) 2>&1",
         "4\nrc=0\nmktemp: invalid template, 'a/bXXX', contains directory separator\nmktemp: too few X's in template 'aXX'\nmktemp: too many templates\nTry 'mktemp --help' for more information.\nsleep: missing operand\nTry 'sleep --help' for more information.\nsleep: invalid time interval 'x'\nTry 'sleep --help' for more information.\nrc=1\nid: 'nosuchuser': no such user\n",
+        1,
     );
 }
 
@@ -670,10 +681,11 @@ fn grep_perl() {
 /// from GNU diffutils 3.12 and coreutils 9.11).
 #[test]
 fn small_text_tools() {
-    check(
+    check_status(
         "printf 'abc\\ndef\\n' > c1; printf 'abc\\ndXf\\n' > c2; printf 'abc\\n' > c3; printf 'abc' > c5; : > e; printf 'a\\200' > h1; printf 'a\\001' > h2; printf 'a\\nb\\n' > p1; printf '1\\n2\\n3\\n' > p2; printf 'a\\nb\\nc\\n' > s1; printf 'b\\nc\\nd\\n' > s2; printf 'b\\na\\n' > u1; echo hi > a; mkdir d",
         "umask 022; (cmp c1 c2; cmp c1 c3; cmp c5 c1; cmp c1 c1; echo $?; cmp -s c1 c2; echo $?; cmp -l c1 c2; cmp -b c1 c2; cmp -lb h1 h2; cmp nonex c1; echo $?; cmp c1 - < c2; cmp -i 1:2 c1 c2; cmp -n 4 c1 c2; echo $?; cmp; cmp -l c1 c3; cmp e c1; cmp c1 c2 x; cmp --bytes=3K c1 c2; comm s1 s2; comm -12 s1 s2; comm -3 --output-delimiter=: s1 s2; comm u1 s1; echo $?; comm --check-order u1 s1; echo $?; comm --total s1 s2; paste p1 p2; paste -d, p1 p2; paste -s p1 p2; paste -sd: p2; paste - - < p2; paste -d '' p1 p2; printf '1\\n2\\n3' | tac; echo; printf 'a:b:c:' | tac -s :; echo; printf 'a:b:c' | tac -b -s :; echo; tac p2 p1; env -i A=1 B=2 printenv; printenv A; echo $?; tty; echo $?; tty -s; echo $?; OMP_NUM_THREADS=3 OMP_THREAD_LIMIT=2 nproc; nproc x) 2>&1",
         "c1 c2 differ: char 6, line 2\ncmp: EOF on 'c3' after byte 4, line 1\ncmp: EOF on 'c5' after byte 3, in line 1\n0\n1\n6 145 130\nc1 c2 differ: byte 6, line 2 is 145 e 130 X\n2 200 M-^@   1 ^A\ncmp: nonex: No such file or directory\n2\nc1 - differ: char 6, line 2\nc1 c2 differ: char 1, line 1\n0\ncmp: missing operand after 'cmp'\ncmp: Try 'cmp --help' for more information.\ncmp: EOF on 'c3' after byte 4\ncmp: EOF on 'e' which is empty\ncmp: invalid --ignore-initial value 'x'\ncmp: Try 'cmp --help' for more information.\nc1 c2 differ: char 6, line 2\na\n\t\tb\n\t\tc\n\td\nb\nc\na\n:d\n\ta\n\t\tb\ncomm: file 1 is not in sorted order\na\n\tc\ncomm: input is not in sorted order\n1\n\ta\n\t\tb\ncomm: file 1 is not in sorted order\n1\na\n\t\tb\n\t\tc\n\td\n1\t1\t2\ttotal\na\t1\nb\t2\n\t3\na,1\nb,2\n,3\na\tb\n1\t2\t3\n1:2:3\n1\t2\n3\t\na1\nb2\n3\n32\n1\n\nc:b:a:\n:c:ba\n3\n2\n1\nb\na\nA=1\nB=2\n1\nnot a tty\n1\n1\n2\nnproc: extra operand 'x'\nTry 'nproc --help' for more information.\n",
+        1,
     );
 }
 
