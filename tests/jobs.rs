@@ -1135,25 +1135,25 @@ echo after
 ( kill -KILL $BASHPID ) & wait $!; echo \"w=$?\"";
     let (o, e, _) = run_args(script, &[]);
     let mut masked = String::new();
-    let mut digits = String::new();
-    for c in e.chars().chain(std::iter::once('\n')) {
-        if c.is_ascii_digit() {
-            digits.push(c);
-            continue;
-        }
-        if digits.len() >= 4 {
-            // bash prints pids as `%5d`: drop the padding of short ones.
-            for _ in digits.len()..5 {
-                if masked.ends_with(' ') {
-                    masked.pop();
-                }
-            }
-            masked.push_str("PID");
+    for line in e.lines() {
+        // The PID column follows the line number or a pipeline indent.
+        // It can be a single digit in a fresh process namespace.
+        let prefix = if let Some(tail) = line.strip_prefix("sh: line ") {
+            "sh: line ".len() + tail.find(": ").unwrap() + 2
+        } else if line.starts_with("     ") {
+            5
         } else {
-            masked.push_str(&digits);
+            line.len()
+        };
+        let (head, rest) = line.split_at(prefix);
+        masked.push_str(head);
+        if !rest.is_empty() {
+            let (pid, tail) = rest.trim_start().split_once(' ').unwrap();
+            assert!(pid.parse::<u32>().is_ok(), "{line}");
+            masked.push_str("PID ");
+            masked.push_str(tail);
         }
-        digits.clear();
-        masked.push(c);
+        masked.push('\n');
     }
     let expected = "sh: line 1: PID User defined signal 1      ( kill -USR1 $BASHPID )
 Terminated                 ( kill -TERM $BASHPID )
@@ -1163,7 +1163,6 @@ sh: line 4: PID User defined signal 1      ( kill -USR1 $BASHPID ) 2> /dev/null
 User defined signal 2      ( trap - USR2; kill -USR2 $BASHPID )
 sh: line 9: PID User defined signal 1      ( kill -USR1 $BASHPID )
 sh: line 10: PID Killed                     ( kill -KILL $BASHPID )
-
 ";
     assert_eq!(masked, expected);
     assert_eq!(o, "r\nc=138\np=141\nnext\nafter\nw=137\n");

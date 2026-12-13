@@ -12,7 +12,7 @@ lib_f
 lib_err
 g() { . ./lib.sh; }
 g
-stack() { local i=0; while caller $i; do ((i++)); done; }
+stack() { local i=0 guard=; while caller $i; do ((i++)); guard+=x; [ "$guard" = xxxxx ] && break; done; }
 outer() { stack; }
 outer
 # $(< file) reads the file; {var} redirections choose a descriptor
