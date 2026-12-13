@@ -14,6 +14,14 @@ m() { case a in x) if b; then c; fi;; esac; echo $(if a; then b; fi) $(g() { x; 
 	E
 z; }
 n() { n2() { :; }; }
-for fn in f g h k m n; do (export -f $fn; show); done
+p() { if cat <<A; then x; fi; cat <<B && y; while cat <<C | z; do w; done
+1
+A
+2
+B
+3
+C
+}
+for fn in f g h k m n p; do (export -f $fn; show); done
 set -o posix
 (export -f n; show)

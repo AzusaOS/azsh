@@ -50,6 +50,23 @@ BASH_FUNC_n%%=() {  function n2 ()
  :
  }
 }
+BASH_FUNC_p%%=() {  if cat <<A
+1
+A
+then
+ x;
+ fi;
+ cat <<B && 
+2
+B
+ y
+ while cat <<C |
+3
+C
+  z; do
+ w;
+ done
+}
 BASH_FUNC_n%%=() {  n2 () 
  { 
  :
