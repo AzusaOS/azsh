@@ -701,41 +701,6 @@ fn declare_one(
         ));
         return Err(Flow::Error(1));
     }
-    // `declare a=(...)` on a read-only `a`: bash makes the variable with
-    // an internal `declare` before the builtin runs, then assigns.
-    if sub.is_none() && value.is_some() && compound.iter().any(|c| c == arg) {
-        let base = sh.vars.resolve(name).to_vec();
-        if sh.vars.var(&base).is_some_and(|v| v.readonly) {
-            let in_func = sh.func_depth > 0;
-            let localvar = matches!(mode, Mode::Declare | Mode::Local);
-            // That `declare` gets -a, -A, -i, -l, -u and -c, which a
-            // read-only variable refuses.
-            let internal_fails = (localvar && in_func && !global && !sh.vars.is_local(name))
-                || attrs.indexed
-                || attrs.assoc
-                || attrs.integer.is_some()
-                || attrs.lower.is_some()
-                || attrs.upper.is_some()
-                || attrs.cap.is_some();
-            if internal_fails {
-                // Named after the command that ran last, if it is still
-                // running (a function whose body this is).
-                let prefix = sh
-                    .specials
-                    .expanded_under
-                    .as_ref()
-                    .map(|c| format!("{}: ", lossy(c)))
-                    .unwrap_or_default();
-                sh.error(format!("{prefix}{}: readonly variable", lossy(&base)));
-                if localvar && in_func {
-                    return declare_one(sh, name, attrs, mode, global, &[], bname);
-                }
-            } else {
-                sh.error(format!("{}: readonly variable", lossy(&base)));
-            }
-            return Err(Flow::Discard(false));
-        }
-    }
     // `export -n name` does not create it.
     if mode == Mode::Export && attrs.exported == Some(false) && value.is_none() {
         if let Some(v) = sh.vars.var_mut(sh.vars.resolve(name).to_vec().as_slice()) {
@@ -785,20 +750,10 @@ fn declare_one(
     let target = split_subscript(&target).map_or(target.clone(), |(b, _)| b.to_vec());
     {
         let readonly = sh.vars.var(&target).is_some_and(|v| v.readonly);
-        let decl = matches!(mode, Mode::Declare | Mode::Local);
-        // Only -x, -r, -t and -n (which is checked on its own) may be
-        // given to a read-only variable.
-        let bad_attr = attrs.integer.is_some()
-            || attrs.lower.is_some()
-            || attrs.upper.is_some()
-            || attrs.cap.is_some()
-            || (decl && attrs.nameref == Some(true))
-            || ((attrs.indexed || attrs.assoc) && (decl || value.is_some()));
-        if readonly && (value.is_some() || attrs.readonly == Some(false) || bad_attr) {
-            // export and readonly do not name themselves here, but with
-            // -a or -A (bash runs `declare` for those).
+        if readonly && (value.is_some() || attrs.readonly == Some(false)) {
+            // export and readonly do not name themselves here.
             let prefix = match mode {
-                Mode::Export | Mode::Readonly if !(attrs.indexed || attrs.assoc) => String::new(),
+                Mode::Export | Mode::Readonly => String::new(),
                 _ => format!("{bname}: "),
             };
             sh.error(format!("{prefix}{}: readonly variable", lossy(&target)));

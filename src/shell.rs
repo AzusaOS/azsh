@@ -1934,7 +1934,6 @@ impl Shell {
             self.subshell_level += 1;
         }
         if argv.is_empty() {
-            self.specials.this_command = None;
             let r = self.run_assignments_only(cmd, substs);
             // No words: `$_` is empty, as in bash.
             let _ = self.vars.set(b"_", Vec::new());
@@ -1947,10 +1946,7 @@ impl Shell {
         }
         // `$_`: the last argument of the previous command.
         let underscore = argv.last().cloned();
-        self.specials.expanded_under =
-            std::mem::replace(&mut self.specials.this_command, argv.first().cloned());
         let r = self.run_argv(cmd, argv, last);
-        self.specials.this_command = None;
         if let Some(u) = underscore {
             let _ = self.vars.set(b"_", u);
         }
