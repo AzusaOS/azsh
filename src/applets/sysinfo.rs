@@ -35,7 +35,7 @@ pub fn printf(argv: &[Vec<u8>]) -> i32 {
 }
 
 pub fn test(argv: &[Vec<u8>]) -> i32 {
-    builtin(argv, |sh, a| Ok(crate::test::test(sh, &a[1..])))
+    builtin(argv, |sh, a| crate::test::test(sh, &a[1..]))
 }
 
 pub fn test_bracket(argv: &[Vec<u8>]) -> i32 {

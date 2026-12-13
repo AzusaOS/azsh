@@ -74,11 +74,15 @@ struct Fields {
     used: bool,
     /// A `"${a[@]}"` with no elements was just expanded.
     at_empty: bool,
+    /// For each byte of `text`: whether it was quoted (what `[[ ]]`
+    /// needs to build a pattern or a regular expression).
+    quoted_mask: Vec<bool>,
 }
 
 impl Fields {
     fn quoted(&mut self, s: &[u8]) {
         self.text.extend_from_slice(s);
+        self.quoted_mask.resize(self.text.len(), true);
         glob::escape(s, &mut self.pat);
         self.used = true;
     }
@@ -90,6 +94,7 @@ impl Fields {
         }
         self.text.extend_from_slice(s);
         self.pat.extend_from_slice(s);
+        self.quoted_mask.resize(self.text.len(), false);
         self.used = true;
     }
 
@@ -102,6 +107,7 @@ impl Fields {
         }
         self.text.clear();
         self.pat.clear();
+        self.quoted_mask.clear();
         self.used = false;
     }
 
@@ -191,6 +197,20 @@ impl Shell {
         let mut f = Fields::default();
         self.expand_parts(w, &mut f, Ctx::String, false)?;
         Ok(f.pat)
+    }
+
+    /// Expands a `[[ ]]` operand: one string, no splitting or globbing,
+    /// with tildes expanded after `=` as in an assignment word. Gives
+    /// the text and, for each of its bytes, whether it was quoted.
+    pub fn expand_cond_word(&mut self, w: &Word) -> Result<(Vec<u8>, Vec<bool>), Flow> {
+        let tilded = match self.opts.posix {
+            false => assignment_tildes(w),
+            true => None,
+        };
+        let mut f = Fields::default();
+        self.expand_parts(tilded.as_ref().unwrap_or(w), &mut f, Ctx::String, false)?;
+        f.quoted_mask.resize(f.text.len(), false);
+        Ok((f.text, f.quoted_mask))
     }
 
     /// Expands the value of an assignment (tilde after `:` is not done

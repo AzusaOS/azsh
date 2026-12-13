@@ -52,7 +52,7 @@ pub fn regular(name: &[u8]) -> Option<Builtin> {
         b"enable" => crate::builtins_misc::enable,
         b"caller" => crate::builtins_misc::caller,
         b"logout" => crate::builtins_misc::logout,
-        b"test" => |sh, a| Ok(crate::test::test(sh, &a[1..])),
+        b"test" => |sh, a| crate::test::test(sh, &a[1..]),
         b"[" => bracket,
         b"type" => type_,
         b"hash" => hash,
@@ -963,7 +963,7 @@ fn bracket(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.error("[: missing `]'");
         return Ok(2);
     }
-    Ok(crate::test::test_named(sh, "[", &a[1..a.len() - 1]))
+    crate::test::test_named(sh, "[", &a[1..a.len() - 1])
 }
 
 /// What a command name is, for `type` and `command -v`.
