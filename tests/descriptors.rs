@@ -68,3 +68,44 @@ cat trace"#);
     );
     assert_eq!(out, "ok\n+ echo ok\n+ set +x\n");
 }
+
+#[test]
+fn nested_redirect_targets_cannot_overwrite_enclosing_backups() {
+    let (out, err, status) = run(r#"{
+  { exec 10>&1 11>&1 12>&1; echo inside; } >inner
+  echo middle
+} >outer
+echo outside
+cat outer inner"#);
+    assert_eq!(
+        (out.as_str(), err.as_str(), status),
+        ("outside\nmiddle\ninside\n", "", 0)
+    );
+
+    let (out, err, status) = run(r#"{ echo first; exec 10>&-; echo second; } >log
+echo restored
+cat log"#);
+    assert_eq!(
+        (out.as_str(), err.as_str(), status),
+        ("restored\nfirst\nsecond\n", "", 0)
+    );
+}
+
+#[test]
+fn background_groups_inherit_explicit_compound_input_only() {
+    let (out, err, status) = run(r#"for i in 1 2; do
+  { read -r text; echo "<$text>"; } & wait
+done <<EOF
+first
+second
+EOF
+(cat & wait) <<< third
+echo fourth | { cat & wait; }
+exec <<< later
+cat & wait
+read -r text; echo "parent:$text""#);
+    assert_eq!(
+        (out.as_str(), err.as_str(), status),
+        ("<first>\n<second>\nthird\nfourth\nparent:later\n", "", 0)
+    );
+}

@@ -241,6 +241,11 @@ pub struct Shell {
     /// Destination selected by BASH_XTRACEFD. A failed assignment leaves
     /// the previous destination active even though the variable changes.
     xtrace_fd: Option<i32>,
+    /// Redirections whose saved copies may need moving away from a
+    /// descriptor subsequently named by a nested command.
+    pub(crate) saved_fds: Vec<(i32, Option<i32>)>,
+    /// An enclosing compound command supplied explicit standard input.
+    compound_stdin: bool,
 }
 
 /// Bytes of a value, for messages.
@@ -324,6 +329,8 @@ impl Shell {
             substs_run: 0,
             trace_level: 0,
             xtrace_fd: None,
+            saved_fds: Vec::new(),
+            compound_stdin: false,
             misc: Default::default(),
             debug_done: false,
             bash_command: String::new(),
@@ -885,7 +892,9 @@ impl Shell {
                     // Without job control, a background command does not
                     // get the terminal's signals nor its input.
                     self.ignore_in_background();
-                    if let Ok(fd) = sys::open(b"/dev/null", sys::OpenMode::Read) {
+                    if !self.compound_stdin
+                        && let Ok(fd) = sys::open(b"/dev/null", sys::OpenMode::Read)
+                    {
                         let _ = sys::dup2(fd, 0);
                         if fd != 0 {
                             sys::close(fd);
@@ -1116,6 +1125,7 @@ impl Shell {
                         sys::close(r);
                     }
                     if let Some(r) = prev_read {
+                        self.compound_stdin = true;
                         let _ = sys::dup2(r, 0);
                         if r != 0 {
                             sys::close(r);
@@ -1222,6 +1232,7 @@ impl Shell {
                 };
                 self.set_bash_command(&crate::print::command(cmd));
                 self.forget_inherited_jobs();
+                self.compound_stdin |= crate::redir::redirects_stdin(redirs);
                 match self.apply_redirects(redirs, false) {
                     Ok(_) => self.run_program_ending(p, true),
                     Err(f) => flow_status(f),
@@ -1302,7 +1313,10 @@ impl Shell {
                         return Ok(st);
                     }
                 };
+                let prior = self.compound_stdin;
+                self.compound_stdin |= crate::redir::redirects_stdin(redirs);
                 let r = self.run_compound(c);
+                self.compound_stdin = prior;
                 self.restore_redirects(saved);
                 r.or_else(flow_status)
             }
@@ -1555,6 +1569,7 @@ impl Shell {
             Ok(Some(status)) => Ok(status),
             Ok(None) => {
                 self.forget_inherited_jobs();
+                self.compound_stdin |= crate::redir::redirects_stdin(redirs);
                 if let Err(f) = self.apply_redirects(redirs, false) {
                     let status = match f {
                         Flow::Error(n) | Flow::Exit(n) => n,

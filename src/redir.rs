@@ -6,9 +6,26 @@ use crate::ast::*;
 use crate::shell::{Flow, Shell, lossy};
 use crate::sys::{self, OpenMode};
 
-/// What to restore: a descriptor, and the copy of what it was (`None`:
-/// it was closed).
-pub type Saved = Vec<(i32, Option<i32>)>;
+/// Position on the shell's stack of saved descriptors. Nested commands
+/// may move the actual copies, so keep them in the shell until restored.
+pub struct Saved(usize);
+
+/// A background job can read input explicitly supplied to its enclosing
+/// compound command. Redirections of other descriptors do not count.
+pub(crate) fn redirects_stdin(redirs: &[Redirect]) -> bool {
+    redirs.iter().any(|r| {
+        r.var.is_none()
+            && r.fd.unwrap_or(0) == 0
+            && matches!(
+                r.op,
+                RedirOp::In
+                    | RedirOp::ReadWrite
+                    | RedirOp::DupIn
+                    | RedirOp::HereDoc
+                    | RedirOp::HereString
+            )
+    })
+}
 
 /// Linux PIPE_BUF fits even in a one-page empty pipe. Larger documents
 /// need a concurrent reader, regardless of the default pipe capacity.
@@ -19,9 +36,9 @@ impl Shell {
     /// [`restore_redirects`](Self::restore_redirects) needs to undo them.
     /// On failure, what was applied is undone and the error reported.
     pub fn apply_redirects(&mut self, redirs: &[Redirect], save: bool) -> Result<Saved, Flow> {
-        let mut saved = Saved::new();
+        let saved = Saved(self.saved_fds.len());
         for r in redirs {
-            if let Err(f) = self.apply_one(r, save, &mut saved) {
+            if let Err(f) = self.apply_one(r, save, &saved) {
                 self.restore_redirects(saved);
                 return Err(f);
             }
@@ -31,7 +48,7 @@ impl Shell {
 
     /// Undoes [`apply_redirects`](Self::apply_redirects).
     pub fn restore_redirects(&mut self, saved: Saved) {
-        for (fd, copy) in saved.into_iter().rev() {
+        for (fd, copy) in self.saved_fds.drain(saved.0..).rev() {
             match copy {
                 Some(c) => {
                     let _ = sys::dup2(c, fd);
@@ -42,8 +59,21 @@ impl Shell {
         }
     }
 
-    fn save_fd(&self, fd: i32, save: bool, saved: &mut Saved) -> Result<(), Flow> {
-        if !save || saved.iter().any(|(f, _)| *f == fd) {
+    fn save_fd(&mut self, fd: i32, save: bool, saved: &Saved) -> Result<(), Flow> {
+        // An explicit target can collide with an outer backup even
+        // when this command (e.g. exec) does not save its own changes.
+        if fd >= sys::SAVE_FD_BASE
+            && let Some(index) = self
+                .saved_fds
+                .iter()
+                .position(|&(_, copy)| copy == Some(fd))
+        {
+            let replacement = sys::dup_above(fd, sys::SAVE_FD_BASE)
+                .map_err(|e| self.redirect_fail(b"move saved fd", e))?;
+            self.saved_fds[index].1 = Some(replacement);
+            sys::close(fd);
+        }
+        if !save || self.saved_fds[saved.0..].iter().any(|(f, _)| *f == fd) {
             return Ok(());
         }
         let copy = if sys::is_open(fd) {
@@ -54,7 +84,7 @@ impl Shell {
         } else {
             None
         };
-        saved.push((fd, copy));
+        self.saved_fds.push((fd, copy));
         Ok(())
     }
 
@@ -69,7 +99,7 @@ impl Shell {
         mode: OpenMode,
         targets: &[i32],
         save: bool,
-        saved: &mut Saved,
+        saved: &Saved,
     ) -> Result<(), Flow> {
         if self.opts.noclobber
             && matches!(mode, OpenMode::Truncate)
@@ -103,7 +133,7 @@ impl Shell {
         r: &Redirect,
         name: &[u8],
         save: bool,
-        saved: &mut Saved,
+        saved: &Saved,
     ) -> Result<(), Flow> {
         let mut target = r.target.clone();
         if matches!(r.op, RedirOp::DupIn | RedirOp::DupOut)
@@ -118,7 +148,10 @@ impl Shell {
                     .get(name)
                     .and_then(|v| std::str::from_utf8(v).ok()?.parse::<i32>().ok());
                 match fd {
-                    Some(fd) if fd >= 0 => sys::close(fd),
+                    Some(fd) if fd >= 0 => {
+                        self.save_fd(fd, false, saved)?;
+                        sys::close(fd);
+                    }
                     _ => {
                         let v = self.vars.get(name).unwrap_or_default().to_vec();
                         self.error(format!("{}: ambiguous redirect", lossy(&v)));
@@ -152,7 +185,7 @@ impl Shell {
         Flow::Error(1)
     }
 
-    fn apply_one(&mut self, r: &Redirect, save: bool, saved: &mut Saved) -> Result<(), Flow> {
+    fn apply_one(&mut self, r: &Redirect, save: bool, saved: &Saved) -> Result<(), Flow> {
         let output = matches!(
             r.op,
             RedirOp::Out
