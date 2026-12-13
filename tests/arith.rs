@@ -60,6 +60,25 @@ fn assignment_order_and_skipped_branches() {
 }
 
 #[test]
+fn division_errors_distinguish_compound_assignment() {
+    let mut vars = Vars::default();
+    for (expr, token) in [
+        ("x / (0)", "(0)"),
+        ("x /= (0)", ")"),
+        ("x % 0, 5", "0, 5"),
+        ("x %= 0, 5", ", 5"),
+    ] {
+        vars.set(b"x", 4).unwrap();
+        let err = eval(expr.as_bytes(), &mut vars).unwrap_err();
+        assert_eq!(
+            err.msg,
+            format!("division by 0 (error token is \"{token}\")")
+        );
+        assert_eq!(eval(b"x", &mut vars), Ok(4));
+    }
+}
+
+#[test]
 fn nested_error_restores_depth_and_keeps_prior_writes() {
     let mut vars = Vars::default();
     vars.values.insert(b"v".to_vec(), b"i=2, 1/0".to_vec());

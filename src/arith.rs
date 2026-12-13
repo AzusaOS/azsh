@@ -502,14 +502,12 @@ impl Expression {
                     left.number
                 }
             }
-            _ => {
-                let binary = if precedence == 2 {
-                    &op[..op.len() - 1]
-                } else {
-                    op
-                };
-                self.binary(binary, left.number, rhs, rhs_start)?
+            // Division errors in a compound assignment identify the
+            // lookahead after the RHS, not the start of the divisor.
+            _ if precedence == 2 => {
+                self.binary(&op[..op.len() - 1], left.number, rhs, self.input.at)?
             }
+            _ => self.binary(op, left.number, rhs, rhs_start)?,
         };
         self.value = Some(Value::plain(n));
         if precedence == 2 {

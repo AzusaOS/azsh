@@ -277,8 +277,8 @@ recursion error, and a broken old value does not matter).
 
 `v OP= e` reads `v` first, then evaluates `e`, then computes
 `old OP value` and stores it: `x=1; x += x = 4` → 5;
-`x=5; x += x++` → 10. Division by zero (`x/=0`, `x%=0`) is reported
-like for `/` and `%`; the variable keeps its value.
+`x=5; x += x++` → 10. Division by zero (`x/=0`, `x%=0`) reports an
+error and leaves the variable unchanged. See 7.2 for the error token.
 
 The stored value is the decimal text of the result. It goes through the
 normal shell assignment: the variable's attributes apply (`declare -l`/
@@ -456,7 +456,8 @@ is "0 ")`.
 | `` missing `)' `` | `(` without its `)` | current token |
 | `attempted assignment to non-variable` | assignment operator after something that is not a variable | the assignment operator onward |
 | `++: assignment requires lvalue` / `--: ...` | postfix operator after a non-variable reached by rule 1 of 3.5 (`++x++`) | the operator onward |
-| `division by 0` | `/`, `%`, `/=`, `%=` with a zero divisor | from the start of the right operand: `1/0 + 5` → `0 + 5`, `8 % (0)` → `(0)`, `1 / x + 2` → `x + 2` |
+| `division by 0` | `/`, `%` with a zero divisor | from the start of the right operand: `1/0 + 5` → `0 + 5`, `8 % (0)` → `(0)`, `1 / x + 2` → `x + 2` |
+| `division by 0` | `/=`, `%=` with a zero divisor | current token after the right operand, e.g. `x /= (0)` → `)`, `x %= 0, 5` → `, 5` |
 | `exponent less than 0` | negative right operand of `**` | current token after the exponent: `2**-1` → `1`, `2 ** -1 * 3` → `* 3`, `2**(-1)` → `)` |
 | `expression recursion level exceeded` | section 6.2 | from the identifier onward |
 | `bad array subscript` | `[` without `]` | from the identifier onward |
