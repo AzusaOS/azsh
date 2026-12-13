@@ -122,6 +122,10 @@ struct PendingHereDoc {
     body: Rc<RefCell<HereDocBody>>,
 }
 
+/// The syntax error of more than 16 here-documents on one line, which
+/// ends the shell.
+pub const HEREDOC_MAX_MSG: &str = "maximum here-document count exceeded";
+
 /// The parser, over one input buffer.
 pub struct Parser<'a> {
     src: &'a [u8],
@@ -299,6 +303,11 @@ impl<'a> Parser<'a> {
             format!("unexpected EOF while looking for {what}")
         } else {
             if !self.src.ends_with(b"\n") {
+                line += 1;
+            }
+            // A line continuation at the very end counts one more.
+            let body = self.src.strip_suffix(b"\n").unwrap_or(self.src);
+            if body.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
                 line += 1;
             }
             match self.open.last() {
@@ -1988,6 +1997,10 @@ impl<'a> Parser<'a> {
             let quoted = word.iter().any(|p| !matches!(p, WordPart::Lit(_)));
             let mut delim = Vec::new();
             flatten_literal(&word, &mut delim);
+            // As bash (HEREDOC_MAX): an error that ends the shell.
+            if self.pending.len() >= 16 {
+                return self.err(HEREDOC_MAX_MSG);
+            }
             let body = Rc::new(RefCell::new(HereDocBody::default()));
             self.pending.push(PendingHereDoc {
                 delim,

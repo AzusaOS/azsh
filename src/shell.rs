@@ -581,6 +581,9 @@ impl Shell {
                 }
                 Err(e) => {
                     self.syntax_error_in(&e, &parser);
+                    if e.msg == crate::parser::HEREDOC_MAX_MSG {
+                        return Err(Flow::Exit(if kind == TextKind::Nested { 1 } else { 2 }));
+                    }
                     self.status = if e.discard_line { 1 } else { 2 };
                     // One in a command substitution ends a non-interactive
                     // shell, as in bash (with its statuses).
@@ -801,7 +804,7 @@ impl Shell {
                         self.syntax_error_in(&e, &parser);
                         let status = if e.discard_line { 1 } else { 2 };
                         self.status = status;
-                        if !self.opts.interactive {
+                        if !self.opts.interactive || e.msg == crate::parser::HEREDOC_MAX_MSG {
                             return self.finish(status);
                         }
                         break buf.len();
