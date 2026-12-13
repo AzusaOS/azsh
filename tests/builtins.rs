@@ -495,6 +495,23 @@ builtin
 }
 
 #[test]
+fn unset_path_clears_the_hash_and_does_not_restore_apkg() {
+    check(
+        r#"hash -p /bin/sh sh
+unset PATH
+command -v sh || echo missing
+printf '#!/bin/sh\necho local\n' > local-command
+/bin/chmod +x local-command
+local-command
+hash -r
+hash local-command && echo found
+compgen -c local-comm"#,
+        "missing\nlocal\nfound\nlocal-command\n",
+        0,
+    );
+}
+
+#[test]
 fn hash_forms() {
     check(
         r#"hash -t cat 2>/dev/null; echo $?; hash cat; hash -t cat; hash -l; hash -p /bin/foo bar; hash -t bar; hash -d bar; hash -t bar 2>/dev/null; echo $?; hash; hash -r; hash"#,

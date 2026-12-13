@@ -636,7 +636,7 @@ pub fn which(argv: &[Vec<u8>]) -> i32 {
         return 1;
     };
     let all = flags.contains(&b'a');
-    let path = getenv(b"PATH").unwrap_or_else(|| super::DEFAULT_SEARCH.to_vec());
+    let path = getenv(b"PATH").unwrap_or_else(|| super::default_search().to_vec());
     let mut status = 0;
     let mut out = Vec::new();
     for name in &ops {

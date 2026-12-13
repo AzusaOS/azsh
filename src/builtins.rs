@@ -1116,11 +1116,7 @@ fn classify_all(
         }
         return found;
     }
-    let p = sh
-        .vars
-        .get(b"PATH")
-        .unwrap_or(crate::path::DEFAULT_PATH)
-        .to_vec();
+    let p = sh.vars.get(b"PATH").unwrap_or_default().to_vec();
     if all {
         // Every match in PATH, not only the first.
         for dir in p.split(|&b| b == b':') {
@@ -1253,11 +1249,7 @@ fn type_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 /// Whether `name` (no `/`) is an executable file in `$PATH`: what a
 /// restricted shell asks of the commands `hash -p` and `BASH_CMDS` name.
 pub(crate) fn restricted_findable(sh: &mut Shell, name: &[u8]) -> bool {
-    let p = sh
-        .vars
-        .get(b"PATH")
-        .unwrap_or(crate::path::DEFAULT_PATH)
-        .to_vec();
+    let p = sh.vars.get(b"PATH").unwrap_or_default().to_vec();
     sh.resolver.search(name, &p).is_some()
 }
 
@@ -1437,11 +1429,7 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         if name.contains(&b'/') || special(name).is_some() || regular(name).is_some() {
             continue;
         }
-        let p = sh
-            .vars
-            .get(b"PATH")
-            .unwrap_or(crate::path::DEFAULT_PATH)
-            .to_vec();
+        let p = sh.vars.get(b"PATH").unwrap_or_default().to_vec();
         if sh.resolver.find(name, &p).is_none() {
             sh.error(format!("hash: {}: not found", lossy(name)));
             status = 1;

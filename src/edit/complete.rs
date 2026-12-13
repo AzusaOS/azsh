@@ -1112,11 +1112,7 @@ fn commands_from(sh: &mut Shell, word: &[u8], apkg: ApkgLister) -> Vec<Vec<u8>> 
     funcs.sort();
     out.extend(funcs);
     out.extend(words(crate::builtins::NAMES));
-    let path = sh
-        .vars
-        .get(b"PATH")
-        .unwrap_or(crate::path::DEFAULT_PATH)
-        .to_vec();
+    let path = sh.vars.get(b"PATH").unwrap_or_default().to_vec();
     for dir in path.split(|&b| b == b':') {
         if let Some(sub) = dir.strip_prefix(b"@/") {
             out.extend(apkg(sh, sub, word));

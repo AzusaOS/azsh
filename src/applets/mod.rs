@@ -168,13 +168,20 @@ fn getenv(name: &[u8]) -> Option<Vec<u8>> {
 
 /// Only an absent PATH gets a default. An explicit PATH can include
 /// apkg entries, or intentionally omit them (including --system-path).
-const DEFAULT_SEARCH: &[u8] = b"@/bin:@/sbin:/bin:/usr/bin";
+fn default_search() -> &'static [u8] {
+    if crate::apkg::system_available() {
+        b"@/bin:@/sbin:/bin:/usr/bin"
+    } else {
+        b"/bin:/usr/bin"
+    }
+}
 
 fn which_in(name: &[u8], path: Option<&[u8]>) -> Option<Vec<u8>> {
     if name.contains(&b'/') {
         return oscall::fs::metadata(name).is_ok().then(|| name.to_vec());
     }
-    crate::path::Resolver::new(getenv(b"HOME")).search(name, path.unwrap_or(DEFAULT_SEARCH))
+    crate::path::Resolver::new(getenv(b"HOME"))
+        .search(name, path.unwrap_or_else(|| default_search()))
 }
 
 /// For a command found nowhere: `sh` (and `bash`) are azsh itself.

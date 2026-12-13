@@ -1970,10 +1970,12 @@ impl Shell {
 
     fn resolve_for_exec(&mut self, name: &[u8], assigns: &[NameValue]) -> Option<Vec<u8>> {
         let temporary = assigns.iter().rev().find(|(k, _)| k == b"PATH");
+        // Startup already supplies a default. After an explicit unset,
+        // try the bare name in the current directory as bash does.
         let path = temporary
             .map(|(_, v)| v.as_slice())
             .or_else(|| self.vars.get(b"PATH"))
-            .unwrap_or(path::DEFAULT_PATH);
+            .unwrap_or_default();
         self.resolver
             .lookup(name, path, temporary.is_none() && self.opts.hashall, true)
     }
@@ -1981,11 +1983,7 @@ impl Shell {
     /// Finds command `name` (which has no `/`) in `$PATH`: remembered
     /// unless `set +h`.
     pub fn find_command(&mut self, name: &[u8]) -> Option<Vec<u8>> {
-        let p = self
-            .vars
-            .get(b"PATH")
-            .unwrap_or(path::DEFAULT_PATH)
-            .to_vec();
+        let p = self.vars.get(b"PATH").unwrap_or_default().to_vec();
         if self.opts.hashall {
             self.resolver.find(name, &p)
         } else {

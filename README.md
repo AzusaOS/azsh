@@ -15,6 +15,9 @@ that needs nothing but the Linux kernel.
 On regular Linux systems, azsh searches the inherited `PATH` in order.
 An explicitly empty `PATH` stays empty. If the environment omits `PATH`,
 azsh uses `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`.
+Running `unset PATH` later clears the command cache. It leaves only
+the current directory in the shell's file search. Builtins and fallback
+applets remain available.
 
 ### With apkg
 
