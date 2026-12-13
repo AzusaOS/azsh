@@ -103,8 +103,13 @@ pub fn is_open(fd: i32) -> bool {
 
 /// Closes `fd`, ignoring errors (as a shell does for `N>&-`).
 pub fn close(fd: i32) {
+    let _ = close_checked(fd);
+}
+
+/// Closes `fd`, reporting delayed write errors to callers that need them.
+pub fn close_checked(fd: i32) -> Result<()> {
     // SAFETY: closing a descriptor this shell manages by number.
-    let _ = unsafe { syscall!(CLOSE, fd) };
+    unsafe { syscall!(CLOSE, fd) }.map(drop)
 }
 
 /// Takes the raw descriptor out of an oscall handle.
@@ -116,6 +121,25 @@ pub fn into_raw(handle: OwnedHandle) -> i32 {
 pub fn pipe() -> Result<(i32, i32)> {
     let (r, w) = oscall::io::pipe()?;
     Ok((r.into_raw(), w.into_raw()))
+}
+
+/// A seekable anonymous file for output that may exceed a pipe's capacity.
+/// Keep it clear of standard descriptors and close it on exec.
+pub fn capture_file() -> Result<i32> {
+    const MFD_CLOEXEC: usize = 1;
+    // SAFETY: memfd_create reads only the NUL-terminated name.
+    let fd = unsafe { syscall!(MEMFD_CREATE, c"azsh".as_ptr(), MFD_CLOEXEC) }? as i32;
+    if fd >= SAVE_FD_BASE {
+        return Ok(fd);
+    }
+    let copy = dup_above(fd, SAVE_FD_BASE);
+    close(fd);
+    copy
+}
+
+/// Resets a seekable descriptor to the start of the file.
+pub fn rewind(fd: i32) -> Result<()> {
+    oscall::io::seek(borrow(fd), oscall::io::SeekFrom::Start(0)).map(drop)
 }
 
 /// How a redirection opens its file.
