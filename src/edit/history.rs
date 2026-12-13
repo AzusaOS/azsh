@@ -27,12 +27,6 @@ pub struct History {
     /// The line being run was added to the list (it is the newest
     /// entry): `history -s` and `fc` take its place.
     pub last_added: bool,
-    /// The `HISTSIZE` limit the list was last held to.
-    limit: Option<usize>,
-    /// A history file with times was read while they are written: entries
-    /// read from files are multi-line from then on (readline's
-    /// `history_multiline_entries`).
-    pub multiline_files: bool,
 }
 
 impl Default for History {
@@ -45,8 +39,6 @@ impl Default for History {
             file_lines: 0,
             stifled: false,
             last_added: false,
-            limit: None,
-            multiline_files: false,
         }
     }
 }
@@ -135,19 +127,6 @@ impl History {
 
     /// Adds a line as `filter` says. Returns whether it was added.
     pub fn add(&mut self, line: &[u8], filter: &Filter) -> bool {
-        // A new `HISTSIZE` cuts the list as readline's `stifle_history`
-        // does (numbers then start at how many entries were dropped),
-        // whether this line is kept or not.
-        if filter.size != self.limit {
-            self.limit = filter.size;
-            if let Some(n) = filter.size
-                && self.entries.len() > n
-            {
-                let drop = self.entries.len() - n;
-                self.trim(n);
-                self.base = drop;
-            }
-        }
         if line.iter().all(u8::is_ascii_whitespace) {
             return false;
         }
@@ -238,60 +217,57 @@ impl History {
         self.entries.clear();
         self.times.clear();
         self.saved = 0;
-        self.base = 1;
     }
 
-    /// Adds the entries of a history file's contents, as readline's
-    /// `read_history` does: `#` and digits is the time of the entry that
-    /// follows. Once a file that starts with a time is read with
-    /// `write_stamps` (`HISTTIMEFORMAT` set), entries are multi-line: the
-    /// lines up to the next time go with the entry, blank ones included.
-    /// Returns how many entries it added.
-    pub fn read(&mut self, data: &[u8], write_stamps: bool) -> usize {
-        let is_stamp = |l: &[u8]| l.len() > 1 && l[0] == b'#' && l[1].is_ascii_digit();
-        if is_stamp(data) && write_stamps {
-            self.multiline_files = true;
-        }
-        let multiline = self.multiline_files;
-        let now = crate::tz::now();
-        let mut skip_blanks = !multiline;
-        let mut stamp: Option<i64> = None;
+    /// Adds the entries of a history file's contents: `#` and digits is
+    /// the time of the entry that follows; with `multiline`, the lines
+    /// between two times are one entry (as `lithist` writes them).
+    /// Returns how many entries it had.
+    pub fn read(&mut self, data: &[u8], multiline: bool) -> usize {
         let mut count = 0;
-        let body = data.strip_suffix(b"\n").unwrap_or(data);
-        if body.is_empty() {
-            self.saved = self.entries.len();
-            return 0;
-        }
-        for line in body.split(|&c| c == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if line.is_empty() && skip_blanks {
-                continue;
-            }
-            if is_stamp(line) {
-                stamp = Some(
-                    std::str::from_utf8(&line[1..])
-                        .ok()
-                        .and_then(|s| s.trim().parse().ok())
-                        .unwrap_or(0),
-                );
-                // Blank lines right after a time are skipped.
-                skip_blanks = true;
-                continue;
-            }
-            skip_blanks = !multiline;
-            match (stamp.take(), self.entries.last_mut()) {
-                (None, Some(e)) if multiline => {
-                    e.push(b'\n');
-                    e.extend_from_slice(line);
+        let mut t = 0i64;
+        let now = crate::tz::now();
+        let mut timed = false;
+        let mut cur: Option<Vec<u8>> = None;
+        let mut flush = |h: &mut History, cur: &mut Option<Vec<u8>>, t: &mut i64| {
+            if let Some(mut e) = cur.take() {
+                while e.ends_with(b"\n") {
+                    e.pop();
                 }
-                (t, _) => {
+                if !e.is_empty() {
                     // An entry without a time shows the time it is read,
                     // and is written back without one.
-                    self.push(line.to_vec(), t.filter(|&t| t != 0).unwrap_or(-now));
+                    h.push(e, if *t == 0 { -now } else { *t });
                     count += 1;
                 }
+                *t = 0;
             }
+        };
+        for line in data.split(|&c| c == b'\n') {
+            if line.len() > 1 && line[0] == b'#' && line[1..].iter().all(u8::is_ascii_digit) {
+                flush(self, &mut cur, &mut t);
+                t = std::str::from_utf8(&line[1..])
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                timed = true;
+                continue;
+            }
+            if multiline
+                && timed
+                && let Some(e) = cur.as_mut()
+            {
+                e.push(b'\n');
+                e.extend_from_slice(line);
+                continue;
+            }
+            flush(self, &mut cur, &mut t);
+            if line.is_empty() {
+                continue;
+            }
+            cur = Some(line.to_vec());
         }
+        flush(self, &mut cur, &mut t);
         self.saved = self.entries.len();
         count
     }
@@ -357,109 +333,52 @@ pub fn truncate_lines(data: &[u8], max: usize) -> &[u8] {
 /// blank-separated, quotes kept together, and runs of `;&|<>()` on their
 /// own.
 pub fn split_words(line: &[u8]) -> Vec<Vec<u8>> {
-    split_words_with(line, b'#')
-}
-
-/// [`split_words`], as readline's `history_tokenize`: words end at
-/// blanks and at `;&()|<>`, which make words of their own (`>>`, `2>`,
-/// `>&2`...); quotes, `$(...)`, `<(...)` and `@(...)` are kept whole. A
-/// word starting with `comment` ends the list.
-pub fn split_words_with(line: &[u8], comment: u8) -> Vec<Vec<u8>> {
     let mut words = Vec::new();
+    let mut cur = Vec::new();
     let mut i = 0;
-    loop {
-        while i < line.len() && matches!(line[i], b' ' | b'\t' | b'\n') {
+    let meta = |c: u8| b";&|<>()".contains(&c);
+    while i < line.len() {
+        let c = line[i];
+        if c.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
             i += 1;
-        }
-        if i >= line.len() || line[i] == comment {
-            return words;
-        }
-        let end = token_end(line, i);
-        words.push(line[i..end].to_vec());
-        i = end;
-    }
-}
-
-/// The end of the word of `s` that starts at `i` (readline's
-/// `history_tokenize_word`).
-fn token_end(s: &[u8], mut i: usize) -> usize {
-    let at = |k: usize| s.get(k).copied().unwrap_or(0);
-    let (mut delim, mut nest, mut open) = (0u8, 0u32, 0u8);
-    if b"()\n".contains(&at(i)) {
-        return i + 1;
-    }
-    let mut word = false;
-    if at(i).is_ascii_digit() {
-        let mut j = i;
-        while at(j).is_ascii_digit() {
-            j += 1;
-        }
-        if j >= s.len() {
-            return j;
-        }
-        word = !matches!(at(j), b'<' | b'>');
-        i = j;
-    }
-    if !word && b"<>;&|".contains(&at(i)) && at(i) != 0 {
-        let (c, peek) = (at(i), at(i + 1));
-        if peek == c {
-            if c == b'<' && matches!(at(i + 2), b'-' | b'<') {
+        } else if meta(c) {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            let s = i;
+            while i < line.len() && meta(line[i]) {
                 i += 1;
             }
-            return i + 2;
-        } else if peek == b'&' && matches!(c, b'>' | b'<') {
-            let mut j = i + 2;
-            while at(j).is_ascii_digit() {
-                j += 1;
+            words.push(line[s..i].to_vec());
+        } else if c == b'\\' {
+            cur.push(c);
+            if let Some(&n) = line.get(i + 1) {
+                cur.push(n);
             }
-            if at(j) == b'-' {
-                j += 1;
-            }
-            return j;
-        } else if (peek == b'>' && c == b'&') || (peek == b'|' && c == b'>') {
-            return i + 2;
-        } else if peek == b'(' && matches!(c, b'>' | b'<') {
             i += 2;
-            (open, delim, nest) = (b'(', b')', 1);
+        } else if c == b'\'' || c == b'"' || c == b'`' {
+            let s = i;
+            i += 1;
+            while i < line.len() && line[i] != c {
+                if line[i] == b'\\' && c != b'\'' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(line.len());
+            cur.extend_from_slice(&line[s..i]);
         } else {
-            return i + 1;
+            cur.push(c);
+            i += 1;
         }
     }
-    if delim == 0 && b"\"'`".contains(&at(i)) && at(i) != 0 {
-        delim = at(i);
-        i += 1;
+    if !cur.is_empty() {
+        words.push(cur);
     }
-    while i < s.len() {
-        let c = s[i];
-        if c == b'\\' && at(i + 1) == b'\n' {
-            i += 2;
-            continue;
-        }
-        if c == b'\\' && delim != b'\'' && (delim != b'"' || b"\\`\"$".contains(&at(i + 1))) {
-            i += 2;
-            continue;
-        }
-        if nest > 0 && c == open {
-            nest += 1;
-        } else if nest > 0 && c == delim {
-            nest -= 1;
-            if nest == 0 {
-                delim = 0;
-            }
-        } else if delim != 0 && c == delim {
-            delim = 0;
-        } else if nest == 0 && delim == 0 && b"<>$!@?+*".contains(&c) && at(i + 1) == b'(' {
-            i += 2;
-            (open, delim, nest) = (b'(', b')', 1);
-            continue;
-        } else if delim == 0 && b" \t\n;&()|<>".contains(&c) {
-            break;
-        } else if delim == 0 && b"\"'`".contains(&c) {
-            delim = c;
-        }
-        i += 1;
-    }
-    i.min(s.len())
+    words
 }
 
 /// What history expansion remembers between lines: the last `:s`
@@ -470,27 +389,6 @@ pub struct ExpandState {
     pub subst: Option<(Vec<u8>, Vec<u8>)>,
     /// Last `!?string?` searched for.
     pub search: Vec<u8>,
-    /// The word of the last `!?string?` match (`!%`).
-    pub search_word: Vec<u8>,
-    /// `$histchars`: the expansion, quick substitution and comment
-    /// characters (`!^#` when unset; empty: no expansion).
-    pub histchars: Option<Vec<u8>>,
-    /// POSIX mode: double quotes quote the expansion character.
-    pub posix: bool,
-}
-
-impl ExpandState {
-    /// The expansion, quick substitution and comment characters.
-    pub fn chars(&self) -> (u8, u8, u8) {
-        match &self.histchars {
-            None => (b'!', b'^', b'#'),
-            Some(h) => (
-                h.first().copied().unwrap_or(0),
-                h.get(1).copied().unwrap_or(b'^'),
-                h.get(2).copied().unwrap_or(b'#'),
-            ),
-        }
-    }
 }
 
 /// The result of history expansion of a line.
@@ -527,16 +425,10 @@ impl Exp<'_> {
         let start = self.i - 1;
         let last = || self.hist.last().cloned();
         let not_found = |s: &[u8]| format!("{}: event not found", lossy(s));
-        let bang = self.st.chars().0;
         match self.peek() {
-            // `!$`, `!^`, `!*`, `!:...`: words of the previous command
-            // (before `!!`: with `histchars` `%`, `%%` is `!%`).
-            Some(b'$' | b'^' | b'*' | b':' | b'%') => {
-                last().ok_or_else(|| not_found(&self.line[start..self.i]))
-            }
-            Some(c) if c == bang => {
+            Some(b'!') => {
                 self.i += 1;
-                last().ok_or_else(|| not_found(&[bang, bang]))
+                last().ok_or_else(|| not_found(b"!!"))
             }
             Some(b'#') => {
                 self.i += 1;
@@ -580,32 +472,23 @@ impl Exp<'_> {
                     q = self.st.search.clone();
                 }
                 self.st.search = q.clone();
-                let found = self
-                    .hist
+                self.hist
                     .iter()
                     .rev()
                     .find(|e| contains(e, &q))
                     .cloned()
-                    .ok_or_else(|| not_found(&self.line[start..self.i]))?;
-                // What `%` gives from now on: the word of its last match
-                // (the search goes backward).
-                let comment = self.st.chars().2;
-                self.st.search_word = split_words_with(&found, comment)
-                    .into_iter()
-                    .rev()
-                    .find(|x| contains(x, &q))
-                    .unwrap_or_default();
-                Ok(found)
+                    .ok_or_else(|| not_found(&self.line[start..self.i]))
+            }
+            // `!$`, `!^`, `!*`, `!:...`: words of the previous command.
+            Some(b'$' | b'^' | b'*' | b':' | b'%') => {
+                last().ok_or_else(|| not_found(&self.line[start..self.i]))
             }
             _ => {
-                // The string ends where a word designator or a shell
-                // operator starts (a `-` but the first character).
                 let s = self.i;
-                while self.peek().is_some_and(|c| {
-                    !c.is_ascii_whitespace()
-                        && !b":;&|<>()\"^$*%".contains(&c)
-                        && !(c == b'-' && self.i > s)
-                }) {
+                while self
+                    .peek()
+                    .is_some_and(|c| !c.is_ascii_whitespace() && !b":;&|<>()\"'`".contains(&c))
+                {
                     self.i += 1;
                 }
                 let q = &self.line[s..self.i];
@@ -647,7 +530,7 @@ impl Exp<'_> {
         if colon {
             self.i += 1;
         }
-        let words = split_words_with(ev, self.st.chars().2);
+        let words = split_words(ev);
         let last = words.len().saturating_sub(1);
         let bad = |s: &Self| format!("{}: bad word specifier", lossy(&s.line[save..s.i]));
         let (from, to): (usize, Option<usize>) = match c {
@@ -660,7 +543,13 @@ impl Exp<'_> {
             }
             b'%' => {
                 self.i += 1;
-                return Ok(Some(self.st.search_word.clone()));
+                let w = self.st.search.clone();
+                return Ok(Some(
+                    words
+                        .into_iter()
+                        .find(|x| contains(x, &w))
+                        .unwrap_or_default(),
+                ));
             }
             _ => {
                 let from = match c {
@@ -725,15 +614,8 @@ impl Exp<'_> {
                     .unwrap_or(&x.line[start..end]);
                 format!("{}: substitution failed", lossy(t))
             };
-            let unknown = |m: Option<u8>| {
-                let m = m.filter(|&c| c != b'\n').map(|c| c as char);
-                format!(
-                    "{}: unrecognized history modifier",
-                    m.map(String::from).unwrap_or_default()
-                )
-            };
             let Some(&m) = self.line.get(self.i + 1) else {
-                return Err(unknown(None));
+                break;
             };
             let mut global = false;
             let mut m = m;
@@ -742,7 +624,7 @@ impl Exp<'_> {
                 global = true;
                 m = match self.line.get(self.i + 2) {
                     Some(&x) => x,
-                    None => return Err(unknown(None)),
+                    None => break,
                 };
                 skip = 3;
             }
@@ -823,7 +705,7 @@ impl Exp<'_> {
                     text = replace(&text, &old, &new, global);
                     continue;
                 }
-                m => return Err(unknown(Some(m))),
+                _ => break,
             }
             self.i += skip;
         }
@@ -905,16 +787,15 @@ pub fn expand(
     };
     let mut out = Vec::new();
     let mut changed = false;
-    let (bang, quick, comment) = x.st.chars();
     // `^old^new^`: `!!:s^old^new^`.
-    if line.first() == Some(&quick) {
+    if line.first() == Some(&b'^') {
         let prev = hist
             .last()
             .cloned()
             .ok_or_else(|| "!!: event not found".to_string())?;
         x.i = 1;
-        let old = x.delimited(quick);
-        let new = x.delimited(quick);
+        let old = x.delimited(b'^');
+        let new = x.delimited(b'^');
         let old = if old.is_empty() {
             x.st.subst.as_ref().map(|s| s.0.clone()).unwrap_or_default()
         } else {
@@ -931,19 +812,13 @@ pub fn expand(
         changed = true;
     }
     let mut squote = false;
-    // In `$'...'`, a backslash quotes the next character.
-    let mut ansi = false;
     let mut dquote = false;
-    let posix = x.st.posix;
     while x.i < line.len() {
         let c = line[x.i];
         if squote {
             out.push(c);
             x.i += 1;
-            if c == b'\\' && ansi && x.i < line.len() {
-                out.push(line[x.i]);
-                x.i += 1;
-            } else if c == b'\'' {
+            if c == b'\'' {
                 squote = false;
             }
             continue;
@@ -957,31 +832,20 @@ pub fn expand(
                 x.i += 2;
                 continue;
             }
-            b'\'' if !dquote => {
-                squote = true;
-                ansi = x.i > 0 && line[x.i - 1] == b'$';
-            }
+            b'\'' if !dquote => squote = true,
             b'"' => dquote = !dquote,
-            // A comment: the rest of the line as is.
-            c if c == comment
-                && !dquote
-                && (x.i == 0 || b" \t\n;&()|<>".contains(&line[x.i - 1])) =>
-            {
-                out.extend_from_slice(&line[x.i..]);
-                break;
-            }
-            c if c == bang && bang != 0 => {
+            b'!' => {
                 let n = line.get(x.i + 1).copied();
-                let literal = match n {
-                    None => true,
-                    Some(n) => b" \t\n\r=;&|()<>".contains(&n) || (dquote && n == b'"'),
-                } || {
-                    // bash's own checks, on the text expanded so far.
-                    let mut probe = out.clone();
-                    probe.push(bang);
-                    probe.extend(n);
-                    bash_inhibits(&probe, out.len(), bang, posix, &line[x.i + 1..])
-                };
+                // `$!` and `${!name}` are parameters, as bash sees them.
+                let after_dollar =
+                    x.i > 0 && line[x.i - 1] == b'$' || x.i > 1 && &line[x.i - 2..x.i] == b"${";
+                let literal = after_dollar
+                    || match n {
+                        None => true,
+                        Some(b' ' | b'\t' | b'\n' | b'=' | b'(') => true,
+                        Some(b'"') => dquote,
+                        _ => false,
+                    };
                 if !literal {
                     x.i += 1;
                     let sofar = out.clone();
@@ -1009,85 +873,6 @@ pub fn expand(
     } else {
         Expanded::Changed(out)
     })
-}
-
-/// bash's `bash_history_inhibit_expansion`: whether the `bang` at `i`
-/// of `s` (the line expanded so far, then `bang` and the character after
-/// it; `rest`: the line after `bang`) is not an expansion: `[!...]`,
-/// `${!name}`, `$!`, or quoted as the shell parses the line.
-fn bash_inhibits(s: &[u8], i: usize, bang: u8, posix: bool, rest: &[u8]) -> bool {
-    if i > 0 && s[i - 1] == b'[' && rest.contains(&b']') {
-        return true;
-    }
-    if i > 1 && s[i - 1] == b'{' && s[i - 2] == b'$' && rest.contains(&b'}') {
-        return true;
-    }
-    if i > 0 && s[i - 1] == b'$' {
-        return true;
-    }
-    let mut t = skip_to_histexp(s, 0, bang, posix);
-    if t == 0 {
-        return false;
-    }
-    while t < i {
-        t = skip_to_histexp(s, t + 1, bang, posix);
-    }
-    t > i
-}
-
-/// bash's `skip_to_histexp`: the index of the first `bang` of `s` from
-/// `start` that quoting and command substitutions leave live (`s.len()`
-/// when none).
-fn skip_to_histexp(s: &[u8], start: usize, bang: u8, posix: bool) -> usize {
-    let at = |k: usize| s.get(k).copied().unwrap_or(0);
-    let (mut pass_next, mut backq, mut dquote, mut old_dquote) = (false, false, false, false);
-    let mut comsub = 0u32;
-    let mut i = start;
-    while i < s.len() {
-        let c = s[i];
-        if pass_next {
-            pass_next = false;
-        } else if c == b'\\' {
-            pass_next = true;
-        } else if backq && c == b'`' {
-            backq = false;
-            dquote = old_dquote;
-        } else if c == b'`' {
-            backq = true;
-            old_dquote = dquote;
-            dquote = false;
-        } else if dquote && c == bang && at(i + 1) == b'"' {
-        } else if c == bang {
-            return i;
-        } else if dquote && c == b'\'' {
-        } else if c == b'\'' {
-            i += 1;
-            while i < s.len() && s[i] != b'\'' {
-                i += 1;
-            }
-        } else if !posix && c == b'"' {
-            dquote = !dquote;
-        } else if c == b'"' {
-            i += 1;
-            while i < s.len() && s[i] != b'"' {
-                if s[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-        } else if matches!(c, b'$' | b'<' | b'>') && at(i + 1) == b'(' && at(i + 2) != b'(' {
-            i += 2;
-            comsub += 1;
-            old_dquote = dquote;
-            dquote = false;
-            continue;
-        } else if comsub > 0 && c == b')' {
-            comsub -= 1;
-            dquote = old_dquote;
-        }
-        i += 1;
-    }
-    s.len()
 }
 
 /// Joins the lines of a multi-line command into one history entry, as
@@ -1155,39 +940,9 @@ pub fn join_lines(text: &[u8]) -> Vec<u8> {
         } else {
             out.extend_from_slice(b"; ");
         }
-        // As bash: the line as it is, its indentation too.
-        out.extend_from_slice(line);
+        out.extend_from_slice(line.trim_ascii_start());
     }
     out
-}
-
-/// Follows the lines of a command as they are read, to tell the lines
-/// of here-document bodies (which `!` expansion leaves alone).
-#[derive(Default)]
-pub struct HeredocLines {
-    quote: Option<u8>,
-    heredocs: std::collections::VecDeque<(Vec<u8>, bool)>,
-}
-
-impl HeredocLines {
-    /// Takes the next line; whether it is in a here-document body.
-    pub fn body_line(&mut self, line: &[u8]) -> bool {
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        if let Some((delim, tabs)) = self.heredocs.front() {
-            let l = if *tabs {
-                let n = line.iter().take_while(|&&c| c == b'\t').count();
-                &line[n..]
-            } else {
-                line
-            };
-            if l == delim.as_slice() {
-                self.heredocs.pop_front();
-            }
-            return true;
-        }
-        scan_line(line, &mut self.quote, &mut self.heredocs);
-        false
-    }
 }
 
 /// Follows the quotes of `line` (starting in `quote`), and notes the

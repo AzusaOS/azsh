@@ -496,29 +496,10 @@ impl Shell {
     /// Runs all of `src`, one complete command at a time; `kind` says
     /// what its errors end.
     pub fn run_text(&mut self, src: &[u8], kind: TextKind, first_line: usize) -> Exec {
-        self.run_text_as(src, kind, first_line, kind == TextKind::Script)
-    }
-
-    /// [`Shell::run_text`]; `by_lines`: a script read a line at a time
-    /// once history or `!` expansion is on (`set -o history`, `set -H`),
-    /// as bash reads it then.
-    fn run_text_as(
-        &mut self,
-        src: &[u8],
-        kind: TextKind,
-        first_line: usize,
-        by_lines: bool,
-    ) -> Exec {
         let mut parser = Reader::new(src)
             .starting_at_line(first_line)
             .final_input(true);
         loop {
-            if by_lines && !self.opts.interactive && (self.edit.history_on || self.edit.hist_expand)
-            {
-                let at = parser.offset().min(src.len());
-                let line = first_line + src[..at].iter().filter(|&&c| c == b'\n').count();
-                return self.run_script_lines(&src[at..], line);
-            }
             parser.posix = self.opts.posix;
             parser.extglob = self.shopt.extglob;
             let r = parser.next_command(self.alias_table());
@@ -595,52 +576,6 @@ impl Shell {
                 }
             }
         }
-    }
-
-    /// Runs the rest of a script a line at a time: each line goes
-    /// through `!` expansion, and each complete command to the history.
-    fn run_script_lines(&mut self, src: &[u8], mut line: usize) -> Exec {
-        let mut buf = Vec::new();
-        let mut buf_line = line;
-        let mut heredocs = crate::edit::history::HeredocLines::default();
-        for raw in src.split_inclusive(|&c| c == b'\n') {
-            if buf.is_empty() {
-                buf_line = line;
-                heredocs = Default::default();
-            }
-            self.specials.lineno = line;
-            let expanded = if heredocs.body_line(raw) {
-                Some(raw.to_vec())
-            } else {
-                crate::edit::expand_line(self, raw, false)
-            };
-            // As bash: a line dropped (a failed expansion, `:p`) is not
-            // counted.
-            if expanded.is_some() {
-                line += 1;
-            }
-            match expanded {
-                Some(l) => buf.extend_from_slice(&l),
-                // A failed expansion drops the command read so far.
-                None => {
-                    buf.clear();
-                    continue;
-                }
-            }
-            if crate::edit::incomplete(&buf) {
-                continue;
-            }
-            let text = std::mem::take(&mut buf);
-            if !text.trim_ascii().is_empty() {
-                crate::edit::record(self, &text);
-            }
-            self.run_text_as(&text, TextKind::Script, buf_line, false)?;
-            self.edit.history.last_added = false;
-        }
-        if !buf.is_empty() {
-            self.run_text_as(&buf, TextKind::Script, buf_line, false)?;
-        }
-        Ok(self.status)
     }
 
     /// The aliases to expand, when they are.

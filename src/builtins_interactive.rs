@@ -136,7 +136,6 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         return Ok(0);
     }
     if flags.contains(&b'p') {
-        crate::edit::sync_histchars(sh);
         let mut st = sh.edit.hist_exp.clone();
         let mut status = 0;
         for arg in rest {
@@ -179,9 +178,7 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             b'r' | b'n' => match std::fs::read(os(&file)) {
                 Ok(data) => {
                     let mut extra = history::History::default();
-                    extra.multiline_files = sh.edit.history.multiline_files;
-                    let n = extra.read(&data, ed::stamps(sh));
-                    sh.edit.history.multiline_files = extra.multiline_files;
+                    let n = extra.read(&data, sh.shopt.lithist);
                     let h = &mut sh.edit.history;
                     // `-n`: only the entries added to the file since this
                     // shell last read or wrote it.
@@ -454,7 +451,7 @@ pub fn fc(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             }
             line = o;
         }
-        return Ok(fc_run(sh, &line, skip_self, true));
+        return Ok(fc_run(sh, &line, skip_self));
     }
     let Some(newest) = newest else {
         if list {
@@ -518,15 +515,14 @@ pub fn fc(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let Some(edited) = ed::edit_in_editor(sh, &body, editor.as_deref()) else {
         return Ok(1);
     };
-    Ok(fc_run(sh, &edited, skip_self, false))
+    Ok(fc_run(sh, &edited, skip_self))
 }
 
 /// Shows and runs `text`, which takes the place of the `fc` command in
-/// the history. `redo` (`fc -s`): shown with a newline, even after one
-/// it ends in (a here-document's), as bash.
-fn fc_run(sh: &mut Shell, text: &[u8], skip_self: bool, redo: bool) -> i32 {
+/// the history.
+fn fc_run(sh: &mut Shell, text: &[u8], skip_self: bool) -> i32 {
     let _ = sys::write_all(2, text);
-    if redo || !text.ends_with(b"\n") {
+    if !text.ends_with(b"\n") {
         let _ = sys::write_all(2, b"\n");
     }
     if skip_self {

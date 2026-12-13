@@ -161,30 +161,8 @@ pub fn start(sh: &mut Shell, read_history: bool) {
     if let Some(f) = hist_file(sh)
         && let Ok(data) = std::fs::read(os(&f))
     {
-        let stamps = stamps(sh);
-        let n = sh.edit.history.read(&data, stamps);
-        sh.edit.history.file_lines = n;
-        if let Some(n) = hist_filter(sh).size {
-            sh.edit.history.trim(n);
-        }
-        sh.edit.history.saved = sh.edit.history.entries.len();
-    }
-}
-
-/// `set -o history` / `set +o history`. Turned on when no command was
-/// added to the list yet (a script's `set -o history`), it reads the
-/// history file, as bash does.
-pub fn set_history(sh: &mut Shell, on: bool) {
-    let was_on = std::mem::replace(&mut sh.edit.history_on, on);
-    let h = &sh.edit.history;
-    if !on || was_on || sh.opts.interactive || h.entries.len() > h.saved {
-        return;
-    }
-    if let Some(f) = hist_file(sh)
-        && let Ok(data) = std::fs::read(os(&f))
-    {
-        let stamps = stamps(sh);
-        let n = sh.edit.history.read(&data, stamps);
+        let multi = sh.shopt.lithist;
+        let n = sh.edit.history.read(&data, multi);
         sh.edit.history.file_lines = n;
         if let Some(n) = hist_filter(sh).size {
             sh.edit.history.trim(n);
@@ -296,12 +274,7 @@ pub fn incomplete(buf: &[u8]) -> bool {
 /// read it), `histverify` gives an expanded line back for editing, and
 /// `histreedit` a line whose expansion failed.
 pub fn expand_line(sh: &mut Shell, line: &[u8], edited: bool) -> Option<Vec<u8>> {
-    sync_histchars(sh);
-    let (bang, quick, _) = sh.edit.hist_exp.chars();
-    // (An empty `histchars` leaves only `^old^new`.)
-    if !sh.edit.hist_expand
-        || !((bang != 0 && line.contains(&bang)) || line.first() == Some(&quick))
-    {
+    if !sh.edit.hist_expand || !(line.contains(&b'!') || line.starts_with(b"^")) {
         return Some(line.to_vec());
     }
     let entries = std::mem::take(&mut sh.edit.history.entries);
@@ -340,13 +313,6 @@ pub fn expand_line(sh: &mut Shell, line: &[u8], edited: bool) -> Option<Vec<u8>>
     }
 }
 
-/// Takes `$histchars` for history expansion.
-pub fn sync_histchars(sh: &mut Shell) {
-    let v = sh.vars.get(b"histchars").map(<[u8]>::to_vec);
-    sh.edit.hist_exp.histchars = v;
-    sh.edit.hist_exp.posix = sh.opts.posix;
-}
-
 /// Reads one line of an interactive shell into `buf` (which holds the
 /// lines of the command so far): shows the prompt, edits the line when
 /// input is a terminal, expands history, and records complete commands.
@@ -364,33 +330,16 @@ pub fn read_input(sh: &mut Shell, fd: i32, buf: &mut Vec<u8>) -> Read {
         line = p.drain(..n).collect();
         edited = true;
         Read::Line
-    } else if sh.edit.editing && (sys::isatty(fd) || sh.opts.interactive) {
-        // As bash: an interactive shell edits its lines even when they
-        // do not come from a terminal (`bash -i <file`).
+    } else if sh.edit.editing && sys::isatty(fd) {
         let which: &[u8] = if buf.is_empty() { b"PS1" } else { b"PS2" };
         let prompt = sh.prompt(which);
-        let raw = terminal::RawMode::enter(fd).ok();
-        if raw.is_some() || !sys::isatty(fd) {
-            edited = true;
-            let initial = std::mem::take(&mut sh.edit.reedit);
-            let tty = raw.is_some();
-            let r = edit_line(sh, fd, &prompt, &mut line, raw, &initial);
-            if !tty {
-                // What readline shows of it on a pipe.
-                let mut shown: Vec<u8> = prompt
-                    .iter()
-                    .copied()
-                    .filter(|&c| c != 1 && c != 2)
-                    .collect();
-                shown.extend_from_slice(&line);
-                if r == Read::Line && !line.ends_with(b"\n") {
-                    shown.push(b'\n');
-                }
-                let _ = sys::write_all(2, &shown);
+        match terminal::RawMode::enter(fd) {
+            Ok(raw) => {
+                edited = true;
+                let initial = std::mem::take(&mut sh.edit.reedit);
+                edit_line(sh, fd, &prompt, &mut line, Some(raw), &initial)
             }
-            r
-        } else {
-            plain(fd, &prompt, &mut line)
+            Err(_) => plain(fd, &prompt, &mut line),
         }
     } else {
         let which: &[u8] = if buf.is_empty() { b"PS1" } else { b"PS2" };
@@ -671,18 +620,13 @@ fn edit_line(
     {
         let hist = &sh.edit.history.entries;
         let ed = &mut sh.edit.editor;
-        let base = sh.edit.history.base;
-        ed.operate_next = ed.operate_next.and_then(|n| n.checked_sub(base));
         ed.reset(hist);
         if !initial.is_empty() {
             ed.preload(initial);
         }
     }
-    // Input that is not a terminal: no drawing as keys come (the line
-    // is shown once read, by `read_input`).
-    let tty = sys::isatty(fd);
     let mut scr = Screen {
-        fd_out: if tty { 2 } else { -1 },
+        fd_out: 2,
         width: terminal::columns(sh.vars.get(b"COLUMNS")),
         row: 0,
         end: 0,
@@ -696,8 +640,7 @@ fn edit_line(
     }
     // Bracketed paste, as readline: on while the line is read, when the
     // terminal is known.
-    let paste = tty
-        && sh.edit.editor.vars.on("enable-bracketed-paste")
+    let paste = sh.edit.editor.vars.on("enable-bracketed-paste")
         && !matches!(sh.vars.get(b"TERM"), None | Some(b"" | b"dumb"));
     if paste {
         let _ = sys::write_all(2, b"\x1b[?2004h");
@@ -1013,12 +956,6 @@ fn edit_line(
     }
     paste_off(result == Read::Eof && sh.edit.editor.buf.is_empty());
     sh.opts.vi = sh.edit.editor.vi_mode;
-    // `operate-and-get-next`: the entry's number, which stays when the
-    // line accepted pushes the oldest entry out.
-    let base = sh.edit.history.base;
-    if let Some(i) = sh.edit.editor.operate_next.as_mut() {
-        *i += base;
-    }
     drop(raw);
     result
 }
@@ -1090,7 +1027,6 @@ fn run_bound_command(sh: &mut Shell) {
 /// The line, history expanded: `Ok(None)` when nothing changed.
 fn history_expanded(sh: &mut Shell) -> Result<Option<Vec<u8>>, ()> {
     let buf = sh.edit.editor.buf.clone();
-    sync_histchars(sh);
     let entries = std::mem::take(&mut sh.edit.history.entries);
     let mut st = sh.edit.hist_exp.clone();
     let r = history::expand(&buf, &entries, sh.edit.history.base, &mut st);
