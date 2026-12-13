@@ -28,7 +28,6 @@ set -o posix
 7
 set +o posix
 a=/h
-/h:/h
 abc a&c a\bc a\bc a\&c a&c
 a\bc a\\&c a&c a\c a&c a\bc
 a&c a\\&c
@@ -36,7 +35,7 @@ a&c a\\&c
 Z []
 h
 h
-bashsuite.sh: line 96: $(($# - 2)): substring expression < 0
+bashsuite.sh: line 92: $(($# - 2)): substring expression < 0
 [declare -rl VAR1] [declare -rl VAR1] [rl] [rl]
 [declare -arl VAR3] [declare -arl VAR3] [arl] [arl]
 [declare -i I] [i] [] []
@@ -46,30 +45,30 @@ bashsuite.sh: line 96: $(($# - 2)): substring expression < 0
 <set><--><'ab'><'cd><ef'><''><'gh'>
 <'ab'><'cd ef'><''><'gh'><><><><>
 <s='str'><s='str'>
-bashsuite.sh: line 119: $1: unbound variable
-bashsuite.sh: line 120: 1: unbound variable
+bashsuite.sh: line 115: $1: unbound variable
+bashsuite.sh: line 116: 1: unbound variable
 a a
-bashsuite.sh: line 122: !bar: unbound variable
-bashsuite.sh: line 126: g*: No such file or directory
+bashsuite.sh: line 118: !bar: unbound variable
+bashsuite.sh: line 122: g*: No such file or directory
 status 1
 hi
-4 2 3 
-bashsuite.sh: line 143: foo: maximum function nesting level exceeded (20)
+3 2 2 
+bashsuite.sh: line 139: foo: maximum function nesting level exceeded (20)
 status 1 f=20
 0.net
 [unset]
 Hello world! "x"
 5 $'x\001y\177z'
-bashsuite.sh: line 162: ((: 1 / 0 : division by 0 (error token is "0 ")
-bashsuite.sh: line 163: ((: x = 1/0  : division by 0 (error token is "0  ")
-bashsuite.sh: line 167: `f\1': not a valid identifier
+bashsuite.sh: line 158: ((: 1 / 0 : division by 0 (error token is "0 ")
+bashsuite.sh: line 159: ((: x = 1/0  : division by 0 (error token is "0  ")
+bashsuite.sh: line 163: `f\1': not a valid identifier
 status 1
-bashsuite.sh: line 169: `$1': not a valid identifier
+bashsuite.sh: line 165: `$1': not a valid identifier
 status 1
-bashsuite.sh: line 172: `a-b': not a valid identifier
+bashsuite.sh: line 168: `a-b': not a valid identifier
 status 2
-bashsuite.sh: line 177: type: morealias: not found
-bashsuite.sh: line 179: command: morealias: not found
+bashsuite.sh: line 173: type: morealias: not found
+bashsuite.sh: line 175: command: morealias: not found
 func is a function
 func () 
 { 
@@ -88,8 +87,8 @@ braceexpand:hashall:interactive-comments
 checkwinsize:cmdhist:complete_fullquote:extquote:force_fignore:globasciiranges:globskipdots:hostcomplete:interactive_comments:patsub_replacement:progcomp:promptvars:sourcepath
 hashall:interactive-comments:noglob
 checkwinsize:cmdhist:complete_fullquote:extquote:force_fignore:globasciiranges:globskipdots:hostcomplete:interactive_comments:nullglob:patsub_replacement:progcomp:promptvars:sourcepath
-bashsuite.sh: line 200: SHELLOPTS: readonly variable
-bashsuite.sh: line 201: unset: BASHOPTS: cannot unset: readonly variable
+bashsuite.sh: line 196: SHELLOPTS: readonly variable
+bashsuite.sh: line 197: unset: BASHOPTS: cannot unset: readonly variable
 declare -r SHELLOPTS="braceexpand:hashall:interactive-comments"
 posparams pp ok 27
 two - OK

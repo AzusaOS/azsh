@@ -56,22 +56,18 @@ echo "$s"
 BASH_ARGV0=hello
 echo "$0 $BASH_ARGV0"
 
-# appendop.tests: POSIXLY_CORRECT turns on posix mode; a temporary `+=`
-# on an integer variable adds.
+# appendop.tests: in posix mode, a temporary `+=` on an integer variable
+# adds.
 (
-	POSIXLY_CORRECT=1
+	set -o posix
 	shopt -po posix
 	typeset -i x=2
 	x+=5 eval 'echo "$x"'
 	echo "$x"
-	unset POSIXLY_CORRECT
+	set +o posix
 	shopt -po posix
 	echo a=~
 )
-
-# tilde3.sub: x=~:~ expands both.
-foo=~:~
-echo "$foo"
 
 # new-exp16.sub: `&` in a replacement is the match (patsub_replacement);
 # `\&` from an unquoted expansion is a literal `&`.

@@ -3,5 +3,4 @@ core_alias4.sh: line 3: `\$': invalid alias name
 0
 a2: 
 x
-foo=v
 [exit 0]

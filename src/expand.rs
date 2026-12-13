@@ -1124,10 +1124,7 @@ impl Shell {
                 let mut out = Vec::new();
                 let _ = sys::read_to_end(r, &mut out);
                 sys::close(r);
-                self.subst_status = self.wait_pid(pid);
-                if !self.opts.posix {
-                    self.status = self.subst_status;
-                }
+                self.status = self.wait_pid(pid);
                 self.substs_run += 1;
                 while out.last() == Some(&b'\n') {
                     out.pop();
@@ -1448,10 +1445,23 @@ fn assignment_tildes(w: &Word) -> Option<Word> {
     if !is_name(name) || !(rest.starts_with(b"~") || rest.windows(2).any(|p| p == b":~")) {
         return None;
     }
-    let mut tail = vec![WordPart::Lit(rest.to_vec())];
+    // `=` reads as a `:`, so that the first tilde is found the same way.
+    let mut lit = vec![b':'];
+    lit.extend_from_slice(rest);
+    let mut tail = vec![WordPart::Lit(lit)];
     tail.extend_from_slice(&w[1..]);
+    let mut tail = crate::parser::colon_tildes(tail);
+    match tail.first_mut() {
+        Some(WordPart::Lit(l)) => {
+            l.remove(0);
+        }
+        _ => return None,
+    }
     let mut out = vec![WordPart::Lit(first[..=eq].to_vec())];
-    out.extend(crate::parser::colon_tildes(tail));
+    out.extend(
+        tail.into_iter()
+            .filter(|p| !matches!(p, WordPart::Lit(l) if l.is_empty())),
+    );
     Some(out)
 }
 

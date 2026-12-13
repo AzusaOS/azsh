@@ -12,8 +12,6 @@ done
 unset IFS
 # ${x?} without a colon: "parameter not set".
 (echo ${x?})
-# POSIX mode: ${!?} is $! with ?.
-(set -o posix; eval 'echo ${!?}')
 # $'...' in a pattern in a here-document is expanded; in double quotes
 # ${$'x1'} is ${x1}; a bad ${...} shows $'t' as 't'.
 x=OK$'a\t\'\tb'

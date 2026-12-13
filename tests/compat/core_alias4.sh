@@ -16,10 +16,3 @@ alias c='< '
 alias x=xtra
 foo c file e x
 unalias -a
-# POSIX mode: a reserved word is never an alias.
-set -o posix
-alias al=" "
-alias for=echo
-al for foo in v
-do echo foo=$foo
-done

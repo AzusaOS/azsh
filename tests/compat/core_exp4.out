@@ -108,12 +108,11 @@ argv[1] = < abc>
 argv[2] = <def ghi>
 argv[3] = <jkl >
 core_exp4.sh: line 14: x: parameter not set
-core_exp4.sh: line 16: !: parameter not set
 7: OK
 8: OKa	'	b
 tOK
 tOK
 not
-core_exp4.sh: line 29: ${'x1'%'t'}: bad substitution
-core_exp4.sh: line 30: ${'x1'}: bad substitution
+core_exp4.sh: line 27: ${'x1'%'t'}: bad substitution
+core_exp4.sh: line 28: ${'x1'}: bad substitution
 [exit 1]

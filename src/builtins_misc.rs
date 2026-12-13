@@ -95,14 +95,9 @@ pub(crate) fn valid_alias_name(n: &[u8]) -> bool {
 pub fn alias(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut args = &a[1..];
     let mut print_all = args.is_empty();
-    // In POSIX mode, without `-p`: the definitions without `alias `.
-    let mut reusable = !sh.opts.posix;
     while let Some(o) = args.first() {
         match o.as_slice() {
-            b"-p" => {
-                print_all = true;
-                reusable = true;
-            }
+            b"-p" => print_all = true,
             b"--" => {
                 args = &args[1..];
                 break;
@@ -121,8 +116,7 @@ pub fn alias(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         let mut list: Vec<_> = sh.misc.aliases.iter().collect();
         list.sort();
         for (k, v) in list {
-            let line = alias_line(k, v);
-            buf.extend_from_slice(if reusable { &line } else { &line[6..] });
+            buf.extend_from_slice(&alias_line(k, v));
         }
     }
     let mut status = 0;
@@ -138,10 +132,7 @@ pub fn alias(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 sh.misc.aliases.insert(name.to_vec(), value.to_vec());
             }
             _ => match sh.misc.aliases.get(arg.as_slice()) {
-                Some(v) => {
-                    let line = alias_line(arg, v);
-                    buf.extend_from_slice(if reusable { &line } else { &line[6..] });
-                }
+                Some(v) => buf.extend_from_slice(&alias_line(arg, v)),
                 None => {
                     sh.error(format!("alias: {}: not found", lossy(arg)));
                     status = 1;

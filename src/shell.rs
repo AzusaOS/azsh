@@ -232,9 +232,6 @@ pub struct Shell {
     /// Command substitutions run so far: an assignment-only command's
     /// status is that of the last one it ran, if any.
     pub(crate) substs_run: u64,
-    /// The status of the last command substitution (in POSIX mode, it
-    /// does not set `$?` itself).
-    pub(crate) subst_status: i32,
     /// `eval`, `.` and command or process substitutions this command
     /// runs in: `set -x` repeats the first character of `PS4` as many
     /// more times.
@@ -318,7 +315,6 @@ impl Shell {
             edit: crate::edit::EditState::default(),
             specials: Default::default(),
             substs_run: 0,
-            subst_status: 0,
             trace_level: 0,
             misc: Default::default(),
             debug_done: false,
@@ -473,7 +469,6 @@ impl Shell {
             .starting_at_line(first_line)
             .final_input(true);
         loop {
-            parser.posix = self.opts.posix;
             let r = parser.next_command(self.alias_table());
             self.parse_warnings(&mut parser);
             match r {
@@ -646,7 +641,6 @@ impl Shell {
             let mut need_more = false;
             let consumed = loop {
                 let start = parser.offset();
-                parser.posix = self.opts.posix;
                 let r = parser.next_command(self.alias_table());
                 self.parse_warnings(&mut parser);
                 match r {
@@ -1244,7 +1238,6 @@ impl Shell {
             Command::Simple(s) => self.run_simple(s, false).or_else(flow_status),
             Command::FuncDef(name, body, line, end) => {
                 if self.opts.posix && builtins::special(name).is_some() {
-                    self.set_lineno(*end);
                     self.error(format!("`{}': is a special builtin", lossy(name)));
                     if !self.specials.interactive_shell {
                         return Err(Flow::Exit(2));
@@ -2129,8 +2122,6 @@ impl Shell {
         }
         let status = if self.substs_run == substs {
             0
-        } else if self.opts.posix {
-            self.subst_status
         } else {
             self.status
         };

@@ -144,13 +144,10 @@ pub struct Parser<'a> {
     /// Warnings to show (here-documents ended by the end of the input),
     /// with their line numbers.
     warnings: Vec<(usize, String)>,
-    /// POSIX mode: `time -p` is a command when the next word starts with
-    /// `-`; single quotes in `"${x-'w'}"` are just text.
-    posix: bool,
     /// Reading a `${...}` that is in double quotes.
     in_dq_param: bool,
-    /// Reading the word of `${x-word}` (`-`, `=`, `?`, `+`) in double
-    /// quotes: single quotes are text there.
+    /// Reading the word of `${x-word}` (`-`, `=`, `+`) in double
+    /// quotes.
     dq_default: bool,
     /// Reading a `"..."` inside the word of a `"${x-word}"`: there a
     /// backslash quotes any character, as outside double quotes.
@@ -158,9 +155,6 @@ pub struct Parser<'a> {
     /// `$(...)` being read: a here-document line that starts with the
     /// delimiter and has a `)` after it ends the here-document there.
     comsub: usize,
-    /// The next [`parse_word`](Parser::parse_word) reads the inside of
-    /// a single-quoted span of `"${x-'w'}"`, up to the end of the input.
-    sq_span: bool,
     /// Reading an unquoted here-document body (outside any `$(...)`):
     /// `$'...'` in a `${...}` there is text.
     heredoc: bool,
@@ -203,12 +197,10 @@ impl<'a> Parser<'a> {
             open: Vec::new(),
             final_input: false,
             warnings: Vec::new(),
-            posix: false,
             in_dq_param: false,
             dq_default: false,
             dq_unescape: false,
             comsub: 0,
-            sq_span: false,
             heredoc: false,
         }
     }
@@ -704,17 +696,7 @@ impl<'a> Parser<'a> {
             negate = !negate;
             self.skip_blanks();
         }
-        // In POSIX mode, `time -x` is the command `time`.
-        let dash_next = || {
-            let rest = &self.src[self.pos + 4..];
-            let blanks = rest
-                .iter()
-                .take_while(|&&b| b == b' ' || b == b'\t')
-                .count();
-            rest.get(blanks) == Some(&b'-')
-        };
-        if self.peek_reserved() == Some(b"time") && !(self.posix && dash_next()) {
-            self.pos += 4;
+        if self.eat_reserved(b"time") {
             let mut posix = false;
             loop {
                 self.skip_blanks();
@@ -799,10 +781,6 @@ impl<'a> Parser<'a> {
         let Some(value) = map.get(word) else {
             return Ok(());
         };
-        // POSIX mode: a reserved word is never an alias.
-        if self.posix && is_reserved(word) {
-            return Ok(());
-        }
         let p = self.pos;
         if self
             .spans
@@ -1673,11 +1651,10 @@ impl<'a> Parser<'a> {
         let mut word = vec![WordPart::Lit(rest[..open].to_vec())];
         self.pos += open;
         let mut first = true;
-        let line = self.line();
         loop {
             self.skip_linebreaks()?;
             match self.peek() {
-                None => return self.eof_err_at("matching `)'", line),
+                None => return self.eof_err("matching `)'"),
                 Some(b')') => {
                     self.pos += 1;
                     word.push(WordPart::Lit(b")".to_vec()));
@@ -1704,11 +1681,10 @@ impl<'a> Parser<'a> {
     /// The elements of `name=(...)`, after the `(`; consumes the `)`.
     fn parse_array_items(&mut self) -> R<Vec<ArrayItem>> {
         let mut items = Vec::new();
-        let line = self.line();
         loop {
             self.skip_linebreaks()?;
             match self.peek() {
-                None => return self.eof_err_at("matching `)'", line),
+                None => return self.eof_err("matching `)'"),
                 Some(b')') => {
                     self.pos += 1;
                     return Ok(items);
@@ -1898,9 +1874,6 @@ impl<'a> Parser<'a> {
         let regex = std::mem::take(&mut self.regex);
         // The word of `"${x-word}"` follows double-quote rules.
         let dq_word = mode == Mode::Brace && self.dq_default;
-        // In `"${x-'w'}"`, a single-quoted span: text, in which `}`
-        // does not end the word.
-        let in_sq = std::mem::take(&mut self.sq_span);
 
         fn flush(parts: &mut Word, lit: &mut Vec<u8>, quoted: bool) {
             if !lit.is_empty() {
@@ -1943,9 +1916,6 @@ impl<'a> Parser<'a> {
         let start_line = self.line();
         loop {
             let Some(b) = self.peek() else {
-                if in_sq {
-                    break;
-                }
                 let what = match mode {
                     Mode::DQuote => "matching `\"'",
                     Mode::Brace | Mode::BraceSlash => "matching `}'",
@@ -1986,7 +1956,7 @@ impl<'a> Parser<'a> {
             match mode {
                 Mode::Normal | Mode::Cond if is_meta(b) => break,
                 Mode::DQuote if b == b'"' => break,
-                Mode::Brace if b == b'}' && !in_sq => break,
+                Mode::Brace if b == b'}' => break,
                 Mode::BraceSlash if b == b'}' || b == b'/' => break,
                 Mode::Index => {
                     if b == b'[' {
@@ -2031,12 +2001,6 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                             lit.push(b'\\');
                         }
-                        // A single-quoted span ends at its `'` whatever
-                        // comes before.
-                        (Mode::Brace, Some(b'\'')) if in_sq => {
-                            self.pos += 1;
-                            lit.push(b'\\');
-                        }
                         (_, Some(c)) => {
                             flush(&mut parts, &mut lit, text_quoted);
                             parts.push(WordPart::Escaped(vec![c]));
@@ -2044,40 +2008,6 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                // In `"${x-'w'}"`, single quotes are text; they still
-                // quote a `}`, except in POSIX mode.
-                b'\'' if mode == Mode::Brace && self.dq_default && self.posix => {
-                    lit.push(b'\'');
-                    self.pos += 1;
-                }
-                // As bash, the span is found first, then read as the
-                // rest of the word (`}` does not end it); if that fails,
-                // it is taken as text.
-                b'\'' if dq_word => {
-                    let rest = &self.src[self.pos + 1..];
-                    let Some(end) = rest.iter().position(|&c| c == b'\'') else {
-                        let line = self.line();
-                        return self.eof_err_at("matching `''", line);
-                    };
-                    let span = &rest[..end];
-                    let mut sub = Parser::new(span).starting_at_line(self.line());
-                    (sub.dq_default, sub.in_dq_param, sub.sq_span) = (true, true, true);
-                    lit.push(b'\'');
-                    match sub.parse_word(Mode::Brace) {
-                        Ok(inner) => {
-                            flush(&mut parts, &mut lit, text_quoted);
-                            parts.extend(inner);
-                        }
-                        Err(e) => {
-                            flush(&mut parts, &mut lit, text_quoted);
-                            parts.push(WordPart::Unparsed(span.to_vec(), e.msg, e.line));
-                        }
-                    }
-                    lit.push(b'\'');
-                    self.pos += end + 2;
-                }
-                // `"` in such a span is removed.
-                b'"' if in_sq => self.pos += 1,
                 b'\''
                     if matches!(
                         mode,
@@ -2389,8 +2319,6 @@ impl<'a> Parser<'a> {
             (Some(b'#' | b'!'), Some(b'}')) => {}
             (Some(b'#'), Some(b':' | b'-' | b'=' | b'+' | b'?' | b'%' | b'/'))
                 if self.peek_at(2) != Some(b'}') => {}
-            // POSIX mode: `${!?}` is `$!` with `?`, not `${!x}` of `$?`.
-            (Some(b'!'), Some(b'?')) if self.posix => {}
             // `${!-word}`: `$!` with a default (`${!-}` is `${!x}` of `$-`).
             (Some(b'!'), Some(b':' | b'-' | b'=' | b'+' | b'?'))
                 if self.peek_at(2) != Some(b'}') => {}
@@ -2414,7 +2342,7 @@ impl<'a> Parser<'a> {
                 let mut src = name;
                 src.extend_from_slice(&self.src[self.pos..]);
                 let mut sub = Parser::new(&src).starting_at_line(self.line());
-                (sub.in_dq_param, sub.heredoc, sub.posix) = (true, self.heredoc, self.posix);
+                (sub.in_dq_param, sub.heredoc) = (true, self.heredoc);
                 let consumed = src.len() - (self.src.len() - self.pos);
                 let r = sub.parse_braced_param();
                 // Map the position back to this input.
@@ -2824,21 +2752,16 @@ pub(crate) fn colon_tildes(word: Word) -> Word {
         let mut lit = Vec::new();
         let mut i = 0;
         while i < text.len() {
-            // A `~` after a `:`, or at the start of the value (`~:...`,
-            // which the word itself did not take as a tilde).
-            let at_start = pi == 0 && i == 0 && text[0] == b'~';
-            if at_start || (text[i] == b':' && text.get(i + 1) == Some(&b'~')) {
-                let start = if at_start { 1 } else { i + 2 };
+            if text[i] == b':' && text.get(i + 1) == Some(&b'~') {
+                let start = i + 2;
                 let end = text[start..]
                     .iter()
                     .position(|&b| b == b'/' || b == b':')
                     .map_or(text.len(), |e| start + e);
                 let user = &text[start..end];
                 if (end < text.len() || last) && is_tilde_user(user) {
-                    if !at_start {
-                        lit.push(b':');
-                        out.push(WordPart::Lit(std::mem::take(&mut lit)));
-                    }
+                    lit.push(b':');
+                    out.push(WordPart::Lit(std::mem::take(&mut lit)));
                     out.push(WordPart::Tilde(user.to_vec()));
                     i = end;
                     continue;
@@ -2876,8 +2799,6 @@ pub struct Reader {
     final_input: bool,
     /// Warnings of the last command read, with their line numbers.
     pub warnings: Vec<(usize, String)>,
-    /// Parse as in POSIX mode (see [`Parser`]'s differences).
-    pub posix: bool,
 }
 
 impl Reader {
@@ -2894,7 +2815,6 @@ impl Reader {
             line_at: (0, 1),
             final_input: false,
             warnings: Vec::new(),
-            posix: false,
         }
     }
 
@@ -2939,7 +2859,6 @@ impl Reader {
             p.line_cache.set(self.line_at);
             p.pos = self.pos;
             p.final_input = self.final_input;
-            p.posix = self.posix;
             if let Some(map) = aliases.filter(|m| !m.is_empty()) {
                 p.aliases = Some(map);
                 p.spans = self.spans.clone();

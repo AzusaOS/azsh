@@ -1,32 +1,20 @@
-'}'
-'/h'
 a'
 ~ ~
 ab}cd
 }
-'a b' 'a b'
-'\'
 '
 ""\
 '
-'a}b'
 a a b '/h' $y
 }
 \a a \a
-''
-'a'
-'abc'
 \a
-dq_param_word.sh: line 22: x: a
-dq_param_word.sh: line 23: x: \a
-dq_param_word.sh: line 24: x: $y a \ }
-'~' '~/a'
+dq_param_word.sh: line 14: x: a
+dq_param_word.sh: line 15: x: \a
+dq_param_word.sh: line 16: x: $y a \ }
 4
 4
 4
-4
-'x'
-'x y'
-'x' a '/h'  '}'
+a 
 A
 [exit 0]
