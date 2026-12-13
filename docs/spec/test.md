@@ -33,14 +33,18 @@ Contents:
 
 ## 1. Interface in azsh
 
-`src/test.rs` exports four functions. Their signatures stay as they are now:
+`src/test.rs` exports four functions:
 
 ```rust
-pub fn unary_shell(sh: &Shell, op: &[u8], arg: &[u8]) -> Option<bool>;
-pub fn test(sh: &Shell, args: &[Vec<u8>]) -> i32;
-pub fn test_named(sh: &Shell, name: &str, args: &[Vec<u8>]) -> i32;
+pub fn unary_shell(sh: &mut Shell, op: &[u8], arg: &[u8]) -> Result<Option<bool>, Flow>;
+pub fn test(sh: &mut Shell, args: &[Vec<u8>]) -> Exec;
+pub fn test_named(sh: &mut Shell, name: &str, args: &[Vec<u8>]) -> Exec;
 pub fn cond(sh: &mut Shell, toks: &[CondToken]) -> Exec;
 ```
+
+All take the shell mutably and can fail with a `Flow`: `-v NAME[SUB]`
+evaluates SUB, which may assign variables, run command substitutions and
+end the shell on an arithmetic error (§3.8).
 
 - `test` is the `test` builtin, and also the `test` applet
   (`src/applets/sysinfo.rs`). It receives the arguments after the command
@@ -51,12 +55,13 @@ pub fn cond(sh: &mut Shell, toks: &[CondToken]) -> Exec;
   between `[` and `]`. **Note:** bash's `[` still "sees" the `]` in one
   message: `` [: `)' expected, found ] `` (§4). When `name` is `[`, the
   implementation must print `found ]` where `test` would print nothing.
-- `cond` runs `[[ ... ]]`. The parser has already checked the syntax (see
-  §5.8), so `toks` is always well formed. See §5.1 for the token layout.
+- `cond` runs `[[ ... ]]`. The parser (`parse_cond` in `src/parser.rs`)
+  has already checked the syntax (see §5.8), so `toks` is always well
+  formed. See §5.1 for the token layout.
 - `unary_shell` is described in §6.
 
 Return values: 0 is true, 1 is false, and 2 means an error (a message has been
-printed). For `cond`, errors that exit the shell (unbound variables, a fatal
+printed). For all of them, errors that exit the shell (unbound variables, a fatal
 arithmetic error) go through the `Exec` error path, as they do elsewhere in
 the shell.
 
@@ -593,14 +598,24 @@ value. The rules:
   `@` and `*` are then ordinary keys.
 - A negative index before the start of the array prints
   `` NAME: bad array subscript `` and is false (status 1). The command goes
-  on.
+  on. A scalar has no negative indexes: `x=1; [ -v "x[-1]" ]` prints the
+  message too, and so does any negative index of an unset variable or an
+  empty array.
+- In `test` and `[`, SUB is expanded as a word first: quotes are removed
+  (`[ -v 'h["k"]' ]` and `[ -v "h['k']" ]` test the key `k`), and `$x` and
+  `$(...)` are substituted. In `[[ ]]` the operand has already been
+  expanded, and SUB is not expanded again: `[[ -v "a[\$i]" ]]` evaluates
+  the text `$i` and fails with an arithmetic syntax error.
 - An arithmetic error in SUB (`1/0`, `x+`) is fatal like an error in
   `$(( ))`. The message is `` 1/0: division by 0 (error token is "0") ``, and
   a non-interactive shell exits with status 1, even inside `if` or `||`.
 - Positional parameters: `-v 1`, `-v 10`, `-v 01` are true when that
-  parameter exists. `-v 0` is true. Special parameters `@ * # ? - $ !` are
+  parameter exists. Any integer of the form of §3.2 counts: `-v " 1"`,
+  `-v "1 "` and `-v +1` test `$1`, `-v -0` is `-v 0`, and a negative number
+  is false. `-v 0` is true. Special parameters `@ * # ? - $ !` are
   always false. `_` is true once set.
-- A name that is not valid (`""`, `1x`, `a b`, `a[0`, `a[]`) is false.
+- A name that is not valid (`""`, `1x`, `a b`, `a[0`, `a[]`, and `a[0]]`,
+  whose brackets do not pair up) is false, with no message.
 - With a nameref, `-v r` tests the variable it points to.
 - `set -u` does not make `-v` fail.
 
@@ -902,7 +917,7 @@ These were observed:
 | Regex | MESSAGE |
 |---|---|
 | `(` | `Unmatched ( or \(` |
-| `[` (alone) | `Invalid regular expression` |
+| `[`, `a[`, `[^` (the expression ends right after them) | `Invalid regular expression` |
 | `[a`, `[[:alpha:` | `Unmatched [, [^, [:, [., or [=` |
 | `a{1`, `a{` | `Unmatched \{` |
 | `*`, `^*`, `{`, `+a`, `a\|*`, `(*)` | `Invalid preceding regular expression` |
@@ -1083,11 +1098,13 @@ negative index prints `` NAME: bad array subscript `` and is false.
 
 ### 5.8 Syntax errors (parse time)
 
-These are found by the parser, which azsh already has (`parse_cond`). Its
-messages match bash, so there is nothing to do in `src/test.rs`. They are
-listed here for reference. Each one prints a specific line, then
+These are found by the parser (`parse_cond` in `src/parser.rs`), which
+checks the expression token by token as it reads it: the error names the
+first token that does not fit, even if the `]]` is never reached
+(`[[ -n XX & ]` reports the `&`). Each one prints a specific line, then
 `` syntax error near `TOKEN' `` and the offending source line. The status is 2,
-and a non-interactive shell stops.
+and a non-interactive shell stops. `&&` and `||` are named by their first
+character in the `near` line (`` syntax error near `&' ``).
 
 | Specific message | Example |
 |---|---|
@@ -1098,6 +1115,36 @@ and a non-interactive shell stops.
 | `` unexpected token `T', expected `)' `` | `[[ ( x ]]` |
 | `` syntax error in conditional expression: unexpected token `T' `` | `[[ x ) ]]`, `[[ -n x y ]]`, `[[ -f = x ]]` |
 | `` unexpected token `T' in conditional command `` | `[[ && x ]]`, `[[ ( ) ]]` |
+
+Inside a group, an error is followed by a line `` expected `)' `` before the
+`syntax error near` line (`[[ ( x y ]]`, `[[ ( && ]]`; `[[ ( ]]` has no
+specific message, only that one).
+
+`<` and `>` are operator tokens, never operands: `[[ -n < ]]` reports
+`` unexpected argument `<' to conditional unary operator ``.
+
+Newlines: a newline is skipped at the start of an operand or a group, and
+after a complete primary or a `)` (`[[ x &&⏎y ]]` and `[[ -n x⏎]]` work).
+Where an operator or the operand of one must come, a newline (or the end
+of a `-c` string) is the token `newline`, and the `near` line names the
+token before it:
+
+| Input | Output |
+|---|---|
+| `` [[ x⏎]] `` | `` unexpected token `newline', conditional binary operator expected ⏎ syntax error near `x' ⏎ `[[ x' `` |
+| `` [[ -n `` | `` unexpected argument `newline' to conditional unary operator ⏎ syntax error near `-n' ⏎ `[[ -n' `` |
+| `` [[ x = `` | `` unexpected argument `newline' to conditional binary operator ⏎ syntax error near `=' ⏎ `[[ x =' `` |
+
+The end of the input where an operand or a group may start, or after a
+complete primary, gives a message, then the usual end-of-file error
+(under `-c`, on line 2):
+
+| Input (`bash -c`) | Output |
+|---|---|
+| `` [[ x && `` | `` line 2: unexpected token `EOF' in conditional command ⏎ line 2: syntax error: unexpected end of file from `[[' command on line 1 `` |
+| `` [[ ( `` | `` line 2: unexpected token `EOF' in conditional command ⏎ line 1: expected `)' ⏎ line 2: syntax error: unexpected end of file ... `` |
+| `` [[ ( -n xx `` | `` line 1: unexpected token `EOF', expected `)' ⏎ line 2: syntax error: unexpected end of file ... `` |
+| `` [[ ( -n xx ) `` | `` line 1: unexpected EOF while looking for `]]' ⏎ line 2: syntax error: unexpected end of file ... `` |
 
 Only literal, unquoted operators are operators. Operators that come from an
 expansion, or are quoted, are operands, and in operator position they are
@@ -1182,11 +1229,11 @@ With `set -x`, each primary that is evaluated is traced on its own line,
 
 ## 6. Shared helpers
 
-`unary_shell(sh, op, arg) -> Option<bool>` evaluates one unary primary, with
+`unary_shell(sh, op, arg) -> Result<Option<bool>, Flow>` evaluates one unary primary, with
 the shell's view of options and variables. `op` is the operator as bytes
 (`b"-f"`, `b"-o"`, `b"-v"`...) and `arg` its operand, already expanded.
 
-- It returns `Some(result)` for every unary operator of §2.1, and `None`
+- It returns `Ok(Some(result))` for every unary operator of §2.1, and `Ok(None)`
   when `op` is not a unary operator. That lets a caller tell a unary
   operator from a plain word.
 - For `-t`, an operand that is not a valid integer (§3.2) gives
@@ -1195,7 +1242,8 @@ the shell's view of options and variables. `op` is the operator as bytes
   (§3.6).
 - It prints nothing. Note that `-v` with a subscript may print and even exit
   through arithmetic errors (§3.8). Those go through the shell's arithmetic
-  error path, as with `$(( ))`.
+  error path, as with `$(( ))`, and come back as the `Err(Flow)`. It
+  expands a `-v` subscript as `test` does.
 
 Today `unary_shell` has no callers outside `src/test.rs`. `test`/`[` and
 `[[ ]]` share it, since all their unary operators behave the same. Other

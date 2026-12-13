@@ -1,0 +1,136 @@
+--- errors before the ]]
+test_cond_parse.sh: eval: line 3: syntax error in conditional expression: unexpected token `&'
+test_cond_parse.sh: eval: line 3: syntax error near `&'
+test_cond_parse.sh: eval: line 3: `[[ -n XX & ]'
+eval '[[ -n XX & ]' => 2
+test_cond_parse.sh: eval: line 3: syntax error in conditional expression: unexpected token `]'
+test_cond_parse.sh: eval: line 3: syntax error near `]'
+test_cond_parse.sh: eval: line 3: `[[ ( -t X ) ]'
+eval '[[ ( -t X ) ]' => 2
+test_cond_parse.sh: eval: line 3: unexpected token `&', conditional binary operator expected
+test_cond_parse.sh: eval: line 3: syntax error near `&'
+test_cond_parse.sh: eval: line 3: `[[ 4 & ]]'
+eval '[[ 4 & ]]' => 2
+test_cond_parse.sh: eval: line 3: unexpected argument `&' to conditional binary operator
+test_cond_parse.sh: eval: line 3: syntax error near `&'
+test_cond_parse.sh: eval: line 3: `[[ 4 > & ]]'
+eval '[[ 4 > & ]]' => 2
+test_cond_parse.sh: eval: line 3: unexpected token `&' in conditional command
+test_cond_parse.sh: eval: line 3: syntax error near `&'
+test_cond_parse.sh: eval: line 3: `[[ & ]]'
+eval '[[ & ]]' => 2
+test_cond_parse.sh: eval: line 3: unexpected token `7', conditional binary operator expected
+test_cond_parse.sh: eval: line 3: syntax error near `7'
+test_cond_parse.sh: eval: line 3: `[[ -Q 7 ]]'
+eval '[[ -Q 7 ]]' => 2
+test_cond_parse.sh: eval: line 3: unexpected argument `<' to conditional unary operator
+test_cond_parse.sh: eval: line 3: syntax error near `<'
+test_cond_parse.sh: eval: line 3: `[[ -n < ]]'
+eval '[[ -n < ]]' => 2
+test_cond_parse.sh: eval: line 3: unexpected token `||' in conditional command
+test_cond_parse.sh: eval: line 3: syntax error near `|'
+test_cond_parse.sh: eval: line 3: `[[ x || || y ]]'
+eval '[[ x || || y ]]' => 2
+test_cond_parse.sh: eval: line 3: unexpected token `y', conditional binary operator expected
+test_cond_parse.sh: eval: line 3: expected `)'
+test_cond_parse.sh: eval: line 3: syntax error near `y'
+test_cond_parse.sh: eval: line 3: `[[ ( x y ]]'
+eval '[[ ( x y ]]' => 2
+test_cond_parse.sh: eval: line 3: unexpected token `&&' in conditional command
+test_cond_parse.sh: eval: line 3: expected `)'
+test_cond_parse.sh: eval: line 3: syntax error near `&'
+test_cond_parse.sh: eval: line 3: `[[ ( && ]]'
+eval '[[ ( && ]]' => 2
+test_cond_parse.sh: eval: line 3: expected `)'
+test_cond_parse.sh: eval: line 3: syntax error near `]]'
+test_cond_parse.sh: eval: line 3: `[[ ( ]]'
+eval '[[ ( ]]' => 2
+test_cond_parse.sh: eval: line 3: unexpected token `]]', expected `)'
+test_cond_parse.sh: eval: line 3: syntax error near `]]'
+test_cond_parse.sh: eval: line 3: `[[ ( ( x ) ]]'
+eval '[[ ( ( x ) ]]' => 2
+test_cond_parse.sh: eval: line 3: syntax error in conditional expression: unexpected token `y'
+test_cond_parse.sh: eval: line 3: syntax error near `y'
+test_cond_parse.sh: eval: line 3: `[[ ( x ) y ]]'
+eval '[[ ( x ) y ]]' => 2
+--- newlines
+test_cond_parse.sh: eval: line 3: unexpected token `newline', conditional binary operator expected
+test_cond_parse.sh: eval: line 3: syntax error near `x'
+test_cond_parse.sh: eval: line 3: `[[ x'
+eval "[[ x
+]]" => 2
+test_cond_parse.sh: eval: line 3: unexpected argument `newline' to conditional unary operator
+test_cond_parse.sh: eval: line 3: syntax error near `-n'
+test_cond_parse.sh: eval: line 3: `[[ -n'
+eval "[[ -n
+x ]]" => 2
+test_cond_parse.sh: eval: line 3: unexpected argument `newline' to conditional binary operator
+test_cond_parse.sh: eval: line 3: syntax error near `='
+test_cond_parse.sh: eval: line 3: `[[ x ='
+eval "[[ x =
+x ]]" => 2
+test_cond_parse.sh: eval: line 3: unexpected token `newline', conditional binary operator expected
+test_cond_parse.sh: eval: line 3: expected `)'
+test_cond_parse.sh: eval: line 3: syntax error near `x'
+test_cond_parse.sh: eval: line 3: `[[ ( x'
+eval "[[ ( x
+) ]]" => 2
+[[ ( x )
+]] => 0
+[[ -n x
+]] => 0
+[[ x == y
+]] => 1
+[[ !
+x ]] => 1
+[[ x &&
+y ]] => 0
+--- end of input
+test_cond_parse.sh: eval: line 4: unexpected token `EOF' in conditional command
+test_cond_parse.sh: eval: line 4: syntax error: unexpected end of file from `[[' command on line 3
+eval '[[ x &&' => 2
+test_cond_parse.sh: eval: line 4: unexpected token `EOF' in conditional command
+test_cond_parse.sh: eval: line 3: expected `)'
+test_cond_parse.sh: eval: line 4: syntax error: unexpected end of file from `[[' command on line 3
+eval '[[ (' => 2
+test_cond_parse.sh: eval: line 3: unexpected token `EOF', expected `)'
+test_cond_parse.sh: eval: line 4: syntax error: unexpected end of file from `[[' command on line 3
+eval '[[ ( -n xx' => 2
+test_cond_parse.sh: eval: line 3: unexpected EOF while looking for `]]'
+test_cond_parse.sh: eval: line 4: syntax error: unexpected end of file from `[[' command on line 3
+eval '[[ ( -n xx )' => 2
+test_cond_parse.sh: eval: line 3: unexpected argument `newline' to conditional unary operator
+test_cond_parse.sh: eval: line 3: syntax error near `-n'
+test_cond_parse.sh: eval: line 3: `[[ -n'
+eval '[[ -n' => 2
+test_cond_parse.sh: eval: line 3: unexpected token `newline', conditional binary operator expected
+test_cond_parse.sh: eval: line 3: syntax error near `x'
+test_cond_parse.sh: eval: line 3: `[[ x'
+eval '[[ x' => 2
+--- operands that look like operators
+[[ -n ! ]] => 0
+[[ x = ! ]] => 1
+[[ -z ! ]] => 1
+[[ ! -n ! ]] => 1
+--- test -v
+set -- a; [ -v " 1" ] => 0
+set -- a; [ -v "1 " ] => 0
+set -- a; [ -v +1 ] => 0
+set -- a; [ -v -1 ] => 1
+set -- a; [ -v -0 ] => 0
+set -- a; [ -v 2 ] => 1
+declare -A h=([k]=v); [ -v 'h["k"]' ] => 0
+declare -A h=([k]=v); [ -v "h['k']" ] => 0
+declare -A h=([k]=v); k=k; [ -v "h[\$k]" ] => 0
+declare -A h=([k]=v); k=k; [[ -v "h[\$k]" ]] => 1
+declare -A h=(["a b"]=v); [ -v "h[a b]" ] => 0
+a=(x); [ -v "a[0]]" ] => 1
+a=(x); [ -v "a[0]x" ] => 1
+--- regex: a bracket at the end
+test_cond_parse.sh: line 3: [[: invalid regular expression `a[': Invalid regular expression
+r="a["; [[ x =~ $r ]] => 2
+test_cond_parse.sh: line 3: [[: invalid regular expression `[^': Invalid regular expression
+r="[^"; [[ x =~ $r ]] => 2
+test_cond_parse.sh: line 3: [[: invalid regular expression `[]': Unmatched [, [^, [:, [., or [=
+r="[]"; [[ x =~ $r ]] => 2
+[exit 0]
