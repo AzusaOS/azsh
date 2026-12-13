@@ -16,22 +16,7 @@
 //! bodies are held back until the printer reaches a point where a line
 //! may end; writing them there makes the next `;` disappear, as in bash.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use crate::ast::*;
-
-/// Whether the shell is in POSIX mode: nested function definitions then
-/// print without the `function` keyword.
-static POSIX: AtomicBool = AtomicBool::new(false);
-
-/// Tells the printer that POSIX mode was turned on or off.
-pub fn set_posix(on: bool) {
-    POSIX.store(on, Ordering::Relaxed);
-}
-
-fn posix() -> bool {
-    POSIX.load(Ordering::Relaxed)
-}
 
 /// How lists and groups are laid out.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1058,7 +1043,7 @@ fn into_string(v: Vec<u8>) -> String {
 /// Prints with `f` in plain layout, as `jobs` and `$BASH_COMMAND` show
 /// commands (here-document bodies at the end).
 fn plain(f: impl FnOnce(&mut Printer)) -> String {
-    let mut p = Printer::new(Layout::Plain, posix());
+    let mut p = Printer::new(Layout::Plain, false);
     f(&mut p);
     p.finish()
 }
@@ -1164,7 +1149,7 @@ pub fn job_command(c: &Command) -> String {
 
 /// A function as `declare -f` prints it, with a final newline.
 pub fn function(name: &[u8], body: &Command) -> String {
-    function_in(name, body, posix())
+    function_in(name, body, false)
 }
 
 /// A function as `declare -f` prints it, with a final newline; `posix`:
@@ -1178,7 +1163,7 @@ pub fn function_in(name: &[u8], body: &Command, posix: bool) -> String {
 
 /// A function's value as it is exported (`BASH_FUNC_name%%`).
 pub fn function_export(body: &Command) -> String {
-    function_export_in(body, posix())
+    function_export_in(body, false)
 }
 
 /// Exports a function using the calling shell's POSIX mode.
@@ -1192,7 +1177,7 @@ pub fn function_export_in(body: &Command, posix: bool) -> String {
 
 /// A top-level command as `--pretty-print` prints it.
 pub fn pretty(p: &Program) -> String {
-    pretty_in(p, posix())
+    pretty_in(p, false)
 }
 
 /// Pretty-prints a command using the calling shell's POSIX mode.

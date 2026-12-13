@@ -800,11 +800,10 @@ impl<'a> Parser<'a> {
 
     fn parse_command_inner(&mut self) -> R<Command> {
         if self.starts_with(b"((") {
-            let line = self.line();
             let (start, pending) = (self.pos, self.pending.len());
             self.pos += 2;
             match self.parse_word(Mode::Arith) {
-                Ok(expr) => return self.finish_compound(Compound::Arith(expr, line)),
+                Ok(expr) => return self.finish_compound(Compound::Arith(expr, self.line())),
                 // `((cmd) )`: nested subshells, as bash reads it.
                 Err(e) if !e.incomplete => {
                     self.pos = start;
@@ -2677,6 +2676,16 @@ pub(crate) fn parse_subscript(sub: &[u8]) -> Option<Word> {
     let mut p = Parser::new(&text);
     let w = p.parse_word(Mode::Index).ok()?;
     (p.pos == sub.len()).then_some(w)
+}
+
+/// Parses an indexed array subscript with the expansion rules of
+/// arithmetic expressions. Require the closing delimiter we supply.
+pub(crate) fn parse_arith_subscript(sub: &[u8]) -> Option<Word> {
+    let mut text = sub.to_vec();
+    text.extend_from_slice(b"))");
+    let mut p = Parser::new(&text);
+    let w = p.parse_word(Mode::Arith).ok()?;
+    (p.pos == text.len()).then_some(w)
 }
 
 /// What may follow `~` in a tilde prefix: a user name, nothing, `+`,

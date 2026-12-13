@@ -1094,6 +1094,19 @@ impl Shell {
         self.fatal()
     }
 
+    /// Bash warns once per substitution. Remove NULs before deciding
+    /// which newlines trail the output.
+    fn substitution_output(&self, mut out: Vec<u8>) -> Vec<u8> {
+        if out.contains(&0) {
+            self.error("warning: command substitution: ignored null byte in input");
+            out.retain(|&b| b != 0);
+        }
+        while out.last() == Some(&b'\n') {
+            out.pop();
+        }
+        out
+    }
+
     /// Runs `prog` in a subshell and returns its output, without trailing
     /// newlines. Sets `$?`.
     pub fn command_substitution(&mut self, prog: &Program) -> Vec<u8> {
@@ -1126,7 +1139,9 @@ impl Shell {
                 }
                 sys::close(r);
                 let _ = sys::dup2(w, 1);
-                sys::close(w);
+                if w != 1 {
+                    sys::close(w);
+                }
                 let status = match self.run_program(prog) {
                     Ok(s) => s,
                     Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => n,
@@ -1142,10 +1157,7 @@ impl Shell {
                 sys::close(r);
                 self.status = self.wait_pid(pid);
                 self.substs_run += 1;
-                while out.last() == Some(&b'\n') {
-                    out.pop();
-                }
-                out
+                self.substitution_output(out)
             }
         }
     }
@@ -1211,10 +1223,7 @@ impl Shell {
                 self.status = 1;
             }
         }
-        while out.last() == Some(&b'\n') {
-            out.pop();
-        }
-        out
+        self.substitution_output(out)
     }
 }
 
