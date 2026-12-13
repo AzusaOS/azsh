@@ -1068,13 +1068,17 @@ impl<'a> Parser<'a> {
     /// The `name [in words];` of `for` and `select`.
     fn parse_for_head(&mut self) -> R<(Vec<u8>, Option<Vec<Word>>)> {
         self.skip_blanks();
-        // Any word: as bash, one that is not a name is an error when the
-        // loop runs.
-        let start = self.pos;
-        if self.parse_word(Mode::Normal)?.is_empty() {
-            return self.unexpected();
+        let var = self.peek_bare().to_vec();
+        if !is_name(&var) {
+            if var.is_empty() {
+                return self.unexpected();
+            }
+            return self.err(format!(
+                "`{}': not a valid identifier",
+                String::from_utf8_lossy(&var)
+            ));
         }
-        let var = self.src[start..self.pos].to_vec();
+        self.pos += var.len();
         self.skip_linebreaks()?;
         let mut words = None;
         if self.eat_reserved(b"in") {

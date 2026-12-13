@@ -396,19 +396,6 @@ impl Shell {
     /// An error that ends a non-interactive shell (`${x?}`, `set -u`):
     /// with status 1, or 127 running `-c` as bash; an interactive shell
     /// only abandons the command line.
-    /// The variable of `for` or `select`, as written: an error when it is
-    /// not a name (ending a non-interactive shell in POSIX mode).
-    fn check_loop_var(&self, var: &[u8]) -> Result<(), Flow> {
-        if crate::parser::is_name(var) {
-            return Ok(());
-        }
-        self.error(format!("`{}': not a valid identifier", lossy(var)));
-        if self.opts.posix && !self.specials.interactive_shell {
-            return Err(Flow::Exit(2));
-        }
-        Err(Flow::Error(1))
-    }
-
     pub fn fatal(&self) -> Flow {
         if self.specials.interactive_shell {
             return self.discard(false);
@@ -1383,7 +1370,6 @@ impl Shell {
                 line,
             } => {
                 self.set_lineno(*line);
-                self.check_loop_var(var)?;
                 let items = match words {
                     Some(ws) => self.expand_words(ws)?,
                     None => self.positional.clone(),
@@ -1525,7 +1511,6 @@ impl Shell {
                 line,
             } => {
                 self.set_lineno(*line);
-                self.check_loop_var(var)?;
                 let items = match words {
                     Some(ws) => self.expand_words(ws)?,
                     None => self.positional.clone(),
@@ -1999,23 +1984,9 @@ impl Shell {
         let r = builtins::call(self, b, argv);
         self.restore_redirects(saved);
         match r {
-            // A usage error (not the status of what `eval` or `.` ran,
-            // nor `shift`'s "too many arguments").
-            Ok(2)
-                if !matches!(argv[0].as_slice(), b"eval" | b"." | b"source")
-                    && !(argv[0] == b"shift" && argv.len() > 2) =>
-            {
+            // A usage error (not the status of what `eval` or `.` ran).
+            Ok(2) if !matches!(argv[0].as_slice(), b"eval" | b"." | b"source") => {
                 Err(Flow::Exit(2))
-            }
-            // An assignment error (`export 1x`), or a name `unset` cannot
-            // unset.
-            Ok(1)
-                if matches!(argv[0].as_slice(), b"export" | b"readonly" | b"unset")
-                    && !argv[1..]
-                        .iter()
-                        .any(|a| a.starts_with(b"-") && a.contains(&b'f')) =>
-            {
-                Err(Flow::Exit(1))
             }
             Err(Flow::Error(n)) => Err(Flow::Exit(n)),
             r => r,

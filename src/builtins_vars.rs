@@ -927,12 +927,6 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         {
             continue;
         }
-        if !is_name(base) && !vars_only && !nameref {
-            // As bash: without -v, a name that cannot be a variable's is
-            // a function's.
-            sh.funcs.remove(name.as_slice());
-            continue;
-        }
         if !is_name(base) {
             sh.error(format!("unset: `{}': not a valid identifier", lossy(name)));
             status = 1;

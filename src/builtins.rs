@@ -396,8 +396,8 @@ fn return_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     Err(Flow::Return(n))
 }
 
-fn loop_count(sh: &mut Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
-    let n = count_arg(sh, name, a, 1)?;
+fn loop_count(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
+    let n = num_arg(sh, name, a.get(1), 1)?;
     if n < 1 {
         sh.error(format!("{name}: {n}: loop count out of range"));
         return Err(Flow::Error(1));
@@ -407,9 +407,7 @@ fn loop_count(sh: &mut Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
 
 fn break_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.loop_depth == 0 {
-        if !sh.opts.posix {
-            sh.error("break: only meaningful in a `for', `while', or `until' loop");
-        }
+        sh.error("break: only meaningful in a `for', `while', or `until' loop");
         return Ok(0);
     }
     Err(Flow::Break(loop_count(sh, "break", a)?))
@@ -417,9 +415,7 @@ fn break_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 fn continue_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.loop_depth == 0 {
-        if !sh.opts.posix {
-            sh.error("continue: only meaningful in a `for', `while', or `until' loop");
-        }
+        sh.error("continue: only meaningful in a `for', `while', or `until' loop");
         return Ok(0);
     }
     Err(Flow::Continue(loop_count(sh, "continue", a)?))
@@ -521,36 +517,13 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     sh.source_file_as(&name, &path, args)
 }
 
-/// bash's `get_numeric_arg`: the count argument of `shift`, `break` and
-/// `continue` (after an optional `--`); `default` when there is none.
-fn count_arg(sh: &mut Shell, name: &str, a: &[Vec<u8>], default: i64) -> Result<i64, Flow> {
-    let a = if a.get(1).is_some_and(|x| x == b"--") {
-        &a[1..]
-    } else {
-        a
-    };
-    let n = num_arg(sh, name, a.get(1), default)?;
-    if a.len() > 2 {
-        // bash abandons the command line, with status 2.
-        sh.error(format!("{name}: too many arguments"));
-        sh.misc.discard_status = Some(2);
-        return Err(Flow::Discard(false));
-    }
-    Ok(n)
-}
-
 fn shift(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let n = count_arg(sh, "shift", a, 1)?;
+    let n = num_arg(sh, "shift", a.get(1), 1)?;
     if n < 0 || n as usize > sh.positional.len() {
         // Bash says so when the count is negative, or with
         // `shift_verbose` (set in POSIX mode).
         if n < 0 || sh.shopt.shift_verbose {
-            let given = a.len() > 1 && !(a.len() == 2 && a[1] == b"--");
-            let count = if given {
-                format!("{n}: ")
-            } else {
-                String::new()
-            };
+            let count = a.get(1).map_or_else(String::new, |_| format!("{n}: "));
             sh.error(format!("shift: {count}shift count out of range"));
         }
         return Ok(1);
