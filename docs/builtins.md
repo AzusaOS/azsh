@@ -76,7 +76,7 @@ synopsis, `[x]` is optional and `x ...` may be repeated.
 Run the commands of a file in the current shell.
 
 ```
-. filename [arguments]
+. [-p path] filename [arguments]
 ```
 
 Reads FILENAME and runs its commands in the current shell, not in a child: the variables, functions and options it sets stay set afterwards. A `return` in the file ends it early.
@@ -1386,7 +1386,7 @@ When showing: 0 if every OPTNAME is on, 1 if not. When setting: 0, or 1 for an u
 Run the commands of a file in the current shell (same as `.`).
 
 ```
-source filename [arguments]
+source [-p path] filename [arguments]
 ```
 
 Reads FILENAME and runs its commands in the current shell, not in a child: the variables, functions and options it sets stay set afterwards. A `return` in the file ends it early.

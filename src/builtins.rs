@@ -258,7 +258,16 @@ fn continue_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 }
 
 fn eval(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let src = a[1..].join(&b' ');
+    let args = match a.get(1).map(Vec::as_slice) {
+        Some(b"--") => &a[2..],
+        Some([b'-', opt, ..]) => {
+            sh.error(format!("eval: -{}: invalid option", *opt as char));
+            usage("eval: usage: eval [arg ...]");
+            return Ok(2);
+        }
+        _ => &a[1..],
+    };
+    let src = args.join(&b' ');
     let line = sh.specials.lineno;
     sh.trace_level += 1;
     let r = sh.run_source_as(&src, b"eval", line);
@@ -268,23 +277,50 @@ fn eval(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let name = lossy(&a[0]).into_owned();
-    let a = if a.get(1).is_some_and(|x| x == b"--") {
-        &a[1..]
-    } else {
-        a
-    };
-    let Some(file) = a.get(1) else {
-        sh.error(".: filename argument required");
+    let mut i = 1;
+    let mut search = None;
+    while let Some(option) = a.get(i) {
+        match option.as_slice() {
+            b"--" => {
+                i += 1;
+                break;
+            }
+            [b'-', b'p', rest @ ..] => {
+                if sh.opts.restricted {
+                    sh.error(format!("{name}: -p: restricted"));
+                    return Ok(1);
+                }
+                search = Some(if rest.is_empty() {
+                    i += 1;
+                    let Some(p) = a.get(i) else {
+                        sh.error(format!("{name}: -p: option requires an argument"));
+                        return Ok(2);
+                    };
+                    &p[..]
+                } else {
+                    rest
+                });
+            }
+            [b'-', opt, ..] => {
+                sh.error(format!("{name}: -{}: invalid option", *opt as char));
+                return Ok(2);
+            }
+            _ => break,
+        }
+        i += 1;
+    }
+    let Some(file) = a.get(i) else {
+        sh.error(format!("{name}: filename argument required"));
         return Ok(2);
     };
     if sh.opts.restricted && file.contains(&b'/') {
         sh.error(format!("{name}: {}: restricted", lossy(file)));
         return Ok(1);
     }
-    let path = if file.contains(&b'/') || !sh.shopt.sourcepath {
+    let path = if file.contains(&b'/') || (!sh.shopt.sourcepath && search.is_none()) {
         file.clone()
     } else {
-        let p = sh.vars.get(b"PATH").unwrap_or_default().to_vec();
+        let p = search.or_else(|| sh.vars.get(b"PATH")).unwrap_or_default();
         let found = p
             .split(|&b| b == b':')
             .filter(|d| !d.starts_with(b"@"))
@@ -300,18 +336,27 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     .is_ok_and(|m| m.is_file())
                     .then_some(full)
             });
-        found.unwrap_or_else(|| file.clone())
+        match found {
+            Some(path) => path,
+            None if search.is_some() || sh.opts.posix => {
+                sh.error(format!("{name}: {}: file not found", lossy(file)));
+                if sh.opts.posix && !sh.specials.interactive_shell {
+                    return Err(Flow::Exit(1));
+                }
+                return Ok(1);
+            }
+            None => file.clone(),
+        }
     };
 
-    let args = (a.len() > 2).then(|| a[2..].to_vec());
+    let args = (a.len() > i + 1).then(|| a[i + 1..].to_vec());
     sh.source_file_as(&name, &path, args)
 }
 
 fn shift(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let n = num_arg(sh, "shift", a.get(1), 1)?;
     if n < 0 || n as usize > sh.positional.len() {
-        // Bash says so when the count is negative, or in POSIX mode.
-        if n < 0 || sh.opts.posix {
+        if n < 0 || sh.shopt.shift_verbose {
             let count = a.get(1).map_or_else(String::new, |_| format!("{n}: "));
             sh.error(format!("shift: {count}shift count out of range"));
         }
@@ -327,6 +372,13 @@ type ShellOption = (&'static str, u8, fn(&Shell) -> bool, fn(&mut Shell, bool));
 /// `set -o posix`: also sets `POSIXLY_CORRECT` (`set +o posix` unsets
 /// it), as bash does.
 pub fn set_posix(sh: &mut Shell, on: bool) {
+    if sh.opts.posix != on {
+        sh.shopt.expand_aliases = on || sh.opts.interactive;
+        sh.shopt.shift_verbose = on;
+        if on {
+            sh.shopt.inherit_errexit = true;
+        }
+    }
     sh.opts.posix = on;
     if on {
         let _ = sh.vars.set(b"POSIXLY_CORRECT", b"y".to_vec());
@@ -694,8 +746,9 @@ fn set(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 }
 
 /// Makes `dir` absolute (against `$PWD`) and removes `.`, `..` and
-/// repeated slashes from it, without looking at the file system.
-fn logical_path(sh: &Shell, dir: &[u8]) -> Vec<u8> {
+/// repeated slashes. A component before ".." must be traversable even
+/// though it will not appear in the resulting logical name.
+fn logical_path(sh: &Shell, dir: &[u8]) -> Option<Vec<u8>> {
     let mut full = if dir.starts_with(b"/") {
         Vec::new()
     } else {
@@ -707,20 +760,22 @@ fn logical_path(sh: &Shell, dir: &[u8]) -> Vec<u8> {
         p
     };
     full.extend_from_slice(dir);
-    let mut parts: Vec<&[u8]> = Vec::new();
+    let mut out = Vec::new();
     for c in full.split(|&b| b == b'/') {
         match c {
             b"" | b"." => {}
             b".." => {
-                parts.pop();
+                if let Some(slash) = out.iter().rposition(|&c| c == b'/') {
+                    out.extend_from_slice(b"/.");
+                    oscall::fs::metadata(&out[..]).ok()?;
+                    out.truncate(slash);
+                }
             }
-            c => parts.push(c),
+            c => {
+                out.push(b'/');
+                out.extend_from_slice(c);
+            }
         }
-    }
-    let mut out = Vec::new();
-    for p in &parts {
-        out.push(b'/');
-        out.extend_from_slice(p);
     }
     if out.is_empty() {
         out.push(b'/');
@@ -729,7 +784,7 @@ fn logical_path(sh: &Shell, dir: &[u8]) -> Vec<u8> {
     if full.starts_with(b"//") && !full.starts_with(b"///") {
         out.insert(0, b'/');
     }
-    out
+    Some(out)
 }
 
 /// Changes the working directory to `dir` and updates `PWD` and
@@ -758,8 +813,9 @@ pub(crate) fn change_dir_as(
         }
         sys::getcwd().unwrap_or_else(|_| dir.to_vec())
     } else {
-        let canon = logical_path(sh, dir);
-        if sys::chdir(&canon).is_ok() {
+        if let Some(canon) = logical_path(sh, dir)
+            && sys::chdir(&canon).is_ok()
+        {
             canon
         } else {
             // As bash: try the name as given, and then take the real path.
@@ -861,6 +917,19 @@ fn cd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 return change_dir(sh, &cand, physical, print || !entry.is_empty());
             }
         }
+    }
+    if sh.shopt.cdable_vars
+        && !oscall::fs::metadata(&target[..]).is_ok_and(|m| m.is_dir())
+        && let Some(dir) = sh.vars.get(&target).map(<[u8]>::to_vec)
+        && oscall::fs::metadata(&dir[..]).is_ok_and(|m| m.is_dir())
+    {
+        let result = change_dir(sh, &dir, physical, false);
+        if matches!(result, Ok(0)) {
+            let mut line = dir;
+            line.push(b'\n');
+            out(&line);
+        }
+        return result;
     }
     change_dir(sh, &target, physical, print)
 }

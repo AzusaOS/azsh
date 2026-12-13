@@ -238,7 +238,7 @@ pub fn markdown() -> String {
 
 const DOT: Topic = Topic {
     name: ".",
-    synopsis: ". filename [arguments]",
+    synopsis: ". [-p path] filename [arguments]",
     summary: "Run the commands of a file in the current shell.",
     description: "Reads FILENAME and runs its commands in the current shell, \
         not in a child: the variables, functions and options it sets stay \
@@ -1692,7 +1692,7 @@ const SHOPT: Topic = Topic {
 
 const SOURCE: Topic = Topic {
     name: "source",
-    synopsis: "source filename [arguments]",
+    synopsis: "source [-p path] filename [arguments]",
     summary: "Run the commands of a file in the current shell (same as `.`).",
     description: DOT.description,
     options: DOT.options,

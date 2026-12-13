@@ -916,3 +916,49 @@ fn builtin_io_errors() {
     assert_eq!((o.as_str(), s), ("1:old\n", 1));
     assert!(e.contains("read error") && e.contains("write error"), "{e}");
 }
+
+#[test]
+fn source_explicit_path_and_eval_terminator() {
+    check(
+        r#"mkdir inc; echo 'echo path "$1"' >inc/rc; echo 'echo local' >rc
+source -p missing:inc rc hello; . -pinc rc world
+source -p missing rc 2>/dev/null; echo $?
+eval -- echo evaluated"#,
+        "path hello\npath world\n1\nevaluated\n",
+        0,
+    );
+}
+
+#[test]
+fn posix_startup_and_source_search() {
+    let (o, e, s) = run_full(
+        &[
+            "--posix",
+            "-c",
+            r#"alias a='echo expanded'
+a
+shopt -q expand_aliases inherit_errexit shift_verbose && echo enabled
+echo 'echo local' >localrc; . localrc; echo unreachable"#,
+        ],
+        "",
+    );
+    assert_eq!((o.as_str(), s), ("expanded\nenabled\n", 1), "{e}");
+    assert!(e.contains("localrc"));
+}
+
+#[test]
+fn cd_checks_components_and_obeys_shopt() {
+    let (o, e, s) = run_full(
+        &[
+            "-c",
+            r#": >regular
+cd regular/..; echo $?
+cd missing/..; echo $?
+mkdir target; project=target; shopt -s cdable_vars shift_verbose
+cd project && echo "${PWD##*/}"; shift 3"#,
+        ],
+        "",
+    );
+    assert_eq!((o.as_str(), s), ("1\n1\ntarget\ntarget\n", 1), "{e}");
+    assert!(e.contains("shift count out of range"), "{e}");
+}
