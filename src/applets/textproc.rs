@@ -1203,11 +1203,19 @@ impl KeyOpts {
     }
 }
 
-/// `-k F[.C][OPTS][,F[.C][OPTS]]`
+/// `-k F[.C][OPTS][,F[.C][OPTS]]`, as GNU keeps it: 0-based `sword`
+/// and `schar` (`None`: from the start of the line), 0-based `eword` and
+/// the 1-based `echar` (0: to the end of the field; `None`: to the end
+/// of the line).
 struct Key {
-    start: (usize, usize),
-    end: Option<(usize, usize)>,
+    sword: Option<usize>,
+    schar: usize,
+    eword: Option<usize>,
+    echar: usize,
     opts: KeyOpts,
+    /// `b` given on the start (`skipsblanks`) and on the end (`skipeblanks`).
+    sblanks: bool,
+    eblanks: bool,
 }
 
 fn key_opts(s: &[u8], o: &mut KeyOpts) -> Option<()> {
@@ -1232,117 +1240,166 @@ fn key_opts(s: &[u8], o: &mut KeyOpts) -> Option<()> {
 
 fn parse_key(s: &[u8]) -> Option<Key> {
     let mut opts = KeyOpts::default();
-    let pos = |p: &[u8], opts: &mut KeyOpts| -> Option<(usize, usize)> {
+    // A position: field, character, and whether it said `b`.
+    let pos = |p: &[u8], opts: &mut KeyOpts| -> Option<(usize, Option<usize>, bool)> {
         let digits_end = p
             .iter()
             .position(|b| !b.is_ascii_digit() && *b != b'.')
             .unwrap_or(p.len());
-        key_opts(&p[digits_end..], opts)?;
+        let flags = &p[digits_end..];
+        key_opts(flags, opts)?;
         let p = &p[..digits_end];
+        let b = flags.contains(&b'b');
         match p.iter().position(|&b| b == b'.') {
-            Some(i) => Some((number(&p[..i])?, number(&p[i + 1..])?)),
-            None => Some((number(p)?, 0)),
+            Some(i) => Some((number(&p[..i])?, Some(number(&p[i + 1..])?), b)),
+            None => Some((number(p)?, None, b)),
         }
     };
     let (a, b) = match s.iter().position(|&b| b == b',') {
         Some(i) => (&s[..i], Some(&s[i + 1..])),
         None => (s, None),
     };
-    let start = pos(a, &mut opts)?;
-    if start.0 == 0 {
+    let (f, c, sblanks) = pos(a, &mut opts)?;
+    if f == 0 || c == Some(0) {
         return None;
     }
-    let end = match b {
-        Some(b) => Some(pos(b, &mut opts)?),
-        None => None,
+    let (sword, schar) = (f - 1, c.map_or(0, |c| c - 1));
+    let sword = (sword != 0 || schar != 0).then_some(sword);
+    let (eword, echar, eblanks) = match b {
+        Some(b) => {
+            let (f, c, eb) = pos(b, &mut opts)?;
+            if f == 0 {
+                return None;
+            }
+            (Some(f - 1), c.unwrap_or(0), eb)
+        }
+        None => (None, 0, false),
     };
-    Some(Key { start, end, opts })
+    if opts.blanks {
+        // `b` anywhere sorts the key without leading blanks; where it
+        // was given matters for the field positions.
+        opts.blanks = sblanks || eblanks;
+    }
+    Some(Key {
+        sword,
+        schar,
+        eword,
+        echar,
+        opts,
+        sblanks,
+        eblanks,
+    })
 }
 
-/// The `(start, end)` byte offsets of field `n` (1-based) in `line`:
-/// with a separator, between separators; without, a field is a run of
-/// blanks then non-blanks.
-fn field_bounds(line: &[u8], sep: Option<u8>, n: usize) -> Vec<(usize, usize)> {
-    let mut v = Vec::new();
-    match sep {
-        Some(t) => {
-            let mut s = 0;
-            for (i, &b) in line.iter().enumerate() {
-                if b == t {
-                    v.push((s, i));
-                    s = i + 1;
+fn is_blank(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+/// Where key `k` starts in `line` (GNU's `begfield`).
+fn begfield(line: &[u8], k: &Key, sep: Option<u8>) -> usize {
+    let lim = line.len();
+    let mut ptr = 0;
+    let Some(mut sword) = k.sword else {
+        return 0;
+    };
+    while ptr < lim && sword > 0 {
+        sword -= 1;
+        match sep {
+            Some(t) => {
+                ptr = line[ptr..]
+                    .iter()
+                    .position(|&c| c == t)
+                    .map_or(lim, |i| ptr + i);
+                if ptr < lim {
+                    ptr += 1;
                 }
             }
-            v.push((s, line.len()));
-        }
-        None => {
-            let mut i = 0;
-            while i < line.len() {
-                let s = i;
-                while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
-                    i += 1;
+            None => {
+                while ptr < lim && is_blank(line[ptr]) {
+                    ptr += 1;
                 }
-                while i < line.len() && line[i] != b' ' && line[i] != b'\t' {
-                    i += 1;
-                }
-                v.push((s, i));
-                if v.len() > n {
-                    break;
+                while ptr < lim && !is_blank(line[ptr]) {
+                    ptr += 1;
                 }
             }
         }
     }
-    v
+    if k.sblanks {
+        while ptr < lim && is_blank(line[ptr]) {
+            ptr += 1;
+        }
+    }
+    if k.schar < lim - ptr {
+        ptr + k.schar
+    } else {
+        lim
+    }
+}
+
+/// Where key `k` ends in `line` (GNU's `limfield`).
+fn limfield(line: &[u8], k: &Key, sep: Option<u8>) -> usize {
+    let lim = line.len();
+    let Some(mut eword) = k.eword else {
+        return lim;
+    };
+    let echar = k.echar;
+    if echar == 0 {
+        eword += 1;
+    }
+    let mut ptr = 0;
+    while ptr < lim && eword > 0 {
+        eword -= 1;
+        match sep {
+            Some(t) => {
+                ptr = line[ptr..]
+                    .iter()
+                    .position(|&c| c == t)
+                    .map_or(lim, |i| ptr + i);
+                if ptr < lim && (eword > 0 || echar > 0) {
+                    ptr += 1;
+                }
+            }
+            None => {
+                while ptr < lim && is_blank(line[ptr]) {
+                    ptr += 1;
+                }
+                while ptr < lim && !is_blank(line[ptr]) {
+                    ptr += 1;
+                }
+            }
+        }
+    }
+    if echar != 0 {
+        if k.eblanks {
+            while ptr < lim && is_blank(line[ptr]) {
+                ptr += 1;
+            }
+        }
+        ptr = if echar < lim - ptr { ptr + echar } else { lim };
+    }
+    ptr
+}
+
+/// The bytes of key `k` in `line`.
+fn key_bounds(line: &[u8], k: &Key, sep: Option<u8>) -> (usize, usize) {
+    let beg = begfield(line, k, sep);
+    (beg, limfield(line, k, sep).max(beg))
+}
+
+/// The text key `k` compares: a key from the start of the line skips
+/// its blanks with `b` (GNU's `keycompare`).
+fn key_text<'a>(line: &'a [u8], k: &Key, sep: Option<u8>) -> &'a [u8] {
+    let (b, e) = key_bounds(line, k, sep);
+    if k.sword.is_none() && k.sblanks {
+        skip_blanks(&line[b..e])
+    } else {
+        &line[b..e]
+    }
 }
 
 fn skip_blanks(s: &[u8]) -> &[u8] {
-    let i = s
-        .iter()
-        .position(|&b| b != b' ' && b != b'\t')
-        .unwrap_or(s.len());
+    let i = s.iter().position(|&b| !is_blank(b)).unwrap_or(s.len());
     &s[i..]
-}
-
-fn key_text<'a>(line: &'a [u8], k: &Key, sep: Option<u8>) -> &'a [u8] {
-    let need = k.end.map_or(k.start.0, |e| e.0.max(k.start.0));
-    let f = field_bounds(line, sep, need);
-    let start = match f.get(k.start.0 - 1) {
-        None => return b"",
-        Some(&(s, e)) => {
-            let field = &line[s..e];
-            let field = if k.opts.blanks {
-                skip_blanks(field)
-            } else {
-                field
-            };
-            let off = e - field.len();
-            if k.start.1 > 0 {
-                (off + k.start.1 - 1).min(e)
-            } else {
-                off
-            }
-        }
-    };
-    let end = match k.end {
-        None => line.len(),
-        Some((n, c)) => match f.get(n - 1) {
-            None => line.len(),
-            Some(&(s, e)) => {
-                if c == 0 {
-                    e
-                } else {
-                    let field = &line[s..e];
-                    let field = if k.opts.blanks {
-                        skip_blanks(field)
-                    } else {
-                        field
-                    };
-                    (e - field.len() + c).min(e)
-                }
-            }
-        },
-    };
-    if end <= start { b"" } else { &line[start..end] }
 }
 
 /// The value of a number at the start of `s` (`-n`): blanks, a sign,
@@ -1393,6 +1450,9 @@ fn human_value(s: &[u8]) -> f64 {
 /// `-g`: a general float (`1e3`, `inf`); not a number sorts first.
 fn general_value(s: &[u8]) -> f64 {
     let s = skip_blanks(s);
+    if let Some(v) = hex_float(s) {
+        return v.0;
+    }
     let mut best = f64::NEG_INFINITY;
     for end in (1..=s.len()).rev() {
         if let Some(v) = std::str::from_utf8(&s[..end])
@@ -1448,11 +1508,6 @@ fn random_key(s: &[u8]) -> u64 {
 }
 
 fn compare_with(a: &[u8], b: &[u8], o: &KeyOpts) -> std::cmp::Ordering {
-    let (a, b) = if o.blanks {
-        (skip_blanks(a), skip_blanks(b))
-    } else {
-        (a, b)
-    };
     let ord = if o.random {
         random_key(a).cmp(&random_key(b))
     } else if o.month {
@@ -1475,6 +1530,383 @@ fn compare_with(a: &[u8], b: &[u8], o: &KeyOpts) -> std::cmp::Ordering {
         a.cmp(b)
     };
     if o.reverse { ord.reverse() } else { ord }
+}
+
+/// GNU's `default_key_compare`: no option but `-r` changes the key.
+fn default_compare(o: &KeyOpts) -> bool {
+    !(o.dictionary
+        || o.printable
+        || o.fold
+        || o.blanks
+        || o.numeric
+        || o.general
+        || o.human
+        || o.month
+        || o.version
+        || o.random)
+}
+
+/// The width `--debug` gives `s`: a tab counts one, other control
+/// characters none.
+fn debug_width(s: &[u8]) -> usize {
+    if super::utf8_locale() {
+        String::from_utf8_lossy(s)
+            .chars()
+            .filter(|&c| c == '\t' || !c.is_control())
+            .count()
+    } else {
+        s.iter()
+            .filter(|&&c| c == b'\t' || (0x20..0x7f).contains(&c))
+            .count()
+    }
+}
+
+/// The length of the number GNU's `traverse_raw_number` reads at the
+/// start of `s`, if it has a digit.
+fn raw_number_len(s: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut digit = false;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+        digit = true;
+    }
+    if s.get(i) == Some(&b'.') {
+        let mut j = i + 1;
+        while j < s.len() && s[j].is_ascii_digit() {
+            j += 1;
+            digit = true;
+        }
+        i = j;
+    }
+    digit.then_some(i)
+}
+
+/// A hexadecimal float (`0x1.8p3`) at the start of `s`, as `strtold`
+/// reads it: its value and length.
+fn hex_float(s: &[u8]) -> Option<(f64, usize)> {
+    let neg = s.first() == Some(&b'-');
+    let mut i = usize::from(matches!(s.first(), Some(b'+' | b'-')));
+    if !(s.get(i) == Some(&b'0') && matches!(s.get(i + 1), Some(b'x' | b'X'))) {
+        return None;
+    }
+    i += 2;
+    let (mut v, mut digits, mut scale) = (0f64, false, 0i32);
+    let mut frac = false;
+    while let Some(&c) = s.get(i) {
+        if c == b'.' && !frac {
+            frac = true;
+        } else if let Some(d) = (c as char).to_digit(16) {
+            v = v * 16.0 + f64::from(d);
+            digits = true;
+            if frac {
+                scale -= 4;
+            }
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if !digits {
+        return None;
+    }
+    if matches!(s.get(i), Some(b'p' | b'P')) {
+        let mut j = i + 1;
+        let eneg = s.get(j) == Some(&b'-');
+        if matches!(s.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let st = j;
+        let mut e = 0i32;
+        while let Some(c) = s.get(j).filter(|c| c.is_ascii_digit()) {
+            e = e.saturating_mul(10).saturating_add(i32::from(c - b'0'));
+            j += 1;
+        }
+        if j > st {
+            scale += if eneg { -e } else { e };
+            i = j;
+        }
+    }
+    let v = v * 2f64.powi(scale);
+    Some((if neg { -v } else { v }, i))
+}
+
+/// The length of the float `strtold` reads at the start of `s`.
+fn float_len(s: &[u8]) -> usize {
+    if let Some((_, n)) = hex_float(s) {
+        return n;
+    }
+    let mut i = usize::from(matches!(s.first(), Some(b'+' | b'-')));
+    let rest = &s[i..];
+    let lower: Vec<u8> = rest.iter().take(8).map(u8::to_ascii_lowercase).collect();
+    if lower.starts_with(b"infinity") {
+        return i + 8;
+    }
+    if lower.starts_with(b"inf") || lower.starts_with(b"nan") {
+        return i + 3;
+    }
+    let start = i;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut digits = i > start;
+    if s.get(i) == Some(&b'.') {
+        let mut j = i + 1;
+        while j < s.len() && s[j].is_ascii_digit() {
+            j += 1;
+        }
+        digits |= j > i + 1;
+        if digits {
+            i = j;
+        }
+    }
+    if !digits {
+        return 0;
+    }
+    if matches!(s.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(s.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if s.get(j).is_some_and(u8::is_ascii_digit) {
+            while j < s.len() && s[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    i
+}
+
+/// The underline of key `k` (`None`: the whole line) under `line`, as
+/// GNU's `debug_key`.
+fn debug_key(line: &[u8], k: Option<&Key>, sep: Option<u8>, out: &mut Vec<u8>) {
+    let mut beg = 0;
+    let mut lim = line.len();
+    if let Some(k) = k {
+        if k.sword.is_some() {
+            beg = begfield(line, k, sep);
+        }
+        if k.eword.is_some() {
+            lim = limfield(line, k, sep).max(beg);
+        }
+        let o = &k.opts;
+        if (k.sblanks && k.sword.is_none()) || o.month || o.numeric || o.general || o.human {
+            while beg < lim && is_blank(line[beg]) {
+                beg += 1;
+            }
+            let field = &line[beg..lim];
+            let len = if o.month {
+                if month_value(field) > 0 { 3 } else { 0 }
+            } else if o.general {
+                float_len(field)
+            } else if o.numeric || o.human {
+                let neg = usize::from(field.first() == Some(&b'-'));
+                match raw_number_len(&field[neg..]) {
+                    Some(n) => {
+                        let unit = o.human
+                            && matches!(
+                                field.get(neg + n),
+                                Some(
+                                    b'K' | b'k'
+                                        | b'M'
+                                        | b'G'
+                                        | b'T'
+                                        | b'P'
+                                        | b'E'
+                                        | b'Z'
+                                        | b'Y'
+                                        | b'R'
+                                        | b'Q'
+                                )
+                            );
+                        neg + n + usize::from(unit)
+                    }
+                    None => 0,
+                }
+            } else {
+                field.len()
+            };
+            lim = beg + len;
+        }
+    }
+    out.resize(out.len() + debug_width(&line[..beg]), b' ');
+    match debug_width(&line[beg..lim]) {
+        0 => out.extend_from_slice(b"^ no match for key\n"),
+        w => {
+            out.resize(out.len() + w, b'_');
+            out.push(b'\n');
+        }
+    }
+}
+
+/// A line as `--debug` shows it (tabs as `>`), then its keys, then the
+/// whole line for the last-resort comparison.
+fn debug_line(line: &[u8], keys: &[&Key], sep: Option<u8>, no_last: bool, out: &mut Vec<u8>) {
+    out.extend(line.iter().map(|&c| if c == b'\t' { b'>' } else { c }));
+    out.push(b'\n');
+    for k in keys {
+        debug_key(line, Some(k), sep, out);
+    }
+    if keys.is_empty() || !no_last {
+        debug_key(line, None, sep, out);
+    }
+}
+
+/// The warnings of `--debug` (GNU's `key_warnings`), after the locale.
+fn debug_warnings(
+    keys: &[&Key],
+    global: &KeyOpts,
+    gkey_only: bool,
+    sep: Option<u8>,
+    no_last: bool,
+) {
+    let locale = [&b"LC_ALL"[..], b"LC_COLLATE", b"LANG"]
+        .iter()
+        .find_map(|n| super::getenv(n).filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| b"C".to_vec());
+    if locale == b"C" || locale == b"POSIX" {
+        err(
+            "sort",
+            "text ordering performed using simple byte comparison",
+        );
+    } else {
+        err(
+            "sort",
+            format!(
+                "text ordering performed using {} sorting rules",
+                quote(&locale)
+            ),
+        );
+    }
+    let mut ug = *global;
+    let (mut basic, mut general, mut basic_span, mut general_span) = (false, false, false, false);
+    for (n, k) in keys.iter().enumerate() {
+        let n = n + 1;
+        let o = &k.opts;
+        let numeric = o.numeric || o.general || o.human;
+        if numeric {
+            if o.general {
+                general = true;
+            } else {
+                basic = true;
+            }
+        }
+        let zero_width = matches!((k.sword, k.eword), (Some(s), Some(e)) if e < s);
+        if zero_width {
+            err(
+                "sort",
+                format!("key {n} has zero width and will be ignored"),
+            );
+        }
+        let implicit = numeric || o.month;
+        let line_offset = k.eword == Some(0) && k.echar != 0;
+        if !zero_width
+            && !gkey_only
+            && sep.is_none()
+            && !line_offset
+            && ((!k.sblanks && !implicit)
+                || (!k.sblanks && k.schar != 0)
+                || (!k.eblanks && k.echar != 0))
+        {
+            err(
+                "sort",
+                format!("leading blanks are significant in key {n}; consider also specifying 'b'"),
+            );
+        }
+        if !gkey_only && numeric {
+            let sw = k.sword.map_or(1, |s| s + 1);
+            if k.eword.is_none_or(|e| sw < e + 1) {
+                err(
+                    "sort",
+                    format!("key {n} is numeric and spans multiple fields"),
+                );
+                if o.general {
+                    general_span = true;
+                } else {
+                    basic_span = true;
+                }
+            }
+        }
+        ug.dictionary &= !o.dictionary;
+        ug.printable &= !o.printable;
+        ug.fold &= !o.fold;
+        ug.blanks &= !(k.sblanks || k.eblanks);
+        ug.month &= !o.month;
+        ug.numeric &= !o.numeric;
+        ug.general &= !o.general;
+        ug.human &= !o.human;
+        ug.random &= !o.random;
+        ug.version &= !o.version;
+        ug.reverse &= !o.reverse;
+    }
+    let mut warned = false;
+    if basic_span || general_span {
+        match sep {
+            Some(b'.') => {
+                err(
+                    "sort",
+                    format!(
+                        "field separator {} is treated as a decimal point in numbers",
+                        quote(b".")
+                    ),
+                );
+                warned = true;
+            }
+            Some(b'-') if basic_span || general_span => err(
+                "sort",
+                format!(
+                    "field separator {} is treated as a minus sign in numbers",
+                    quote(b"-")
+                ),
+            ),
+            Some(b'+') if general_span => err(
+                "sort",
+                format!(
+                    "field separator {} is treated as a plus sign in numbers",
+                    quote(b"+")
+                ),
+            ),
+            _ => {}
+        }
+    }
+    if (basic || general) && !warned {
+        err(
+            "sort",
+            format!(
+                "numbers use {} as a decimal point in this locale",
+                quote(b".")
+            ),
+        );
+    }
+    let has_keys = !keys.is_empty();
+    if !default_compare(&ug) || (ug.reverse && no_last && has_keys) {
+        let mut opts = String::new();
+        for (on, c) in [
+            (ug.blanks, 'b'),
+            (ug.dictionary, 'd'),
+            (ug.fold, 'f'),
+            (ug.general, 'g'),
+            (ug.human, 'h'),
+            (ug.printable, 'i'),
+            (ug.month, 'M'),
+            (ug.numeric, 'n'),
+            (ug.random, 'R'),
+            (ug.reverse && no_last, 'r'),
+            (ug.version, 'V'),
+        ] {
+            if on {
+                opts.push(c);
+            }
+        }
+        if opts.len() == 1 {
+            err("sort", format!("option '-{opts}' is ignored"));
+        } else {
+            err("sort", format!("options '-{opts}' are ignored"));
+        }
+    }
+    if ug.reverse && !no_last && has_keys {
+        err("sort", "option '-r' only applies to last-resort comparison");
+    }
 }
 
 /// `sort [-bcCdfghiMmnRrsuVz] [-k KEY]... [-t SEP] [-o FILE] [FILE]...`
@@ -1527,6 +1959,7 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
     let mut check = 0;
     let mut ops = ops;
     let mut merge = false;
+    let mut debug = false;
     for (c, v) in opts {
         let v = v.unwrap_or_default();
         match c {
@@ -1621,7 +2054,8 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
             }
             0x88 => return super::help("sort", "[OPTION]... [FILE]..."),
             0x89 => return super::version("sort"),
-            b'S' | b'T' | 0x81 | 0x83 | 0x84 | 0x85 | 0x86 => {}
+            0x86 => debug = true,
+            b'S' | b'T' | 0x81 | 0x83 | 0x84 | 0x85 => {}
             c => {
                 let _ = key_opts(&[c], &mut global);
             }
@@ -1630,7 +2064,39 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
     for k in &mut keys {
         if !k.opts.any() {
             k.opts = global;
+            k.sblanks = global.blanks;
+            k.eblanks = global.blanks;
         }
+    }
+    // The keys `--debug` shows: with none, the whole line when an option
+    // changes how it compares.
+    let mut debug_keys: Vec<&Key> = keys.iter().collect();
+    let gkey = Key {
+        sword: None,
+        schar: 0,
+        eword: None,
+        echar: 0,
+        opts: global,
+        sblanks: global.blanks,
+        eblanks: global.blanks,
+    };
+    let gkey_only = keys.is_empty() && !default_compare(&global);
+    if gkey_only {
+        debug_keys.push(&gkey);
+    }
+    if debug {
+        if check > 0 || output.is_some() {
+            let o = if check == 2 {
+                'C'
+            } else if check == 1 {
+                'c'
+            } else {
+                'o'
+            };
+            err("sort", format!("options '-{o} --debug' are incompatible"));
+            return 2;
+        }
+        debug_warnings(&debug_keys, &global, gkey_only, sep, unique || stable);
     }
     let eol = if zero { 0 } else { b'\n' };
     let mut data = Vec::new();
@@ -1674,7 +2140,7 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
     lines.pop();
     let cmp_keys = |a: &[u8], b: &[u8]| -> std::cmp::Ordering {
         if keys.is_empty() {
-            return compare_with(a, b, &global);
+            return compare_with(key_text(a, &gkey, sep), key_text(b, &gkey, sep), &global);
         }
         for k in &keys {
             let o = compare_with(key_text(a, k, sep), key_text(b, k, sep), &k.opts);
@@ -1757,6 +2223,10 @@ pub fn sort(argv: &[Vec<u8>]) -> i32 {
     }
     let mut out = Vec::with_capacity(data.len());
     for l in lines {
+        if debug {
+            debug_line(l, &debug_keys, sep, unique || stable, &mut out);
+            continue;
+        }
         out.extend_from_slice(l);
         out.push(eol);
     }
@@ -2233,6 +2703,7 @@ mod tests {
     #[test]
     fn sort_keys() {
         let k = parse_key(b"2,2n").unwrap();
+        assert_eq!(k.sword, Some(1));
         assert!(k.opts.numeric);
         assert_eq!(key_text(b"a 10 x", &k, None), b" 10");
         let k = parse_key(b"2").unwrap();
