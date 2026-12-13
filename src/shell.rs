@@ -238,6 +238,9 @@ pub struct Shell {
     /// runs in: `set -x` repeats the first character of `PS4` as many
     /// more times.
     pub(crate) trace_level: usize,
+    /// Destination selected by BASH_XTRACEFD. A failed assignment leaves
+    /// the previous destination active even though the variable changes.
+    xtrace_fd: Option<i32>,
 }
 
 /// Bytes of a value, for messages.
@@ -320,6 +323,7 @@ impl Shell {
             specials: Default::default(),
             substs_run: 0,
             trace_level: 0,
+            xtrace_fd: None,
             misc: Default::default(),
             debug_done: false,
             bash_command: String::new(),
@@ -337,6 +341,9 @@ impl Shell {
         };
         sh.specials.shell_name = sh.arg0.clone();
         sh.init_vars();
+        if let Some(value) = sh.vars.get(b"BASH_XTRACEFD").map(<[u8]>::to_vec) {
+            sh.set_xtrace_fd(Some(&value));
+        }
         sh
     }
 
@@ -1833,21 +1840,31 @@ impl Shell {
                         let cur = self.var_scalar(&a.name).unwrap_or_default();
                         v = self.convert_value(&a.name, v, Some(cur))?;
                     }
+                    // A temporary assignment through a nameref shadows
+                    // and exports its target. An element reference has
+                    // no environment name of its own, so shadow the
+                    // reference itself with a temporary string.
+                    let target = self.vars.resolve(&a.name);
+                    let readonly = self.vars.var(target).is_some_and(|v| v.readonly);
+                    let key = if readonly || !crate::parser::is_name(target) {
+                        a.name.clone()
+                    } else {
+                        target.to_vec()
+                    };
                     // Set as a plain value: no side effects of special
                     // variables (POSIXLY_CORRECT) for an external command.
-                    if !self
-                        .vars
-                        .var(&a.name)
-                        .is_some_and(|v| v.readonly || v.dynamic || v.nameref)
-                    {
-                        visible.push((a.name.clone(), self.vars.var(&a.name).cloned()));
-                        if a.name == b"PATH" {
+                    if !readonly && !self.vars.var(&key).is_some_and(|v| v.dynamic) {
+                        visible.push((key.clone(), self.vars.var(&key).cloned()));
+                        if key == b"PATH" {
                             // Later assignments may themselves run commands.
                             self.resolver.clear();
                         }
-                        let _ = self.vars.set(&a.name, v.clone());
+                        if self.vars.var(&key).is_some_and(|v| v.nameref) {
+                            *self.vars.entry(&key) = Default::default();
+                        }
+                        let _ = self.vars.set(&key, v.clone());
                     }
-                    assigns.push((a.name.clone(), v));
+                    assigns.push((key, v));
                     Ok(())
                 })
             } else {
@@ -1866,9 +1883,11 @@ impl Shell {
         let special = name == b"exec" || builtins::special_enabled(self, name).is_some();
         let assigns = self.drop_readonly_assigns(assigns, special)?;
 
-        if !(self.opts.posix && special)
-            && let Some(body) = self.funcs.get(name).cloned()
-        {
+        // POSIXLY_CORRECT on a special builtin takes effect early
+        // enough to make its prefix assignments persistent.
+        let posix_special =
+            special && (self.opts.posix || assigns.iter().any(|(k, _)| k == b"POSIXLY_CORRECT"));
+        if !posix_special && let Some(body) = self.funcs.get(name).cloned() {
             return self.with_command_env(cmd, &assigns, |sh| sh.call_function(&body, &argv));
         }
         if name == b"exec" {
@@ -1876,7 +1895,7 @@ impl Shell {
         }
         if let Some(b) = builtins::special_enabled(self, name) {
             // Assignments before a special builtin stay, in POSIX mode.
-            if !self.opts.posix {
+            if !posix_special {
                 // Outside POSIX mode, bash keeps them only for the
                 // builtin, as for any other.
                 // As bash, the redirections are expanded before the
@@ -2077,6 +2096,36 @@ impl Shell {
         p
     }
 
+    /// Select an open descriptor for tracing, closing the previous
+    /// explicitly selected stream on replacement, reset or unset.
+    pub(crate) fn set_xtrace_fd(&mut self, value: Option<&[u8]>) {
+        let next = if let Some(raw) = value.filter(|s| !s.is_empty()) {
+            let Some(fd) = std::str::from_utf8(raw)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .filter(|&n| sys::is_open(n))
+            else {
+                self.error(format!(
+                    "BASH_XTRACEFD: {}: invalid value for trace file descriptor",
+                    lossy(raw)
+                ));
+                return;
+            };
+            if !sys::is_writable_fd(fd) {
+                self.error(format!("BASH_XTRACEFD: {fd}: cannot open as FILE"));
+                return;
+            }
+            Some(fd)
+        } else {
+            None
+        };
+        if next != self.xtrace_fd
+            && let Some(old) = std::mem::replace(&mut self.xtrace_fd, next)
+        {
+            sys::close(old);
+        }
+    }
+
     /// Under `set -x`, writes `PS4` and `text` (a compound command's
     /// head: `for i in ...`, `(( ... ))`, `[[ ... ]]`).
     pub(crate) fn trace_text(&mut self, text: &[u8]) {
@@ -2086,7 +2135,7 @@ impl Shell {
         let mut line = self.ps4();
         line.extend_from_slice(text);
         line.push(b'\n');
-        let _ = sys::write_all(2, &line);
+        let _ = sys::write_all(self.xtrace_fd.unwrap_or(2), &line);
     }
 
     fn trace(&mut self, assigns: &[(Vec<u8>, Vec<u8>)], argv: &[Vec<u8>]) {
@@ -2127,7 +2176,7 @@ impl Shell {
             line.extend_from_slice(&quote_for_trace(a));
         }
         line.push(b'\n');
-        let _ = sys::write_all(2, &line);
+        let _ = sys::write_all(self.xtrace_fd.unwrap_or(2), &line);
     }
 
     /// Runs a command with no words left after expansion (`substs`: the
@@ -2143,18 +2192,31 @@ impl Shell {
             } else {
                 Vec::new()
             };
-            let shown = match self.run_assignment(a) {
-                Ok(v) => v,
+            // The assignment itself goes to the old trace stream. Its
+            // hook can close that descriptor before we have the output.
+            let old_trace = if self.opts.xtrace && a.name == b"BASH_XTRACEFD" {
+                sys::dup_above(self.xtrace_fd.unwrap_or(2), sys::SAVE_FD_BASE).ok()
+            } else {
+                None
+            };
+            let shown = self.run_assignment(a);
+            if let Ok(text) = &shown
+                && self.opts.xtrace
+            {
+                let mut line = ps4;
+                line.extend_from_slice(text);
+                line.push(b'\n');
+                let _ = sys::write_all(old_trace.or(self.xtrace_fd).unwrap_or(2), &line);
+            }
+            if let Some(copy) = old_trace {
+                sys::close(copy);
+            }
+            match shown {
+                Ok(_) => {}
                 // A failed assignment (read-only variable...) abandons
                 // the command line.
                 Err(Flow::Error(_)) => return Err(self.discard_posix_fatal()),
                 Err(f) => return Err(f),
-            };
-            if self.opts.xtrace {
-                let mut line = ps4;
-                line.extend_from_slice(&shown);
-                line.push(b'\n');
-                let _ = sys::write_all(2, &line);
             }
         }
         let status = if self.substs_run == substs {
@@ -2491,7 +2553,7 @@ impl Shell {
             if self
                 .vars
                 .var(k)
-                .is_some_and(|var| !var.dynamic && !var.readonly && !var.nameref)
+                .is_some_and(|var| !var.dynamic && !var.readonly)
             {
                 *self.vars.entry(k) = Default::default();
             }
@@ -2506,6 +2568,7 @@ impl Shell {
         if saved.iter().any(|(name, _)| name == b"PATH") {
             self.resolver.clear();
         }
+        let restore_posix = saved.iter().any(|(name, _)| name == b"POSIXLY_CORRECT");
         for (k, old) in saved.into_iter().rev() {
             match old {
                 Some(var) => *self.vars.entry(&k) = var,
@@ -2513,6 +2576,16 @@ impl Shell {
                     let _ = self.vars.unset_raw(&k);
                 }
             }
+        }
+        if restore_posix {
+            self.sync_posix_variable();
+        }
+    }
+
+    fn sync_posix_variable(&mut self) {
+        let on = self.vars.get(b"POSIXLY_CORRECT").is_some();
+        if self.opts.posix != on {
+            builtins::set_posix(self, on);
         }
     }
 
@@ -2617,7 +2690,11 @@ impl Shell {
         if self.vars.is_local(b"PATH") {
             self.resolver.clear();
         }
+        let restore_posix = self.vars.is_local(b"POSIXLY_CORRECT");
         self.vars.pop_scope();
+        if restore_posix {
+            self.sync_posix_variable();
+        }
         if pushed {
             self.pop_bash_argv();
         }

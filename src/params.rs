@@ -1161,6 +1161,12 @@ impl Shell {
         value: Vec<u8>,
     ) -> Result<(), crate::vars::ReadOnly> {
         self.vars.set(name, value)?;
+        if resolved == b"POSIXLY_CORRECT" {
+            crate::builtins::set_posix(self, true);
+        } else if resolved == b"BASH_XTRACEFD" {
+            let value = self.vars.get(resolved).map(<[u8]>::to_vec);
+            self.set_xtrace_fd(value.as_deref());
+        }
         if resolved == b"PATH" {
             self.resolver.clear();
         }
@@ -1544,6 +1550,11 @@ impl Shell {
                 lossy(&resolved)
             ));
             return Err(Flow::Error(1));
+        }
+        if resolved == b"POSIXLY_CORRECT" {
+            crate::builtins::set_posix(self, false);
+        } else if resolved == b"BASH_XTRACEFD" {
+            self.set_xtrace_fd(None);
         }
         if resolved == b"PATH" {
             self.resolver.clear();

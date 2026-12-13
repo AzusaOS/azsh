@@ -101,6 +101,15 @@ pub fn is_open(fd: i32) -> bool {
     unsafe { syscall!(FCNTL, fd, F_GETFD) }.is_ok()
 }
 
+/// Whether the descriptor was opened for writing or reading and writing.
+pub(crate) fn is_writable_fd(fd: i32) -> bool {
+    const F_GETFL: usize = 3;
+    const O_ACCMODE: usize = 3;
+    // SAFETY: F_GETFL only reads the descriptor's status flags.
+    unsafe { syscall!(FCNTL, fd, F_GETFL) }
+        .is_ok_and(|flags| matches!(flags as usize & O_ACCMODE, 1 | 2))
+}
+
 /// Closes `fd`, ignoring errors (as a shell does for `N>&-`).
 pub fn close(fd: i32) {
     let _ = close_checked(fd);
