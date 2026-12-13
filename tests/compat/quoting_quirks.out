@@ -8,4 +8,11 @@ quoting_quirks.sh: line 9: : arithmetic syntax error: operand expected (error t
 [x] [x] [x] [x] [x] [] [] [] [] []
 [x] [] [x]
 x x x
+a
+quoting_quirks.sh: line 15: syntax error near unexpected token `&'
+quoting_quirks.sh: line 15: `test=(first & second); echo not run'
+1
+quoting_quirks.sh: line 17: syntax error near unexpected token `;'
+quoting_quirks.sh: line 17: `x=(a ; b)'
+c
 [exit 0]

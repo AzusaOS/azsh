@@ -516,9 +516,12 @@ impl Shell {
         let mut parser = Reader::new(src)
             .starting_at_line(first_line)
             .final_input(true);
+        // Where `parser` started in `src` (it restarts after a line
+        // discarded).
+        let mut base = 0;
         loop {
             if by_lines && !self.opts.interactive && self.edit.history_on {
-                let at = parser.offset().min(src.len());
+                let at = (base + parser.offset()).min(src.len());
                 let line = first_line + src[..at].iter().filter(|&&c| c == b'\n').count();
                 return self.run_script_lines(&src[at..], line);
             }
@@ -537,7 +540,7 @@ impl Shell {
                     // The last command of `-c` may replace the shell.
                     let ending = kind == TextKind::CommandString
                         && !self.is_child
-                        && src[parser.offset().min(src.len())..]
+                        && src[(base + parser.offset()).min(src.len())..]
                             .iter()
                             .all(u8::is_ascii_whitespace);
                     let r = if ending {
@@ -572,6 +575,29 @@ impl Shell {
                 Ok(None) => return Ok(self.status),
                 Err(e) => {
                     self.syntax_error_in(&e, &parser);
+                    // A bad `name=(...)` in a script: the rest of its line
+                    // is dropped (status 1; the end in POSIX mode).
+                    if e.discard_line && kind == TextKind::Script && !self.opts.interactive {
+                        self.status = 1;
+                        if self.opts.posix {
+                            return Err(Flow::Exit(1));
+                        }
+                        let skip = e.line.saturating_sub(first_line) + 1;
+                        let Some(end) = src
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &c)| c == b'\n')
+                            .nth(skip - 1)
+                            .map(|(i, _)| i + 1)
+                        else {
+                            return Ok(1);
+                        };
+                        base = end;
+                        parser = Reader::new(&src[end..])
+                            .starting_at_line(e.line + 1)
+                            .final_input(true);
+                        continue;
+                    }
                     self.status = 2;
                     // One in a command substitution ends a non-interactive
                     // shell, as in bash (with its statuses).
@@ -661,6 +687,7 @@ impl Shell {
             self.syntax_error(&ParseError {
                 msg,
                 incomplete: false,
+                discard_line: false,
                 line,
             });
         }
@@ -696,6 +723,7 @@ impl Shell {
             let quoted = ParseError {
                 msg: format!("`{text}'"),
                 incomplete: false,
+                discard_line: false,
                 line: e.line,
             };
             self.syntax_error(&quoted);
@@ -774,6 +802,13 @@ impl Shell {
                     }
                     Err(e) => {
                         self.syntax_error_in(&e, &parser);
+                        if e.discard_line {
+                            self.status = 1;
+                            if self.opts.posix && !self.opts.interactive {
+                                return self.finish(1);
+                            }
+                            break buf.len();
+                        }
                         self.status = 2;
                         if !self.opts.interactive {
                             return self.finish(2);

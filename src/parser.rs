@@ -23,6 +23,9 @@ pub struct ParseError {
     pub msg: String,
     /// The input ended inside a construct: more input could complete it.
     pub incomplete: bool,
+    /// A bad word in `name=(...)`: a script goes on with its next line
+    /// (bash discards the line read, outside POSIX mode).
+    pub discard_line: bool,
     /// 1-based line of the error.
     pub line: usize,
 }
@@ -266,6 +269,7 @@ impl<'a> Parser<'a> {
         Err(ParseError {
             msg: msg.into(),
             incomplete: false,
+            discard_line: false,
             line: self.line(),
         })
     }
@@ -290,6 +294,7 @@ impl<'a> Parser<'a> {
         Err(ParseError {
             msg,
             incomplete: true,
+            discard_line: false,
             line,
         })
     }
@@ -1327,6 +1332,7 @@ impl<'a> Parser<'a> {
         Err(ParseError {
             msg: format!("syntax error near `{}'", String::from_utf8_lossy(text)),
             incomplete: false,
+            discard_line: false,
             line: st.cur_line,
         })
     }
@@ -1389,6 +1395,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         msg: "unexpected argument to conditional binary operator".into(),
                         incomplete: false,
+                        discard_line: false,
                         line: self.line() + usize::from(!self.src.ends_with(b"\n")),
                     });
                 }
@@ -1790,7 +1797,10 @@ impl<'a> Parser<'a> {
             }
             let value = self.parse_word(Mode::Normal)?;
             if value.is_empty() && key.is_none() {
-                return self.unexpected();
+                return self.unexpected().map_err(|e| ParseError {
+                    discard_line: true,
+                    ..e
+                });
             }
             let value = if key.is_some() {
                 colon_tildes(value)
@@ -2267,6 +2277,7 @@ impl<'a> Parser<'a> {
                                 ParseError {
                                     msg: "unexpected EOF while looking for matching `)'".into(),
                                     incomplete: true,
+                                    discard_line: false,
                                     line,
                                 }
                             } else {
@@ -2479,6 +2490,7 @@ impl<'a> Parser<'a> {
                     let bad = || ParseError {
                         msg: "bad substitution".into(),
                         incomplete: false,
+                        discard_line: false,
                         line: 0,
                     };
                     let w = match self.parse_word(Mode::Index) {
@@ -2969,6 +2981,7 @@ impl Reader {
                 return Err(ParseError {
                     msg: "alias expansion loops".into(),
                     incomplete: false,
+                    discard_line: false,
                     line: 1,
                 });
             }
