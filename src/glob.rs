@@ -1088,10 +1088,21 @@ pub fn glob(pat: &[u8]) -> Vec<Vec<u8>> {
 /// empty when nothing matches.
 pub fn glob_with(pat: &[u8], o: &GlobOpts) -> Vec<Vec<u8>> {
     let absolute = pat.first() == Some(&b'/');
-    let comps: Vec<&[u8]> = components(pat, o.extglob)
+    let mut comps: Vec<&[u8]> = components(pat, o.extglob)
         .into_iter()
         .filter(|c| !c.is_empty())
         .collect();
+    // `**/**` is `**`, as bash reads it (what comes before is then
+    // a pattern: see below).
+    let mut collapsed = false;
+    if o.globstar {
+        let n = comps.len();
+        comps.dedup_by(|a, b| *a == b"**" && *b == b"**");
+        collapsed = comps.len() != n;
+    }
+    // A component with a pattern has been seen: as bash, the directory
+    // a final `**` starts from is then given without its `/`.
+    let mut magic_before = collapsed;
     let dotglob = o.dotglob || !o.ignore.is_empty();
     let mopts = MatchOpts {
         extglob: o.extglob,
@@ -1109,7 +1120,11 @@ pub fn glob_with(pat: &[u8], o: &GlobOpts) -> Vec<Vec<u8>> {
             for base in &bases {
                 if last {
                     if !base.is_empty() && base != b"/" {
-                        next.push(base.clone());
+                        let mut b = base.clone();
+                        if magic_before && b.len() > 1 {
+                            b.pop();
+                        }
+                        next.push(b);
                     }
                     walk(base, o, false, false, &mut next);
                 } else {
@@ -1120,6 +1135,7 @@ pub fn glob_with(pat: &[u8], o: &GlobOpts) -> Vec<Vec<u8>> {
                 }
             }
             bases = next;
+            magic_before = true;
             continue;
         }
         if !has_magic_with(comp, o.extglob) {
@@ -1130,7 +1146,9 @@ pub fn glob_with(pat: &[u8], o: &GlobOpts) -> Vec<Vec<u8>> {
                     if oscall::fs::symlink_metadata(&p[..]).is_ok() {
                         next.push(p);
                     }
-                } else if !final_comp || oscall::fs::metadata(&p[..]).is_ok_and(|m| m.is_dir()) {
+                } else if (!final_comp && !magic_before)
+                    || oscall::fs::metadata(&p[..]).is_ok_and(|m| m.is_dir())
+                {
                     p.push(b'/');
                     next.push(p);
                 }
@@ -1138,6 +1156,7 @@ pub fn glob_with(pat: &[u8], o: &GlobOpts) -> Vec<Vec<u8>> {
             bases = next;
             continue;
         }
+        magic_before = true;
         let pattern = Pattern::new(comp, mopts);
         let explicit_dot =
             comp.first() == Some(&b'.') || (comp.starts_with(b"\\.") && comp.len() > 1);
@@ -1191,8 +1210,8 @@ pub fn glob_with(pat: &[u8], o: &GlobOpts) -> Vec<Vec<u8>> {
             lastc != b"." && lastc != b".." && !ignore.iter().any(|p| p.matches(b))
         });
     }
+    // Sorted; as bash, a name reached twice (`**/a/**`) is kept twice.
     bases.sort();
-    bases.dedup();
     bases
 }
 

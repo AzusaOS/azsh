@@ -370,3 +370,23 @@ s=$s$s$s$s$s$s$s$s
         start.elapsed()
     );
 }
+
+#[test]
+fn globstar_after_patterns() {
+    // As bash: `**/**` is `**`; a final `**` after a pattern gives its
+    // directory without the `/`; a name reached twice is kept twice.
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("globstar-after");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("a/a/a")).unwrap();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    let script = "shopt -s globstar; echo a/**; echo a/**/**; echo **/a/**; echo */**; \
+                  echo **/**/**; echo **/**; echo a/**/**/; echo */a/a";
+    let (o, e, st) = run_in(&root, script);
+    assert_eq!(e, "");
+    assert_eq!(st, 0);
+    assert_eq!(
+        o,
+        "a/ a/a a/a/a\na a/a a/a/a\na a/a a/a a/a/a a/a/a a/a/a\na a/a a/a/a b\n\
+         a a/a a/a/a b\na a/a a/a/a b\na/ a/a/ a/a/a/\na/a/a\n"
+    );
+}
