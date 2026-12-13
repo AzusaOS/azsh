@@ -1909,7 +1909,12 @@ impl Shell {
         let Some(path) = path else {
             if let Some(applet) = applets::find(name) {
                 return self.with_command_env(cmd, &assigns, |sh| {
-                    Ok(applets::run_with_env(applet, &argv, sh.environ_with(&[])))
+                    Ok(applets::run_with_system(
+                        applet,
+                        &argv,
+                        sh.command_env(&[]),
+                        &sh.resolver.system,
+                    ))
                 });
             }
             if let Some(handler) = self.funcs.get(&b"command_not_found_handle"[..]).cloned() {
@@ -2234,9 +2239,14 @@ impl Shell {
                 let env = if clear_env {
                     Vec::new()
                 } else {
-                    self.environ_with(assigns)
+                    self.command_env(assigns)
                 };
-                return Err(Flow::Exit(applets::run_with_env(applet, args, env)));
+                return Err(Flow::Exit(applets::run_with_system(
+                    applet,
+                    args,
+                    env,
+                    &self.resolver.system,
+                )));
             }
             self.error(format!("exec: {}: not found", lossy(name)));
             return self.exec_failed(127);
@@ -2432,6 +2442,13 @@ impl Shell {
 
     /// The environment of a command: exported variables plus `assigns`.
     pub fn environ_with(&self, assigns: &[(Vec<u8>, Vec<u8>)]) -> Vec<Vec<u8>> {
+        let mut env = self.command_env(assigns);
+        path::expand_env(&mut env, &self.resolver.system);
+        env
+    }
+
+    // Keep the original search path until we cross an exec boundary.
+    fn command_env(&self, assigns: &[NameValue]) -> Vec<Vec<u8>> {
         let mut env = self.vars.environ();
         self.function_environ(&mut env);
         for (k, v) in assigns {
@@ -2441,18 +2458,6 @@ impl Shell {
             e.extend_from_slice(v);
             e.push(0);
             env.push(e);
-        }
-        // `@/` entries mean nothing to other programs.
-        for e in env.iter_mut() {
-            if let Some(p) = e.strip_prefix(b"PATH=")
-                && let Some(p) =
-                    path::for_children(p.strip_suffix(b"\0").unwrap_or(p), &self.resolver.system)
-            {
-                let mut n = b"PATH=".to_vec();
-                n.extend_from_slice(&p);
-                n.push(0);
-                *e = n;
-            }
         }
         env
     }

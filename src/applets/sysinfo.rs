@@ -2,7 +2,7 @@
 //! echo, printf, test, `[`, true, false, kill (through the builtins), env,
 //! pwd, uname, id, date, which, clear.
 
-use super::{environ, err, getenv, number, spawn, which_path};
+use super::{environ, err, getenv, number, spawn, which_in};
 use crate::Shell;
 use crate::builtins::Builtin;
 use crate::sys;
@@ -632,7 +632,7 @@ pub fn which(argv: &[Vec<u8>]) -> i32 {
         return 1;
     };
     let all = flags.contains(&b'a');
-    let path = getenv(b"PATH").unwrap_or_default();
+    let path = getenv(b"PATH").unwrap_or_else(|| super::DEFAULT_SEARCH.to_vec());
     let mut status = 0;
     let mut out = Vec::new();
     for name in &ops {
@@ -646,7 +646,7 @@ pub fn which(argv: &[Vec<u8>]) -> i32 {
                     found.push(p);
                 }
             }
-        } else if let Some(p) = which_path(name) {
+        } else if let Some(p) = which_in(name, Some(&path)) {
             found.push(p);
         }
         if found.is_empty() {
@@ -665,7 +665,9 @@ pub fn which(argv: &[Vec<u8>]) -> i32 {
             out.push(b'\n');
         }
     }
-    let _ = sys::write_all(1, &out);
+    if !super::write_output("which", &out) {
+        return 1;
+    }
     status
 }
 

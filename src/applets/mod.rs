@@ -98,13 +98,27 @@ const LIST: &[(&str, Applet)] = &[
 
 /// The environment applets see while the shell runs one (`None`: the
 /// process's own).
-static ENV: Mutex<Option<Vec<Vec<u8>>>> = Mutex::new(None);
+static ENV: Mutex<Option<AppletEnv>> = Mutex::new(None);
+
+struct AppletEnv {
+    entries: Vec<Vec<u8>>,
+    system: Vec<Vec<u8>>,
+}
 
 /// Runs `applet` with `env` (`NAME=value` entries, a trailing NUL
 /// allowed) as its environment: what `env` prints, `TZ` for `date` and
 /// `ls -l`, `PATH` for `which` and the commands `env`/`xargs`/`find`
 /// start.
 pub fn run_with_env(applet: Applet, argv: &[Vec<u8>], env: Vec<Vec<u8>>) -> i32 {
+    run_with_system(applet, argv, env, &[])
+}
+
+pub(crate) fn run_with_system(
+    applet: Applet,
+    argv: &[Vec<u8>],
+    env: Vec<Vec<u8>>,
+    system: &[Vec<u8>],
+) -> i32 {
     let env = env
         .into_iter()
         .map(|mut e| {
@@ -114,13 +128,16 @@ pub fn run_with_env(applet: Applet, argv: &[Vec<u8>], env: Vec<Vec<u8>>) -> i32 
             e
         })
         .collect();
-    let old = lock_env().replace(env);
+    let old = lock_env().replace(AppletEnv {
+        entries: env,
+        system: system.to_vec(),
+    });
     let r = applet(argv);
     *lock_env() = old;
     r
 }
 
-fn lock_env() -> std::sync::MutexGuard<'static, Option<Vec<Vec<u8>>>> {
+fn lock_env() -> std::sync::MutexGuard<'static, Option<AppletEnv>> {
     ENV.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -128,7 +145,7 @@ fn lock_env() -> std::sync::MutexGuard<'static, Option<Vec<Vec<u8>>>> {
 /// The environment of the running applet, `NAME=value` entries.
 fn environ() -> Vec<Vec<u8>> {
     if let Some(e) = lock_env().as_ref() {
-        return e.clone();
+        return e.entries.clone();
     }
     use std::os::unix::ffi::OsStrExt;
     std::env::vars_os()
@@ -149,30 +166,15 @@ fn getenv(name: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// Where command `name` is: itself when it has a `/`, else found in
-/// `$PATH` (`@/` entries through apkg). With `PATH` unset, `@/bin:@/sbin`
-/// and then the system's `/bin:/usr/bin` (what `execvp` would use) are
-/// searched.
-fn which_path(name: &[u8]) -> Option<Vec<u8>> {
-    which_in(name, getenv(b"PATH"))
-}
+/// Only an absent PATH gets a default. An explicit PATH can include
+/// apkg entries, or intentionally omit them (including --system-path).
+const DEFAULT_SEARCH: &[u8] = b"@/bin:@/sbin:/bin:/usr/bin";
 
-/// [`which_path`] with `path` as `PATH`.
-fn which_in(name: &[u8], path: Option<Vec<u8>>) -> Option<Vec<u8>> {
+fn which_in(name: &[u8], path: Option<&[u8]>) -> Option<Vec<u8>> {
     if name.contains(&b'/') {
         return oscall::fs::metadata(name).is_ok().then(|| name.to_vec());
     }
-    let mut resolver = crate::path::Resolver::new(getenv(b"HOME"));
-    match path {
-        // The `PATH` azsh passes on has real directories: apkg first, as
-        // in the shell.
-        Some(path) => resolver
-            .search(name, &crate::path::filter(&path))
-            .or_else(|| resolver.search(name, &path)),
-        None => resolver
-            .search(name, crate::path::DEFAULT_PATH)
-            .or_else(|| resolver.search(name, b"/bin:/usr/bin")),
-    }
+    crate::path::Resolver::new(getenv(b"HOME")).search(name, path.unwrap_or(DEFAULT_SEARCH))
 }
 
 /// For a command found nowhere: `sh` (and `bash`) are azsh itself.
@@ -207,17 +209,20 @@ enum Started {
 /// the `PATH` of `env`, else an applet (run at once). A failure is
 /// reported as `who: WHAT‘name’: error`.
 fn start(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>], what: &str) -> Started {
-    let path = env
-        .iter()
-        .find_map(|e| e.strip_prefix(b"PATH=").map(<[u8]>::to_vec));
+    let path = env.iter().find_map(|e| e.strip_prefix(b"PATH="));
     let found = which_in(&argv[0], path);
+    let system = lock_env()
+        .as_ref()
+        .map(|e| e.system.clone())
+        .unwrap_or_default();
     if found.is_none()
         && let Some(applet) = find(&argv[0])
     {
-        return Started::Done(sys::WaitStatus::Exited(run_with_env(
+        return Started::Done(sys::WaitStatus::Exited(run_with_system(
             applet,
             argv,
             env.to_vec(),
+            &system,
         )));
     }
     let Some(path) = found.or_else(|| self_as_shell(&argv[0])) else {
@@ -240,7 +245,8 @@ fn start(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>], what: &str) -> Started {
             })
             .collect()
     };
-    let envz = nul(env);
+    let mut envz = nul(env);
+    crate::path::expand_env(&mut envz, &system);
     let argvz = nul(argv);
     match sys::fork() {
         Ok(None) => {
@@ -262,8 +268,8 @@ fn start(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>], what: &str) -> Started {
                 p.push(0);
                 sh_argv.push(p);
                 sh_argv.extend(argvz[1..].iter().cloned());
-                if let Some(sh) = which_in(b"sh", Some(b"/bin:/usr/bin".to_vec()))
-                    .or_else(|| self_as_shell(b"sh"))
+                if let Some(sh) =
+                    which_in(b"sh", Some(b"/bin:/usr/bin")).or_else(|| self_as_shell(b"sh"))
                 {
                     e = sys::execve(&sh, &sh_argv, &envz);
                 }
@@ -282,26 +288,36 @@ fn start(who: &str, argv: &[Vec<u8>], env: &[Vec<u8>], what: &str) -> Started {
     }
 }
 
-/// Runs a command with `env`, its standard output into a pipe: returns
-/// what it wrote.
+/// An applet may run synchronously inside start, so capturing it in a
+/// pipe and only reading afterwards would deadlock on long output.
 fn capture(argv: &[Vec<u8>], env: &[Vec<u8>]) -> Vec<u8> {
-    let Ok((r, w)) = sys::pipe() else {
+    let Ok(fd) = sys::capture_file() else {
         return Vec::new();
     };
-    let saved = sys::dup_above(1, 10).ok();
-    let _ = sys::dup2(w, 1);
-    sys::close(w);
-    let started = start("sed", argv, env, "");
+    let saved = if sys::is_open(1) {
+        let Ok(copy) = sys::dup_above(1, sys::SAVE_FD_BASE) else {
+            sys::close(fd);
+            return Vec::new();
+        };
+        Some(copy)
+    } else {
+        None
+    };
+    let started = sys::dup2(fd, 1).ok().map(|_| start("sed", argv, env, ""));
     if let Some(s) = saved {
         let _ = sys::dup2(s, 1);
         sys::close(s);
+    } else {
+        sys::close(1);
     }
-    let mut out = Vec::new();
-    let _ = sys::read_to_end(r, &mut out);
-    sys::close(r);
-    if let Started::Child(pid) = started {
+    if let Some(Started::Child(pid)) = started {
         wait_child(pid);
     }
+    let mut out = Vec::new();
+    if sys::rewind(fd).is_ok() {
+        let _ = sys::read_to_end(fd, &mut out);
+    }
+    sys::close(fd);
     out
 }
 

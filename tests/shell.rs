@@ -510,3 +510,27 @@ tmp=prefix "$d/script" first
         )
     );
 }
+
+#[test]
+fn fallback_which_respects_explicit_path() {
+    let (o, e, s) = run_with(
+        &[
+            "--system-path",
+            "-c",
+            r#"PATH=/nonexistent
+type ls; which ls; echo $?; which -a ls; echo $?
+env PATH=/bin:/usr/bin /usr/bin/printenv PATH
+env PATH=@/bin /usr/bin/printenv PATH"#,
+        ],
+        "",
+    );
+    assert_eq!(
+        (o.as_str(), s),
+        (
+            "ls is an azsh applet\n1\n1\n/bin:/usr/bin\n/usr/bin:/bin\n",
+            0
+        ),
+        "{e}"
+    );
+    assert_eq!(e.matches("no ls in (/nonexistent)").count(), 2, "{e}");
+}

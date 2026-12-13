@@ -131,6 +131,21 @@ pub fn for_children(path: &[u8], system: &[Vec<u8>]) -> Option<Vec<u8>> {
     Some(out.join(&b':'))
 }
 
+/// Translate the PATH in a NUL-terminated execve environment.
+pub(crate) fn expand_env(env: &mut [Vec<u8>], system: &[Vec<u8>]) {
+    // `@/` entries mean nothing to other programs.
+    for e in env {
+        if let Some(p) = e.strip_prefix(b"PATH=")
+            && let Some(p) = for_children(p.strip_suffix(b"\0").unwrap_or(p), system)
+        {
+            let mut n = b"PATH=".to_vec();
+            n.extend_from_slice(&p);
+            n.push(0);
+            *e = n;
+        }
+    }
+}
+
 /// Looks commands up in `PATH` and remembers what it found, as bash's
 /// `hash` does.
 #[derive(Debug, Default)]
