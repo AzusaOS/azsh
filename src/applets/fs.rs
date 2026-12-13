@@ -2340,14 +2340,18 @@ pub fn readlink(argv: &[Vec<u8>]) -> i32 {
             Err(e) => {
                 status = 1;
                 if verbose {
-                    let _ = sys::write_all(1, &out);
+                    if !super::write_output("readlink", &out) {
+                        return 1;
+                    }
                     out.clear();
                     fail("readlink", p, e);
                 }
             }
         }
     }
-    let _ = sys::write_all(1, &out);
+    if !super::write_output("readlink", &out) {
+        return 1;
+    }
     status
 }
 
@@ -2452,14 +2456,18 @@ pub fn realpath(argv: &[Vec<u8>]) -> i32 {
             Err(e) => {
                 status = 1;
                 if !quiet {
-                    let _ = sys::write_all(1, &out);
+                    if !super::write_output("realpath", &out) {
+                        return 1;
+                    }
                     out.clear();
                     fail("realpath", p, e);
                 }
             }
         }
     }
-    let _ = sys::write_all(1, &out);
+    if !super::write_output("realpath", &out) {
+        return 1;
+    }
     status
 }
 
@@ -3049,7 +3057,9 @@ pub fn stat(argv: &[Vec<u8>]) -> i32 {
             let f = match statfs(p) {
                 Ok(f) => f,
                 Err(e) => {
-                    let _ = sys::write_all(1, &out);
+                    if !super::write_output("stat", &out) {
+                        return 1;
+                    }
                     out.clear();
                     err(
                         "stat",
@@ -3084,7 +3094,9 @@ pub fn stat(argv: &[Vec<u8>]) -> i32 {
             Ok(m) => m,
             Err(e) => {
                 let e = sys::Error::from_raw_os_error(e.raw_os_error().unwrap_or(0));
-                let _ = sys::write_all(1, &out);
+                if !super::write_output("stat", &out) {
+                    return 1;
+                }
                 out.clear();
                 err(
                     "stat",
@@ -3116,7 +3128,9 @@ pub fn stat(argv: &[Vec<u8>]) -> i32 {
         };
         out.extend_from_slice(&stat_expand(&f, p, Some(&m), None, esc));
     }
-    let _ = sys::write_all(1, &out);
+    if !super::write_output("stat", &out) {
+        return 1;
+    }
     status
 }
 
@@ -3282,7 +3296,9 @@ pub fn mktemp(argv: &[Vec<u8>]) -> i32 {
         }
         let mut out = path;
         out.push(b'\n');
-        let _ = sys::write_all(1, &out);
+        if !super::write_output("mktemp", &out) {
+            return 1;
+        }
         return 0;
     }
     1

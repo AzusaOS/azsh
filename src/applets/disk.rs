@@ -112,14 +112,19 @@ impl Du {
         self.out.extend_from_slice(path);
         self.out.push(self.eol);
         if self.out.len() > 1 << 16 {
-            let _ = sys::write_all(1, &self.out);
-            self.out.clear();
+            self.flush();
         }
     }
 
-    fn complain(&mut self, msg: String) {
-        let _ = sys::write_all(1, &self.out);
+    fn flush(&mut self) {
+        if !super::write_output("du", &self.out) {
+            self.status = 1;
+        }
         self.out.clear();
+    }
+
+    fn complain(&mut self, msg: String) {
+        self.flush();
         err("du", msg);
         self.status = 1;
     }
@@ -347,7 +352,7 @@ pub fn du(argv: &[Vec<u8>]) -> i32 {
     if total {
         d.print(sum, b"total");
     }
-    let _ = sys::write_all(1, &d.out);
+    d.flush();
     d.status
 }
 
@@ -725,7 +730,9 @@ pub fn df(argv: &[Vec<u8>]) -> i32 {
         out.push_str(line.trim_end());
         out.push('\n');
     }
-    let _ = sys::write_all(1, out.as_bytes());
+    if !super::write_output("df", out.as_bytes()) {
+        return 1;
+    }
     if rows.is_empty() && status == 0 {
         err("df", "no file systems processed");
         return 1;

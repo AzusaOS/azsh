@@ -92,7 +92,7 @@ pub fn cat(argv: &[Vec<u8>]) -> i32 {
         let mut write_err = false;
         let ok = each_chunk("cat", &p, |c| {
             if plain {
-                write_err = sys::write_all(1, c).is_err();
+                write_err = !super::write_output("cat", c);
                 return !write_err;
             }
             let mut out = Vec::with_capacity(c.len() + c.len() / 8);
@@ -139,7 +139,7 @@ pub fn cat(argv: &[Vec<u8>]) -> i32 {
                     _ => out.push(b),
                 }
             }
-            write_err = sys::write_all(1, &out).is_err();
+            write_err = !super::write_output("cat", &out);
             !write_err
         });
         if !ok || write_err {
@@ -260,7 +260,12 @@ pub fn head(argv: &[Vec<u8>]) -> i32 {
             };
             let hdr = format!("{}==> {name} <==\n", if first { "" } else { "\n" });
             first = false;
-            let _ = sys::write_all(1, hdr.as_bytes());
+            if !super::write_output("head", hdr.as_bytes()) {
+                if fd != 0 {
+                    sys::close(fd);
+                }
+                return 1;
+            }
         }
         if let Err(e) = head_fd(fd, bytes, count, delim) {
             match e {
@@ -493,7 +498,7 @@ pub fn wc(argv: &[Vec<u8>]) -> i32 {
             line.push_str(&String::from_utf8_lossy(n));
         }
         line.push('\n');
-        let _ = sys::write_all(1, line.as_bytes());
+        super::write_output("wc", line.as_bytes())
     };
     for p in &files {
         let mut c = [0u64; 5];
@@ -502,8 +507,8 @@ pub fn wc(argv: &[Vec<u8>]) -> i32 {
         // A UTF-8 sequence cut between two reads.
         let mut pending: Vec<u8> = Vec::new();
         if p != b"-" && oscall::fs::metadata(&p[..]).is_ok_and(|m| m.is_dir()) {
-            if total_mode != b'o' {
-                print(&c, show_name.then_some(p), width);
+            if total_mode != b'o' && !print(&c, show_name.then_some(p), width) {
+                return 1;
             }
             err(
                 "wc",
@@ -580,17 +585,17 @@ pub fn wc(argv: &[Vec<u8>]) -> i32 {
             total[k] += c[k];
         }
         total[4] = total[4].max(c[4]);
-        if total_mode != b'o' {
-            print(&c, show_name.then_some(p), width);
+        if total_mode != b'o' && !print(&c, show_name.then_some(p), width) {
+            return 1;
         }
     }
-    match total_mode {
+    let written = match total_mode {
         b'y' => print(&total, Some(b"total"), width),
         b'o' => print(&total, None, width),
         b'a' if files.len() > 1 => print(&total, Some(b"total"), width),
-        _ => {}
-    }
-    status
+        _ => true,
+    };
+    if written { status } else { 1 }
 }
 
 /// `basename NAME [SUFFIX]`, `basename -a [-s SUFFIX] [-z] NAME...`
@@ -658,7 +663,7 @@ pub fn basename(argv: &[Vec<u8>]) -> i32 {
         out.extend_from_slice(&b);
         out.push(eol);
     }
-    i32::from(sys::write_all(1, &out).is_err())
+    i32::from(!super::write_output("basename", &out))
 }
 
 /// `dirname [-z] NAME...`
@@ -705,7 +710,7 @@ pub fn dirname(argv: &[Vec<u8>]) -> i32 {
         out.extend_from_slice(d);
         out.push(eol);
     }
-    i32::from(sys::write_all(1, &out).is_err())
+    i32::from(!super::write_output("dirname", &out))
 }
 
 /// `sleep NUMBER[SUFFIX]...` (`inf` sleeps until interrupted).

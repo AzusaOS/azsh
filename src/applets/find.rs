@@ -90,7 +90,10 @@ struct Find {
 impl Find {
     fn flush(&mut self) {
         if !self.out.is_empty() {
-            let _ = sys::write_all(1, &self.out);
+            if !super::write_output("find", &self.out) {
+                self.status = 1;
+                self.quit = true;
+            }
             self.out.clear();
         }
     }
@@ -105,7 +108,10 @@ impl Find {
                 }
             }
             Some(fd) => {
-                let _ = sys::write_all(fd, data);
+                if let Err(e) = sys::write_all(fd, data) {
+                    self.complain(format!("write error: {}", sys::strerror(e)));
+                    self.quit = true;
+                }
             }
         }
     }
@@ -963,8 +969,11 @@ pub fn find(argv: &[Vec<u8>]) -> i32 {
         }
     }
     for (_, fd) in &f.files {
-        if *fd > 2 {
-            sys::close(*fd);
+        if *fd > 2
+            && let Err(e) = sys::close_checked(*fd)
+        {
+            err("find", format!("write error: {}", sys::strerror(e)));
+            f.status = 1;
         }
     }
     f.status

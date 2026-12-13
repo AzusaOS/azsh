@@ -244,3 +244,42 @@ fn cp_one_file_system_retains_mount_point_without_its_children() {
         b"other device"
     );
 }
+
+#[test]
+fn output_failures_set_status_and_report_an_error() {
+    if !Path::new("/dev/full").exists() {
+        return;
+    }
+    let d = Scratch::new();
+    fs::write(d.path("f"), b"data\n").unwrap();
+    for args in [
+        &["readlink", "-f", "."][..],
+        &["realpath", "."],
+        &["stat", "-c", "%n", "."],
+        &["mktemp", "-u"],
+        &["du", "-s", "."],
+        &["df", "."],
+        &["find", ".", "-maxdepth", "0"],
+        &["wc", "f"],
+        &["cat", "f"],
+        &["sed", "s/a/x/", "f"],
+    ] {
+        let out = d
+            .command(args)
+            .stdout(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        let code = if args[0] == "sed" { 4 } else { 1 };
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("No space left on device"),
+            "{args:?}: {out:?}"
+        );
+    }
+    d.run(&["find", ".", "-fprint", "/dev/full"], 1);
+}
