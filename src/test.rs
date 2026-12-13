@@ -215,8 +215,7 @@ fn is_set_var(sh: &mut Shell, arg: &[u8], expand: bool) -> Result<bool, Flow> {
         // `Err`: a negative index that reaches before the first element.
         let found = sh.with_value(base, |v| match v {
             Some(Value::Indexed(m)) => {
-                let end = m.keys().next_back().map_or(0, |k| k + 1);
-                let i = if index < 0 { end + index } else { index };
+                let i = crate::vars::array_index(m, index);
                 if i < 0 {
                     Err(())
                 } else {

@@ -334,7 +334,7 @@ impl crate::arith::Env for ShellArith<'_> {
     }
 
     fn get_index(&mut self, name: &[u8], i: i64) -> Result<Option<Vec<u8>>, ArithError> {
-        if i < 0 && self.0.array_end(name) + i < 0 {
+        if i < 0 && self.0.absolute_index(name, i) < 0 {
             self.0
                 .error(format!("{}: bad array subscript", lossy(name)));
         }
@@ -973,14 +973,7 @@ impl Shell {
     pub fn var_index(&self, name: &[u8], i: i64) -> Option<Vec<u8>> {
         self.with_value(name, |v| match v? {
             Value::Str(s) => (i == 0 || i == -1).then(|| s.clone()),
-            Value::Indexed(m) => {
-                let i = if i < 0 {
-                    m.keys().next_back()? + 1 + i
-                } else {
-                    i
-                };
-                m.get(&i).cloned()
-            }
+            Value::Indexed(m) => m.get(&crate::vars::array_index(m, i)).cloned(),
             Value::Assoc(a) => a.get(i.to_string().as_bytes()).map(<[u8]>::to_vec),
         })
     }
@@ -1004,12 +997,12 @@ impl Shell {
                 ))
     }
 
-    /// The highest index of an indexed array, plus one.
-    fn array_end(&self, name: &[u8]) -> i64 {
+    /// An index counted from the end of an array or scalar.
+    fn absolute_index(&self, name: &[u8], i: i64) -> i64 {
         self.with_value(name, |v| match v {
-            Some(Value::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
-            Some(Value::Str(_)) => 1,
-            _ => 0,
+            Some(Value::Indexed(m)) => crate::vars::array_index(m, i),
+            Some(Value::Str(_)) if i < 0 => i + 1,
+            _ => i,
         })
     }
 
@@ -1283,7 +1276,7 @@ impl Shell {
                         Some(k) => self.arith_subscript(&k)?,
                         None => next,
                     };
-                    next = i + 1;
+                    next = i.saturating_add(1);
                     self.set_dirstack(i, value, app);
                 }
             }
@@ -1323,10 +1316,10 @@ impl Shell {
             return Ok(());
         }
         let mut next = if append {
-            self.array_end(name)
+            self.absolute_index(name, -1).checked_add(1)
         } else {
             let _ = self.vars.set_value(name, Value::Indexed(BTreeMap::new()));
-            0
+            Some(0)
         };
         if append && self.vars.var(&resolved).is_none_or(|v| v.value.is_none()) {
             let _ = self.vars.set_value(name, Value::Indexed(BTreeMap::new()));
@@ -1334,15 +1327,21 @@ impl Shell {
         for (key, value, app) in items {
             let i = match key {
                 Some(k) => self.arith_subscript(&k)?,
-                None => next,
+                None => next.ok_or_else(|| {
+                    self.var_error(
+                        &resolved,
+                        VarError::BadSubscript,
+                        i64::MIN.to_string().as_bytes(),
+                    )
+                })?,
             };
             let i = if i < 0 {
-                let end = self.array_end(name);
-                if end + i < 0 {
+                let absolute = self.absolute_index(name, i);
+                if absolute < 0 {
                     self.error(format!("{}[{i}]: bad array subscript", lossy(&resolved)));
                     continue;
                 }
-                end + i
+                absolute
             } else {
                 i
             };
@@ -1351,7 +1350,7 @@ impl Shell {
             if let Err(e) = self.vars.set_index(name, i, value) {
                 return Err(self.var_error(&resolved, e, i.to_string().as_bytes()));
             }
-            next = i + 1;
+            next = i.checked_add(1);
         }
         Ok(())
     }
@@ -1765,9 +1764,12 @@ pub fn quote_dq(v: &[u8]) -> Vec<u8> {
 /// An associative array key as `declare -p` shows it.
 pub fn quote_key(k: &[u8]) -> Vec<u8> {
     if !k.is_empty()
+        && k != b"@"
+        && !matches!(k[0], b'#' | b'~')
+        && !k.windows(2).any(|pair| matches!(pair, b":~" | b"=~"))
         && !needs_ansi_c(k)
         && k.iter()
-            .all(|&c| c >= 0x80 || c.is_ascii_alphanumeric() || b"_-.,:+@%/^!".contains(&c))
+            .all(|&c| c >= 0x80 || c.is_ascii_alphanumeric() || b"_-.,:+@%/=#~".contains(&c))
     {
         k.to_vec()
     } else {
@@ -1828,5 +1830,11 @@ mod tests {
         assert_eq!(quote_q(b"a\nb"), b"$'a\\nb'");
         assert_eq!(quote_dq(b"a\"$`\\"), b"\"a\\\"\\$\\`\\\\\"");
         assert_eq!(quote_key(b"x y"), b"\"x y\"");
+        assert_eq!(quote_key(b"@"), b"\"@\"");
+        assert_eq!(quote_key(b"a@b"), b"a@b");
+        assert_eq!(quote_key(b"~home"), b"\"~home\"");
+        assert_eq!(quote_key(b"a=~"), b"\"a=~\"");
+        assert_eq!(quote_key(b"a=b"), b"a=b");
+        assert_eq!(quote_key(b"!"), b"\"!\"");
     }
 }

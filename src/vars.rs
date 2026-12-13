@@ -42,6 +42,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+/// Resolve an index counted from the end. A negative result is before
+/// the start of the array. Add one to the offset first so the largest
+/// possible key can still be addressed with `-1`.
+pub(crate) fn array_index(m: &BTreeMap<i64, Vec<u8>>, index: i64) -> i64 {
+    match (index < 0, m.keys().next_back()) {
+        (true, Some(last)) => last.saturating_add(index + 1),
+        _ => index,
+    }
+}
+
 /// An associative array. Iterates in bash's order (its hash table's), so
 /// that `${!m[@]}` lists keys as bash does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -445,14 +455,7 @@ impl Vars {
     pub fn get_index(&self, name: &[u8], index: i64) -> Option<&[u8]> {
         match self.value(name)? {
             Value::Str(s) => (index == 0 || index == -1).then_some(s.as_slice()),
-            Value::Indexed(m) => {
-                let i = if index < 0 {
-                    m.keys().next_back()? + 1 + index
-                } else {
-                    index
-                };
-                m.get(&i).map(Vec::as_slice)
-            }
+            Value::Indexed(m) => m.get(&array_index(m, index)).map(Vec::as_slice),
             Value::Assoc(a) => a.get(index.to_string().as_bytes()),
         }
     }
@@ -484,15 +487,10 @@ impl Vars {
                 }
             }
         };
-        let i = if index < 0 {
-            let top = m.keys().next_back().map_or(0, |k| k + 1);
-            if top + index < 0 {
-                return Err(VarError::BadSubscript);
-            }
-            top + index
-        } else {
-            index
-        };
+        let i = array_index(m, index);
+        if i < 0 {
+            return Err(VarError::BadSubscript);
+        }
         m.insert(i, value);
         Ok(())
     }
@@ -500,7 +498,11 @@ impl Vars {
     /// Appends to an indexed array (after its highest index).
     pub fn push(&mut self, name: &[u8], value: Vec<u8>) -> Result<(), VarError> {
         let next = match self.value(name) {
-            Some(Value::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
+            Some(Value::Indexed(m)) => m
+                .keys()
+                .next_back()
+                .map_or(Some(0), |k| k.checked_add(1))
+                .ok_or(VarError::BadSubscript)?,
             Some(Value::Str(_)) => 1,
             _ => 0,
         };
@@ -518,15 +520,10 @@ impl Vars {
         }
         match &mut v.value {
             Some(Value::Indexed(m)) => {
-                let i = if index < 0 {
-                    let top = m.keys().next_back().map_or(0, |k| k + 1);
-                    if top + index < 0 {
-                        return Err(VarError::BadSubscript);
-                    }
-                    top + index
-                } else {
-                    index
-                };
+                let i = array_index(m, index);
+                if i < 0 {
+                    return Err(VarError::BadSubscript);
+                }
                 m.remove(&i);
             }
             Some(Value::Assoc(a)) => {
@@ -815,6 +812,20 @@ mod tests {
         );
         v.push(b"a", b"w".to_vec()).unwrap();
         assert_eq!(v.get_index(b"a", 6), Some(&b"w"[..]));
+    }
+
+    #[test]
+    fn maximum_array_index() {
+        let mut v = Vars::default();
+        v.set_index(b"a", 0, b"first".to_vec()).unwrap();
+        v.set_index(b"a", i64::MAX, b"last".to_vec()).unwrap();
+        assert_eq!(v.get_index(b"a", -1), Some(&b"last"[..]));
+        assert_eq!(v.get_index(b"a", i64::MIN), Some(&b"first"[..]));
+        assert_eq!(v.push(b"a", b"extra".to_vec()), Err(VarError::BadSubscript));
+        v.set_index(b"a", -1, b"changed".to_vec()).unwrap();
+        assert_eq!(v.get_index(b"a", i64::MAX), Some(&b"changed"[..]));
+        v.unset_index(b"a", -1).unwrap();
+        assert_eq!(v.get_index(b"a", 0), Some(&b"first"[..]));
     }
 
     #[test]
