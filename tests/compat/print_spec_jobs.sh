@@ -33,7 +33,7 @@ R $(echo  x) "$(R;R)" &
 R <<E &
 body
 E
-f() { R; } &
+{ f() { R; }; f; } &
 coproc R
 jobs
 echo go >&$2

@@ -35,10 +35,10 @@ esac &
 body
 E
  &
-[24]-  Done                       function f () 
+[24]-  Running                    { function f () 
 { 
     R
-}
+}; f; } &
 [25]+  Running                    coproc R &
 done
 [exit 0]
