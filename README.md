@@ -10,9 +10,16 @@ A Bash-compatible Linux shell written in Rust with one dependency,
 [fullrust](https://github.com/KarpelesLab/fullrust) it is one static binary
 that needs nothing but the Linux kernel.
 
-## Commands come from apkg
+## Command lookup
 
-On start, azsh takes the host's own binary directories out of `PATH`
+On regular Linux systems, azsh searches the inherited `PATH` in order.
+An explicitly empty `PATH` stays empty. If the environment omits `PATH`,
+azsh uses `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`.
+
+### With apkg
+
+When the system apkg mount at `/pkg/main` answers queries at startup,
+azsh takes the host's own binary directories out of `PATH`
 (`/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/local/bin`,
 `/usr/local/sbin`) and puts `@/bin:@/sbin` where the first of them was:
 
@@ -20,6 +27,10 @@ On start, azsh takes the host's own binary directories out of `PATH`
 $ PATH=/home/me/bin:/usr/local/bin:/usr/bin:/bin azsh -c 'echo $PATH'
 /home/me/bin:@/bin:@/sbin
 ```
+
+An ordinary directory at `/pkg/main` keeps the regular Linux behavior.
+If only `~/pkg/main` is mounted, add `@/bin` or `@/sbin` to `PATH` explicitly
+to search it.
 
 An `@/<dir>` entry selects apkg. A command `foo` is looked up there
 by asking the apkg daemon which package provides `<dir>/foo`, through the

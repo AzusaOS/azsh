@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- azsh uses the host `PATH` automatically when the system apkg mount is
+  absent or cannot answer queries.
+
 ## [0.2.0](https://github.com/AzusaOS/azsh/compare/v0.1.0...v0.2.0) - 2026-12-13
 
 ### Other

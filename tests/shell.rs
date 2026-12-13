@@ -15,6 +15,7 @@ fn run_with(args: &[&str], stdin: &str) -> (String, String, i32) {
         .arg0("azsh")
         .args(args)
         .env("PATH", "/usr/bin:/bin")
+        .env_remove("AZSH_SYSTEM_PATH")
         .env("HOME", "/home/test")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -39,9 +40,27 @@ fn out(script: &str) -> String {
     run(script).0
 }
 
+fn startup_path() -> &'static str {
+    if std::path::Path::new("/pkg/main").is_dir()
+        && azsh::apkg::Mount::open_default(None).is_some_and(|m| m.provides(b"bin/sh", b"").is_ok())
+    {
+        "@/bin:@/sbin\n"
+    } else {
+        "/usr/bin:/bin\n"
+    }
+}
+
 #[test]
-fn path_is_rewritten() {
-    assert_eq!(out("echo $PATH"), "@/bin:@/sbin\n");
+fn path_follows_the_system_mount() {
+    assert_eq!(out("echo $PATH"), startup_path());
+    if startup_path() == "/usr/bin:/bin\n" {
+        let (o, e, st) = run(r#"command -v sh; sh -c 'echo "$PATH"'"#);
+        assert_eq!(st, 0, "{e}");
+        assert!(matches!(
+            o.as_str(),
+            "/usr/bin/sh\n/usr/bin:/bin\n" | "/bin/sh\n/usr/bin:/bin\n"
+        ));
+    }
     let (o, _, _) = run_with(&["--system-path", "-c", "echo $PATH"], "");
     assert_eq!(o, "/usr/bin:/bin\n");
 }
@@ -322,7 +341,7 @@ fn system_path_from_the_environment() {
     let (o, _, _) = run_nested("echo $PATH", &[("AZSH_SYSTEM_PATH", "1")]);
     assert_eq!(o, "/usr/bin:/bin\n");
     let (o, _, _) = run_nested("echo $PATH", &[("AZSH_SYSTEM_PATH", "")]);
-    assert_eq!(o, "@/bin:@/sbin\n");
+    assert_eq!(o, startup_path());
 }
 
 #[test]

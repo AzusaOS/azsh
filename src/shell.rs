@@ -246,8 +246,8 @@ pub fn lossy(b: &[u8]) -> std::borrow::Cow<'_, str> {
 }
 
 impl Shell {
-    /// A shell with the process's environment, `PATH` rewritten (see
-    /// [`crate::path`]) unless `keep_path`.
+    /// A shell with the process's environment. A working system apkg mount
+    /// enables [`PATH` rewriting](crate::path) unless `keep_path` is true.
     pub fn new(arg0: Vec<u8>, keep_path: bool) -> Shell {
         use std::os::unix::ffi::OsStringExt;
         let env = std::env::vars_os().map(|(k, v)| (k.into_vec(), v.into_vec()));
@@ -260,12 +260,9 @@ impl Shell {
             .get(b"PATH")
             .map(path::system_dirs_in)
             .unwrap_or_default();
-        if !keep_path {
-            let filtered = match vars.get(b"PATH") {
-                Some(p) => path::filter(p),
-                None => path::DEFAULT_PATH.to_vec(),
-            };
-            let _ = vars.set(b"PATH", filtered);
+        let keep_path = keep_path || !crate::apkg::system_available();
+        if let Some(path) = path::startup(vars.get(b"PATH"), !keep_path) {
+            let _ = vars.set(b"PATH", path);
             vars.export(b"PATH", true);
         }
         for (k, v) in [

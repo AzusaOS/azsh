@@ -1,7 +1,8 @@
 //! `PATH`: the system directories azsh takes out of it, the `@/bin` and
 //! `@/sbin` entries it puts in their place, and command lookup.
 //!
-//! On start, azsh removes the host's own binary directories (`/bin`,
+//! Without a working system apkg mount at `/pkg/main`, azsh keeps the
+//! incoming `PATH`. With one, it removes the host's binary directories (`/bin`,
 //! `/usr/bin`, `/usr/local/sbin`...) from `PATH` and puts `@/bin:@/sbin`
 //! where the first of them was. An `@/<dir>` entry is not a directory: a
 //! command `foo` is looked up there by asking the apkg daemon which
@@ -31,8 +32,21 @@ pub const SYSTEM_DIRS: &[&[u8]] = &[
 /// What azsh puts in their place.
 pub const APKG_ENTRIES: &[&[u8]] = &[b"@/bin", b"@/sbin"];
 
-/// The `PATH` used when none is set.
+/// The default search path on a system running apkg.
 pub const DEFAULT_PATH: &[u8] = b"@/bin:@/sbin";
+
+/// Search path for a conventional Linux system started without `PATH`.
+const SYSTEM_PATH: &[u8] = b"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// A replacement for the inherited value, or `None` to keep it verbatim.
+pub(crate) fn startup(inherited: Option<&[u8]>, use_apkg: bool) -> Option<Vec<u8>> {
+    match (inherited, use_apkg) {
+        (Some(p), true) => Some(filter(p)),
+        (None, true) => Some(DEFAULT_PATH.to_vec()),
+        (Some(_), false) => None,
+        (None, false) => Some(SYSTEM_PATH.to_vec()),
+    }
+}
 
 fn is_system_dir(dir: &[u8]) -> bool {
     let mut d = dir;
@@ -291,6 +305,19 @@ impl Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_distinguishes_unset_and_empty_paths() {
+        let path = b"/bin::/opt/tools:/usr/bin:/bin";
+        assert_eq!(startup(Some(path), false), None);
+        assert_eq!(startup(Some(b""), false), None);
+        assert_eq!(startup(None, false).as_deref(), Some(SYSTEM_PATH));
+        assert_eq!(
+            startup(Some(path), true).unwrap(),
+            b"@/bin:@/sbin::/opt/tools"
+        );
+        assert_eq!(startup(None, true).as_deref(), Some(DEFAULT_PATH));
+    }
 
     #[test]
     fn filter_replaces_system_dirs_in_place() {

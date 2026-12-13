@@ -157,6 +157,15 @@ pub struct Mount {
 /// host's (empty), then the architecture-independent databases.
 pub const HOST_PLATFORMS: [&[u8]; 3] = [b"", b"linux.any", b"any.any"];
 
+/// Only replace the system PATH when the system package tree is usable.
+/// An ordinary mountpoint left behind by a stopped daemon also opens as
+/// a directory. A successful query (even with no providers) distinguishes
+/// it from a live mount. Leave the resolver free to open its own handle.
+pub(crate) fn system_available() -> bool {
+    oscall::fs::metadata(&b"/pkg/main"[..]).is_ok_and(|m| m.is_dir())
+        && Mount::open_default(None).is_some_and(|m| m.provides(b"bin/sh", b"").is_ok())
+}
+
 impl Mount {
     /// Opens the system mount `/pkg/main`, or the user's `~/pkg/main` when
     /// only that one exists.

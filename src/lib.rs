@@ -7,7 +7,8 @@
 //!
 //! What sets it apart from other shells:
 //!
-//! - **Commands come from apkg.** On start, the host's binary directories
+//! - **Automatic apkg lookup.** azsh keeps the host's `PATH` unless a
+//!   working apkg mount is present at `/pkg/main`. Then the binary directories
 //!   (`/bin`, `/usr/bin`, `/usr/local/sbin`...) are taken out of `PATH`
 //!   and replaced with `@/bin:@/sbin`. A command found through an `@/`
 //!   entry is resolved by asking the apkg daemon which package provides
@@ -90,8 +91,8 @@ options:
                 print the $\"...\" strings, plain or for gettext, and exit
   --debugger    turn on extdebug and read bashdb, if installed
   --posix       interactive shells read $ENV instead of ~/.azshrc
-  --system-path keep the host's /bin, /usr/bin... in PATH (no @/bin rewrite;
-                also when AZSH_SYSTEM_PATH is set and not empty)
+  --system-path keep the host PATH even when /pkg/main provides apkg
+                (also when AZSH_SYSTEM_PATH is set and not empty)
   --applet NAME run a built-in fallback utility
   --applets     list the built-in fallback utilities
   --version     print the version

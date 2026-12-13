@@ -8,7 +8,7 @@ an `azsh::Shell` and call `run_text` for each input.
 ```rust
 use azsh::{Flow, Shell, shell::TextKind};
 
-// true keeps the host PATH. Pass false to substitute apkg search entries.
+// true keeps the host PATH. false enables automatic detection of /pkg/main.
 let mut shell = Shell::new(b"example".to_vec(), true);
 shell.positional = vec![b"6".to_vec()];
 
