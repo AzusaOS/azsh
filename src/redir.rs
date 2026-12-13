@@ -119,7 +119,6 @@ impl Shell {
             var: None,
             op: r.op,
             target: r.target.clone(),
-            line: r.line,
         };
         self.apply_one(&chosen, false, saved)?;
         self.set_var(name, fd.to_string().into_bytes())

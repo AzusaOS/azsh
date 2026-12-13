@@ -1212,9 +1212,6 @@ impl Shell {
                 };
                 self.set_bash_command(&crate::print::command(cmd));
                 self.forget_inherited_jobs();
-                if let Some(r) = redirs.first() {
-                    self.set_lineno(r.line);
-                }
                 match self.apply_redirects(redirs, false) {
                     Ok(_) => self.run_program_ending(p, true),
                     Err(f) => flow_status(f),
@@ -1272,10 +1269,6 @@ impl Shell {
                 self.run_subshell(p, crate::print::command(cmd), redirs)
             }
             Command::Compound(c, redirs) => {
-                // Errors are on the line of the redirections, as in bash.
-                if let Some(r) = redirs.first() {
-                    self.set_lineno(r.line);
-                }
                 let saved = match self.apply_redirects(redirs, true) {
                     Ok(s) => s,
                     Err(f) => {
