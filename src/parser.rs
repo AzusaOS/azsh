@@ -1648,19 +1648,6 @@ impl<'a> Parser<'a> {
             if cmd.words.is_empty() {
                 first_word = start..self.pos;
             }
-            // `echo a=~:~`: outside POSIX mode, bash expands the tildes of
-            // an argument written as an assignment (in POSIX mode, only
-            // for a declaration builtin run through `command`).
-            let w = if !cmd.words.is_empty()
-                && (!self.posix
-                    || (matches!(cmd.words[0].as_slice(), [WordPart::Lit(c)] if c == b"command")
-                        && matches!(cmd.words.get(1).map(Vec::as_slice),
-                            Some([WordPart::Lit(d)]) if is_declaration(d))))
-            {
-                assignment_tildes(w)
-            } else {
-                w
-            };
             cmd.words.push(w);
         }
         if cmd.words.is_empty() && cmd.assigns.is_empty() && cmd.redirects.is_empty() {
@@ -2932,37 +2919,6 @@ fn ansi_c_as_single(text: &[u8]) -> Vec<u8> {
         out.push(text[i]);
         i += 1;
     }
-    out
-}
-
-/// A word written as an assignment (`name=value`, `name+=value`): the
-/// tildes of its value as an assignment's.
-fn assignment_tildes(word: Word) -> Word {
-    let Some(WordPart::Lit(first)) = word.first() else {
-        return word;
-    };
-    let Some(eq) = first.iter().position(|&b| b == b'=') else {
-        return word;
-    };
-    let name = first[..eq].strip_suffix(b"+").unwrap_or(&first[..eq]);
-    let base = match name.iter().position(|&b| b == b'[') {
-        Some(open) if name.ends_with(b"]") => &name[..open],
-        _ => name,
-    };
-    if !is_name(base) {
-        return word;
-    }
-    let mut parts = word.into_iter();
-    let Some(WordPart::Lit(first)) = parts.next() else {
-        unreachable!()
-    };
-    let mut value: Word = Vec::new();
-    if first.len() > eq + 1 {
-        value.push(WordPart::Lit(first[eq + 1..].to_vec()));
-    }
-    value.extend(parts);
-    let mut out = vec![WordPart::Lit(first[..=eq].to_vec())];
-    out.extend(colon_tildes(value));
     out
 }
 
