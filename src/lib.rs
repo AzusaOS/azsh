@@ -21,6 +21,7 @@
 //! whole program, and [`Shell`] can be embedded.
 //!
 //! Linux only (including fullrust).
+#![doc = include_str!("../docs/embedding.md")]
 
 #[cfg(not(any(target_os = "linux", target_os = "fullrust")))]
 compile_error!("azsh supports Linux only (including the fullrust targets)");
