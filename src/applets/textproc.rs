@@ -534,7 +534,10 @@ fn tail_stream(file: &TailFile, n: u64, delim: Option<u8>) -> Option<u64> {
     let mut suffix = Suffix::default();
     let mut pos = 0;
     let mut buf = [0; 8192];
-    while n > 0 {
+    if n == 0 {
+        return Some(0);
+    }
+    loop {
         match sys::read(file.fd, &mut buf) {
             Ok(0) => break,
             Ok(size) => {
