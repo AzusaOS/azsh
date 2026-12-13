@@ -299,8 +299,10 @@ impl Shell {
                     Some(n) => (n, true),
                     None => (&target[..], false),
                 };
+                // Digits only: `-1` is a word (bash).
                 let Some(src) = std::str::from_utf8(num)
                     .ok()
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
                     .and_then(|s| s.parse::<i32>().ok())
                 else {
                     if r.op == RedirOp::DupOut && r.fd.is_none() {
@@ -314,7 +316,9 @@ impl Shell {
                     return Err(Flow::Error(1));
                 };
                 if !sys::is_open(src) {
-                    self.error(format!("{src}: Bad file descriptor"));
+                    // The word as written (`$a: Bad file descriptor`).
+                    let text = word.map_or_else(|| src.to_string(), crate::print::word);
+                    self.error(format!("{text}: Bad file descriptor"));
                     return Err(Flow::Error(1));
                 }
                 self.save_fd(fd, save, saved);

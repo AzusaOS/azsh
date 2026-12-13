@@ -210,7 +210,7 @@ impl Shell {
         self.opts.noglob = noglob;
         let mut fields = fields?;
         if fields.len() != 1 {
-            self.error("ambiguous redirect");
+            self.error(format!("{}: ambiguous redirect", crate::print::word(w)));
             return Err(Flow::Error(1));
         }
         Ok(fields.pop().unwrap_or_default())

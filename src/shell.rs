@@ -1447,7 +1447,20 @@ impl Shell {
                 self.set_lineno(redirs_line(redirs));
                 let saved = match self.apply_redirects(redirs, true) {
                     Ok(s) => s,
-                    Err(f) => return flow_status(f),
+                    Err(f) => {
+                        // No command in it ran: the failure is the
+                        // compound's own, for `ERR` and `set -e` (bash).
+                        let st = flow_status(f)?;
+                        if st != 0 && self.no_errexit == 0 {
+                            self.status = st;
+                            self.run_err_trap()?;
+                            self.status = st;
+                            if self.opts.errexit {
+                                return Err(Flow::Exit(st));
+                            }
+                        }
+                        return Ok(st);
+                    }
                 };
                 let r = self.run_compound(c);
                 self.restore_redirects(saved);
@@ -2060,21 +2073,25 @@ impl Shell {
             if !self.opts.posix {
                 // Outside POSIX mode, bash keeps them only for the
                 // builtin, as for any other.
-                let mut saved = self.push_temp_assigns(&assigns);
-                let r = self.with_redirects(&cmd.redirects, |sh| builtins::call(sh, b, &argv));
+                // As bash, the redirections are expanded before the
+                // assignments are in place (`a=2 eval cmd >&$a`).
                 let unexport = argv[1..]
                     .iter()
                     .any(|a| a.starts_with(b"-") && a.contains(&b'n'));
-                if matches!(name, b"export" | b"readonly") && !unexport {
-                    // Those it exports or makes read-only stay.
-                    saved.retain(|(k, _)| {
-                        !argv[1..]
-                            .iter()
-                            .any(|a| a.split(|&c| c == b'=').next() == Some(k.as_slice()))
-                    });
-                }
-                self.pop_temp_assigns(saved);
-                return r;
+                return self.with_redirects(&cmd.redirects, |sh| {
+                    let mut saved = sh.push_temp_assigns(&assigns);
+                    let r = builtins::call(sh, b, &argv);
+                    if matches!(name, b"export" | b"readonly") && !unexport {
+                        // Those it exports or makes read-only stay.
+                        saved.retain(|(k, _)| {
+                            !argv[1..]
+                                .iter()
+                                .any(|a| a.split(|&c| c == b'=').next() == Some(k.as_slice()))
+                        });
+                    }
+                    sh.pop_temp_assigns(saved);
+                    r
+                });
             }
             // They stay exported (bash).
             for (k, v) in &assigns {
