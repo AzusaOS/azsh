@@ -627,184 +627,64 @@ pub fn popd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 /// Synopsis of each builtin, as `help` shows it.
 pub const HELP: &[(&str, &str, &str)] = &[
-    (
-        ":",
-        ": [arguments]",
-        "Null command: does nothing, successfully.",
-    ),
-    (
-        ".",
-        ". filename [arguments]",
-        "Execute commands from a file in the current shell.",
-    ),
-    (
-        "[",
-        "[ arg... ]",
-        "Evaluate conditional expression (like `test', with a final `]').",
-    ),
-    (
-        "alias",
-        "alias [-p] [name[=value] ... ]",
-        "Define or display aliases.",
-    ),
-    (
-        "break",
-        "break [n]",
-        "Exit for, while, until or select loops.",
-    ),
-    (
-        "builtin",
-        "builtin [shell-builtin [arg ...]]",
-        "Execute shell builtins.",
-    ),
-    (
-        "caller",
-        "caller [expr]",
-        "Return the context of the current subroutine call.",
-    ),
-    (
-        "cd",
-        "cd [-L|[-P [-e]]] [-@] [dir]",
-        "Change the shell working directory.",
-    ),
-    (
-        "command",
-        "command [-pVv] command [arg ...]",
-        "Execute a simple command or display information about commands.",
-    ),
-    (
-        "continue",
-        "continue [n]",
-        "Resume for, while, until or select loops.",
-    ),
-    ("dirs", "dirs [-clpv] [+N] [-N]", "Display directory stack."),
-    (
-        "echo",
-        "echo [-neE] [arg ...]",
-        "Write arguments to the standard output.",
-    ),
-    (
-        "enable",
-        "enable [-a] [-dnps] [-f filename] [name ...]",
-        "Enable and disable shell builtins.",
-    ),
-    (
-        "eval",
-        "eval [arg ...]",
-        "Execute arguments as a shell command.",
-    ),
+    (":", ": [arguments]", ""),
+    (".", ". filename [arguments]", ""),
+    ("[", "[ arg... ]", ""),
+    ("alias", "alias [-p] [name[=value] ... ]", ""),
+    ("break", "break [n]", ""),
+    ("builtin", "builtin [shell-builtin [arg ...]]", ""),
+    ("caller", "caller [expr]", ""),
+    ("cd", "cd [-L|[-P [-e]]] [-@] [dir]", ""),
+    ("command", "command [-pVv] command [arg ...]", ""),
+    ("continue", "continue [n]", ""),
+    ("dirs", "dirs [-clpv] [+N] [-N]", ""),
+    ("echo", "echo [-neE] [arg ...]", ""),
+    ("enable", "enable [-a] [-dnps] [-f filename] [name ...]", ""),
+    ("eval", "eval [arg ...]", ""),
     (
         "exec",
         "exec [-cl] [-a name] [command [argument ...]] [redirection ...]",
-        "Replace the shell with the given command.",
+        "",
     ),
-    ("exit", "exit [n]", "Exit the shell."),
-    (
-        "export",
-        "export [-fn] [name[=value] ...] or export -p",
-        "Set export attribute for shell variables.",
-    ),
-    ("false", "false", "Return an unsuccessful result."),
-    (
-        "getopts",
-        "getopts optstring name [arg ...]",
-        "Parse option arguments.",
-    ),
-    (
-        "hash",
-        "hash [-lr] [-p pathname] [-dt] [name ...]",
-        "Remember or display program locations.",
-    ),
-    (
-        "help",
-        "help [-dms] [pattern ...]",
-        "Display information about builtin commands.",
-    ),
-    (
-        "local",
-        "local [option] name[=value] ...",
-        "Define local variables.",
-    ),
-    ("logout", "logout [n]", "Exit a login shell."),
-    (
-        "popd",
-        "popd [-n] [+N | -N]",
-        "Remove directories from stack.",
-    ),
-    (
-        "printf",
-        "printf [-v var] format [arguments]",
-        "Formats and prints ARGUMENTS under control of the FORMAT.",
-    ),
-    (
-        "pushd",
-        "pushd [-n] [+N | -N | dir]",
-        "Add directories to stack.",
-    ),
-    (
-        "pwd",
-        "pwd [-LP]",
-        "Print the name of the current working directory.",
-    ),
+    ("exit", "exit [n]", ""),
+    ("export", "export [-fn] [name[=value] ...] or export -p", ""),
+    ("false", "false", ""),
+    ("getopts", "getopts optstring name [arg ...]", ""),
+    ("hash", "hash [-lr] [-p pathname] [-dt] [name ...]", ""),
+    ("help", "help [-dms] [pattern ...]", ""),
+    ("local", "local [option] name[=value] ...", ""),
+    ("logout", "logout [n]", ""),
+    ("popd", "popd [-n] [+N | -N]", ""),
+    ("printf", "printf [-v var] format [arguments]", ""),
+    ("pushd", "pushd [-n] [+N | -N | dir]", ""),
+    ("pwd", "pwd [-LP]", ""),
     (
         "read",
         "read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
-        "Read a line from the standard input and split it into fields.",
+        "",
     ),
     (
         "readonly",
         "readonly [-aAf] [name[=value] ...] or readonly -p",
-        "Mark shell variables as unchangeable.",
+        "",
     ),
-    ("return", "return [n]", "Return from a shell function."),
+    ("return", "return [n]", ""),
     (
         "set",
         "set [-abefhkmnptuvxBCEHPT] [-o option-name] [--] [-] [arg ...]",
-        "Set or unset values of shell options and positional parameters.",
+        "",
     ),
-    ("shift", "shift [n]", "Shift positional parameters."),
-    (
-        "source",
-        "source filename [arguments]",
-        "Execute commands from a file in the current shell.",
-    ),
-    ("test", "test [expr]", "Evaluate conditional expression."),
-    (
-        "time",
-        "time [-p] pipeline",
-        "Report time consumed by pipeline's execution.",
-    ),
-    (
-        "trap",
-        "trap [-lp] [[action] signal_spec ...]",
-        "Trap signals and other events.",
-    ),
-    ("true", "true", "Return a successful result."),
-    (
-        "type",
-        "type [-afptP] name [name ...]",
-        "Display information about command type.",
-    ),
-    (
-        "umask",
-        "umask [-p] [-S] [mode]",
-        "Display or set file mode mask.",
-    ),
-    (
-        "unalias",
-        "unalias [-a] name [name ...]",
-        "Remove each NAME from the list of defined aliases.",
-    ),
-    (
-        "unset",
-        "unset [-f] [-v] [-n] [name ...]",
-        "Unset values and attributes of shell variables and functions.",
-    ),
-    (
-        "wait",
-        "wait [-fn] [-p var] [id ...]",
-        "Wait for job completion and return exit status.",
-    ),
+    ("shift", "shift [n]", ""),
+    ("source", "source filename [arguments]", ""),
+    ("test", "test [expr]", ""),
+    ("time", "time [-p] pipeline", ""),
+    ("trap", "trap [-lp] [[action] signal_spec ...]", ""),
+    ("true", "true", ""),
+    ("type", "type [-afptP] name [name ...]", ""),
+    ("umask", "umask [-p] [-S] [mode]", ""),
+    ("unalias", "unalias [-a] name [name ...]", ""),
+    ("unset", "unset [-f] [-v] [-n] [name ...]", ""),
+    ("wait", "wait [-fn] [-p var] [id ...]", ""),
 ];
 
 /// `help [-ds] [pattern ...]`
@@ -839,7 +719,7 @@ pub fn help(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if pats.is_empty() {
         buf.extend_from_slice(
             format!(
-                "azsh, version {}\nThese shell commands are defined internally. Type `help name' to find out more\nabout the function `name'.\n\n",
+                "azsh, version {}\nShell builtins (`help name` for one of them):\n\n",
                 crate::VERSION
             )
             .as_bytes(),
