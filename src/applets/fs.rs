@@ -629,6 +629,32 @@ enum Clobber {
     No,
 }
 
+fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    (a.device(), a.inode()) == (b.device(), b.inode())
+}
+
+fn parent_dir(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(i) => &path[..i.max(1)],
+        None => b".",
+    }
+}
+
+/// Distinguish two hard links from two spellings of the same directory
+/// entry. Unlinking the latter would remove the source as well.
+fn same_entry(a: &[u8], b: &[u8]) -> bool {
+    base(a) == base(b)
+        && matches!((fs::metadata(parent_dir(a)), fs::metadata(parent_dir(b))),
+            (Ok(ap), Ok(bp)) if same_inode(&ap, &bp))
+}
+
+/// Replacing a separate hard link is fine, but the source can also be
+/// a symlink whose target would disappear when the destination is removed.
+fn removes_source(src: &[u8], dst: &[u8], sm: &fs::Metadata, dm: &fs::Metadata) -> bool {
+    same_entry(src, dst)
+        || (same_inode(sm, dm) && fs::canonicalize_vec(src).is_ok_and(|p| same_entry(&p, dst)))
+}
+
 /// Device, inode, source and destination of a copy into itself.
 type Guard = (u64, u64, Vec<u8>, Vec<u8>);
 
@@ -853,7 +879,18 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
         let mut names = Vec::new();
         match fs::Dir::open(src) {
             Ok(mut d) => {
-                while let Ok(Some(e)) = d.next() {
+                loop {
+                    let e = match d.next() {
+                        Ok(Some(e)) => e,
+                        Ok(None) => break,
+                        Err(e) => {
+                            err(
+                                name,
+                                format!("reading directory {}: {}", qf(src), sys::strerror(e)),
+                            );
+                            return false;
+                        }
+                    };
                     if e.name() != b"." && e.name() != b".." {
                         names.push((e.inode(), e.name().to_vec()));
                     }
@@ -884,8 +921,13 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
         }
         return ok;
     }
-    if let Some(dmf) = &dm_follow {
-        if (dmf.device(), dmf.inode()) == (sm.device(), sm.inode()) && !(o.soft || sm.is_symlink())
+    if let Some(d) = &dm {
+        if o.hard && same_inode(&sm, d) {
+            return true;
+        }
+        if same_entry(src, dst)
+            || dm_follow.as_ref().is_some_and(|m| same_inode(&sm, m))
+            || (sm.is_symlink() && fs::metadata(src).is_ok_and(|m| same_inode(&m, d)))
         {
             err(
                 name,
@@ -893,7 +935,7 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
             );
             return false;
         }
-        if dmf.is_dir() {
+        if dm_follow.as_ref().is_some_and(|m| m.is_dir()) {
             err(
                 name,
                 format!("cannot overwrite directory {} with non-directory", qf(dst)),
@@ -909,16 +951,11 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
             }
             Clobber::Yes => {}
         }
-        if o.update && dmf.modified() >= sm.modified() {
+        if o.update && dm_follow.as_ref().unwrap_or(d).modified() >= sm.modified() {
             return true;
         }
     }
     let replace = |what: &str, r: Result<(), sys::Error>| -> bool {
-        let mut r = r;
-        if matches!(&r, Err(e) if e.raw_os_error() == EEXIST) {
-            let _ = fs::remove_file(dst);
-            r = Err(errno(EEXIST));
-        }
         match r {
             Ok(()) => true,
             Err(e) => {
@@ -931,7 +968,7 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
         }
     };
     let ok = if o.hard || o.soft {
-        if dm.is_some() {
+        if dm.is_some() && o.force {
             let _ = fs::remove_file(dst);
         }
         let r = if o.soft {
@@ -1241,8 +1278,28 @@ pub fn mv(argv: &[Vec<u8>]) -> i32 {
                     name: "mv",
                     guard: std::cell::RefCell::new(None),
                 };
-                if sm.is_dir() && fs::symlink_metadata(&d[..]).is_ok() {
-                    let _ = remove_any(&d);
+                // Match rename's replacement semantics. A nonempty target
+                // directory must stop the move, and a file may have other
+                // links whose contents must survive the replacement.
+                let removed = if sm.is_dir() {
+                    fs::remove_dir(&d[..])
+                } else {
+                    fs::remove_file(&d[..])
+                };
+                if let Err(e) = removed
+                    && e.raw_os_error() != ENOENT
+                {
+                    err(
+                        "mv",
+                        format!(
+                            "inter-device move failed: {} to {}; unable to remove target: {}",
+                            qf(&s),
+                            qf(&d),
+                            sys::strerror(e)
+                        ),
+                    );
+                    status = 1;
+                    continue;
                 }
                 if !copy_one(&o, &s, &d, true) {
                     status = 1;
@@ -1409,19 +1466,23 @@ pub fn ln(argv: &[Vec<u8>]) -> i32 {
                 status = 1;
                 continue;
             }
+            if (force || interactive || backup) && !(symbolic && backup) && same_entry(&s, &d) {
+                err("ln", format!("{} and {} are the same file", qf(&s), qf(&d)));
+                status = 1;
+                continue;
+            }
             if backup {
                 let mut b = d.clone();
                 b.extend_from_slice(&suffix);
-                let _ = fs::rename(&d[..], &b[..]);
-            } else if force || interactive {
-                if !symbolic
-                    && fs::symlink_metadata(&s[..])
-                        .is_ok_and(|m| (m.device(), m.inode()) == (dm.device(), dm.inode()))
-                {
-                    err("ln", format!("{} and {} are the same file", qf(&s), qf(&d)));
+                if let Err(e) = fs::rename(&d[..], &b[..]) {
+                    err(
+                        "ln",
+                        format!("cannot backup {}: {}", qf(&d), sys::strerror(e)),
+                    );
                     status = 1;
                     continue;
                 }
+            } else if force || interactive {
                 let _ = fs::remove_file(&d[..]);
             }
         }
@@ -3283,6 +3344,14 @@ pub fn install(argv: &[Vec<u8>]) -> i32 {
                     qf(&dst),
                     qf(&src)
                 ),
+            );
+            status = 1;
+            continue;
+        }
+        if fs::symlink_metadata(&dst[..]).is_ok_and(|d| removes_source(&src, &dst, &m, &d)) {
+            err(
+                "install",
+                format!("{} and {} are the same file", qf(&src), qf(&dst)),
             );
             status = 1;
             continue;
