@@ -27,4 +27,12 @@ nodot
 ok ascii
 ok 12
 ok 13
+core_parse4.sh: eval: line 31: unexpected EOF while looking for matching `]'
+2
+core_parse4.sh: eval: line 32: unexpected EOF while looking for matching `]'
+2
+declare -a x=([1]="5")
+core_parse4.sh: line 35: 1;echo hi: arithmetic syntax error: invalid arithmetic operator (error token is ";echo hi")
+0
+1
 [exit 0]

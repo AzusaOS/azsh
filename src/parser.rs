@@ -1740,9 +1740,27 @@ impl<'a> Parser<'a> {
         if rest.get(i) == Some(&b'[') {
             match close_bracket(rest, i) {
                 Some(end) => i = end + 1,
-                None => return Ok(None),
+                None => {
+                    // As bash, the subscript goes on to its `]` across
+                    // blanks, operators and lines; none is an error.
+                    let save = self.pos;
+                    self.pos += i + 1;
+                    let r = self.parse_word(Mode::Index);
+                    let closed = r.is_ok() && self.eat(b"]");
+                    let after = self.pos - save;
+                    self.pos = save;
+                    r?;
+                    let rest = &self.src[self.pos..];
+                    if !closed
+                        || !(rest[after..].starts_with(b"=") || rest[after..].starts_with(b"+="))
+                    {
+                        return Ok(None);
+                    }
+                    i = after;
+                }
             }
         }
+        let rest = &self.src[self.pos..];
         let append = rest.get(i) == Some(&b'+');
         if append {
             i += 1;
