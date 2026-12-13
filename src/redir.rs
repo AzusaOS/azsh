@@ -54,14 +54,7 @@ impl Shell {
         if reply {
             self.vars.make_local(b"REPLY");
         }
-        // `set -e` is off in it, as in a command substitution (unless
-        // `inherit_errexit` or POSIX mode), and back on after.
-        let errexit = self.opts.errexit;
-        if !self.shopt.inherit_errexit && !self.opts.posix {
-            self.opts.errexit = false;
-        }
         let r = self.run_program(prog);
-        self.opts.errexit = errexit;
         let value = if reply {
             self.vars
                 .get(b"REPLY")
