@@ -538,6 +538,14 @@ impl Shell {
     /// `name: input: line N: msg` when the text read is not the script
     /// itself (`-c`, `eval`); just `name: msg` at the prompt.
     fn syntax_error(&self, e: &ParseError) {
+        for (line, note) in &e.notes {
+            self.syntax_error(&ParseError {
+                msg: note.clone(),
+                incomplete: false,
+                line: *line,
+                notes: Vec::new(),
+            });
+        }
         let name = self.error_name();
         let mut line = name.to_vec();
         line.extend_from_slice(b": ");
@@ -564,12 +572,13 @@ impl Shell {
     /// Reports a syntax error, with the line it is on as bash does.
     fn syntax_error_in(&self, e: &ParseError, reader: &Reader) {
         self.syntax_error(e);
-        if e.msg.contains("near unexpected token") && !self.opts.interactive {
+        if e.msg.contains("syntax error near ") && !self.opts.interactive {
             let text = lossy(reader.line_text(e.line)).into_owned();
             let quoted = ParseError {
                 msg: format!("`{text}'"),
                 incomplete: false,
                 line: e.line,
+                notes: Vec::new(),
             };
             self.syntax_error(&quoted);
         }

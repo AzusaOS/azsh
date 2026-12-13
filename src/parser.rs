@@ -25,6 +25,9 @@ pub struct ParseError {
     pub incomplete: bool,
     /// 1-based line of the error.
     pub line: usize,
+    /// Messages printed before this one, each with its own line (what
+    /// `[[ ]]` found wrong before its `syntax error near`).
+    pub notes: Vec<(usize, String)>,
 }
 
 impl fmt::Display for ParseError {
@@ -251,6 +254,7 @@ impl<'a> Parser<'a> {
             msg: msg.into(),
             incomplete: false,
             line: self.line(),
+            notes: Vec::new(),
         })
     }
 
@@ -280,6 +284,7 @@ impl<'a> Parser<'a> {
             msg,
             incomplete: true,
             line,
+            notes: Vec::new(),
         })
     }
 
@@ -1133,51 +1138,257 @@ impl<'a> Parser<'a> {
         Ok(Compound::Case { word, arms, line })
     }
 
+    /// `[[ ... ]]`, after the `[[`. The expression is checked as it is
+    /// read, so that an error names the first token that does not fit,
+    /// as bash does; [`CondToken`]s are kept in source order.
     fn parse_cond(&mut self) -> R<Compound> {
         let line = self.line();
-        let mut toks = Vec::new();
+        let mut st = CondState {
+            toks: Vec::new(),
+            cur: CondTok::Eof,
+            text: Vec::new(),
+            line,
+            prev: (Vec::new(), line),
+            notes: Vec::new(),
+        };
+        self.cond_read(&mut st, true)?;
+        self.cond_or(&mut st)?;
+        match st.cur {
+            CondTok::End => Ok(Compound::Cond(st.toks, line)),
+            CondTok::Eof => {
+                st.notes
+                    .push((self.line(), "unexpected EOF while looking for `]]'".into()));
+                self.cond_eof(st)
+            }
+            _ => {
+                let t = String::from_utf8_lossy(&st.text).into_owned();
+                self.cond_fail(
+                    st,
+                    format!("syntax error in conditional expression: unexpected token `{t}'"),
+                )
+            }
+        }
+    }
+
+    /// Reads the next token of `[[ ]]` into `st.cur`. `skip_newlines`:
+    /// where an operand or an operator must follow, a newline (or the
+    /// end of the input) is a token of its own, which is an error.
+    fn cond_read(&mut self, st: &mut CondState, skip_newlines: bool) -> R<()> {
+        st.prev = (std::mem::take(&mut st.text), st.line);
         loop {
             self.skip_blanks();
-            if self.peek() == Some(b'\n') {
+            if self.peek() == Some(b'\n') && skip_newlines {
                 self.newline()?;
                 continue;
             }
-            if self.at_eof() {
-                return self.eof_err("`]]'");
-            }
-            if self.eat_reserved(b"]]") {
-                break;
-            }
-            let after_regex_op = matches!(toks.last(), Some(CondToken::Word(w)) if op_is(w, b"=~"));
-            let t = if self.eat(b"&&") {
-                CondToken::And
-            } else if self.eat(b"||") {
-                CondToken::Or
-            } else if !after_regex_op && self.eat(b"(") {
-                CondToken::Open
-            } else if self.eat(b")") {
-                CondToken::Close
-            } else if !(self.starts_with(b"!(") && cond_after_match_op(&toks))
-                && self.eat_reserved(b"!")
-            {
-                CondToken::Not
-            } else if self.peek() == Some(b'<') || self.peek() == Some(b'>') {
-                let op = self.src[self.pos..=self.pos].to_vec();
-                self.pos += 1;
-                CondToken::Word(vec![WordPart::Lit(op)])
-            } else {
-                self.regex = after_regex_op;
-                let w = self.parse_word(Mode::Cond);
-                self.regex = false;
-                let w = w?;
-                if w.is_empty() {
-                    return self.unexpected();
-                }
-                CondToken::Word(w)
-            };
-            toks.push(t);
+            break;
         }
-        Ok(Compound::Cond(toks, line))
+        st.line = self.line();
+        if self.peek() == Some(b'\n') || (self.at_eof() && !skip_newlines) {
+            st.cur = CondTok::Newline;
+            st.text = b"newline".to_vec();
+            return Ok(());
+        }
+        if self.at_eof() {
+            st.cur = CondTok::Eof;
+            st.text = b"EOF".to_vec();
+            return Ok(());
+        }
+        let start = self.pos;
+        // After an operator, `!` and `(` may start an operand.
+        let after_op = matches!(st.toks.last(), Some(CondToken::Word(w))
+            if is_cond_unary(w) || is_cond_binary(w));
+        let after_regex_op = matches!(st.toks.last(), Some(CondToken::Word(w)) if op_is(w, b"=~"));
+        st.cur = if self.eat_reserved(b"]]") {
+            CondTok::End
+        } else if self.eat(b"&&") {
+            CondTok::Tok(CondToken::And)
+        } else if self.eat(b"||") {
+            CondTok::Tok(CondToken::Or)
+        } else if !after_regex_op && self.eat(b"(") {
+            CondTok::Tok(CondToken::Open)
+        } else if self.eat(b")") {
+            CondTok::Tok(CondToken::Close)
+        } else if !(self.starts_with(b"!(") && cond_after_match_op(&st.toks))
+            && !after_op
+            && self.eat_reserved(b"!")
+        {
+            CondTok::Tok(CondToken::Not)
+        } else if self.peek() == Some(b'<') || self.peek() == Some(b'>') {
+            self.pos += 1;
+            CondTok::Angle
+        } else {
+            self.regex = after_regex_op;
+            let w = self.parse_word(Mode::Cond);
+            self.regex = false;
+            let w = w?;
+            if w.is_empty() {
+                // An operator that has no place here (`&`, `;`, `|`...).
+                self.pos += self.peek_token().len().max(1);
+                CondTok::Other
+            } else {
+                CondTok::Tok(CondToken::Word(w))
+            }
+        };
+        st.text = self.src[start..self.pos].to_vec();
+        Ok(())
+    }
+
+    /// Keeps the current token and reads the next one.
+    fn cond_take(&mut self, st: &mut CondState, skip_newlines: bool) -> R<()> {
+        if let CondTok::Tok(t) = std::mem::replace(&mut st.cur, CondTok::Eof) {
+            st.toks.push(t);
+        }
+        self.cond_read(st, skip_newlines)
+    }
+
+    /// A syntax error at the current token, after `note`.
+    fn cond_fail<T>(&mut self, mut st: CondState, note: String) -> R<T> {
+        // A newline is named by the token before it.
+        let (text, line) = match st.cur {
+            CondTok::Newline => st.prev.clone(),
+            _ => (st.text.clone(), st.line),
+        };
+        if !note.is_empty() {
+            st.notes.push((st.line, note));
+        }
+        // `&&` and `||` are named by their first character there.
+        let near = match text.as_slice() {
+            b"&&" | b"||" => &text[..1],
+            t => t,
+        };
+        let mut msg = String::new();
+        msg.push_str(&format!(
+            "syntax error near `{}'",
+            String::from_utf8_lossy(near)
+        ));
+        Err(ParseError {
+            msg,
+            incomplete: false,
+            line,
+            notes: st.notes,
+        })
+    }
+
+    /// The input ended inside `[[ ]]`, after the notes in `st`.
+    fn cond_eof<T>(&mut self, st: CondState) -> R<T> {
+        match self.eof_err::<T>("`]]'") {
+            Err(mut e) => {
+                e.notes = st.notes;
+                Err(e)
+            }
+            ok => ok,
+        }
+    }
+
+    /// The right operand of a binary operator.
+    fn cond_operand(&mut self, st: &mut CondState) -> R<()> {
+        if !matches!(st.cur, CondTok::Tok(CondToken::Word(_))) {
+            let t = String::from_utf8_lossy(&st.text).into_owned();
+            return self.cond_fail(
+                std::mem::take(st),
+                format!("unexpected argument `{t}' to conditional binary operator"),
+            );
+        }
+        self.cond_take(st, true)
+    }
+
+    fn cond_or(&mut self, st: &mut CondState) -> R<()> {
+        self.cond_and(st)?;
+        while st.cur == CondTok::Tok(CondToken::Or) {
+            self.cond_take(st, true)?;
+            self.cond_and(st)?;
+        }
+        Ok(())
+    }
+
+    fn cond_and(&mut self, st: &mut CondState) -> R<()> {
+        self.cond_term(st)?;
+        while st.cur == CondTok::Tok(CondToken::And) {
+            self.cond_take(st, true)?;
+            self.cond_term(st)?;
+        }
+        Ok(())
+    }
+
+    fn cond_term(&mut self, st: &mut CondState) -> R<()> {
+        let text = String::from_utf8_lossy(&st.text).into_owned();
+        match &st.cur {
+            CondTok::Eof => {
+                let line = self.line() + usize::from(!self.src.ends_with(b"\n"));
+                st.notes
+                    .push((line, "unexpected token `EOF' in conditional command".into()));
+                self.cond_eof(std::mem::take(st))
+            }
+            CondTok::End => self.cond_fail(std::mem::take(st), String::new()),
+            CondTok::Tok(CondToken::Not) => {
+                self.cond_take(st, true)?;
+                self.cond_term(st)
+            }
+            CondTok::Tok(CondToken::Open) => {
+                let open_line = st.line;
+                self.cond_take(st, true)?;
+                if let Err(mut e) = self.cond_or(st) {
+                    // After what went wrong inside the group.
+                    e.notes.push((open_line, "expected `)'".into()));
+                    return Err(e);
+                }
+                match &st.cur {
+                    CondTok::Tok(CondToken::Close) => self.cond_take(st, true),
+                    CondTok::Eof => {
+                        st.notes
+                            .push((self.line(), "unexpected token `EOF', expected `)'".into()));
+                        self.cond_eof(std::mem::take(st))
+                    }
+                    _ => {
+                        let t = String::from_utf8_lossy(&st.text).into_owned();
+                        self.cond_fail(
+                            std::mem::take(st),
+                            format!("unexpected token `{t}', expected `)'"),
+                        )
+                    }
+                }
+            }
+            CondTok::Tok(CondToken::Word(w)) if is_cond_unary(w) => {
+                self.cond_take(st, false)?;
+                if !matches!(st.cur, CondTok::Tok(CondToken::Word(_))) {
+                    let t = String::from_utf8_lossy(&st.text).into_owned();
+                    return self.cond_fail(
+                        std::mem::take(st),
+                        format!("unexpected argument `{t}' to conditional unary operator"),
+                    );
+                }
+                self.cond_take(st, true)
+            }
+            CondTok::Tok(CondToken::Word(_)) => {
+                self.cond_take(st, false)?;
+                match &st.cur {
+                    CondTok::End
+                    | CondTok::Tok(CondToken::And | CondToken::Or | CondToken::Close) => Ok(()),
+                    CondTok::Tok(CondToken::Word(op)) if is_cond_binary(op) => {
+                        self.cond_take(st, false)?;
+                        self.cond_operand(st)
+                    }
+                    CondTok::Angle => {
+                        let op = st.text.clone();
+                        st.toks.push(CondToken::Word(vec![WordPart::Lit(op)]));
+                        self.cond_read(st, false)?;
+                        self.cond_operand(st)
+                    }
+                    _ => {
+                        let t = String::from_utf8_lossy(&st.text).into_owned();
+                        self.cond_fail(
+                            std::mem::take(st),
+                            format!("unexpected token `{t}', conditional binary operator expected"),
+                        )
+                    }
+                }
+            }
+            _ => self.cond_fail(
+                std::mem::take(st),
+                format!("unexpected token `{text}' in conditional command"),
+            ),
+        }
     }
 
     fn parse_simple(&mut self) -> R<Command> {
@@ -2271,6 +2482,54 @@ fn op_is(w: &Word, op: &[u8]) -> bool {
     matches!(w.as_slice(), [WordPart::Lit(s)] if s == op)
 }
 
+/// A token of `[[ ]]` as it is read.
+#[derive(Debug, Default, PartialEq)]
+enum CondTok {
+    /// A token of the expression.
+    Tok(CondToken),
+    /// The closing `]]`.
+    End,
+    /// A newline where an operand or an operator must follow.
+    Newline,
+    /// The end of the input.
+    #[default]
+    Eof,
+    /// `<` or `>`: an operator, never an operand.
+    Angle,
+    /// An operator that has no place in `[[ ]]` (`&`, `;`...).
+    Other,
+}
+
+/// Where the reading of a `[[ ]]` expression is.
+#[derive(Default)]
+struct CondState {
+    /// The tokens kept so far.
+    toks: Vec<CondToken>,
+    /// The token being looked at, its source text and its line.
+    cur: CondTok,
+    text: Vec<u8>,
+    line: usize,
+    /// The text and line of the token before it.
+    prev: (Vec<u8>, usize),
+    /// Messages to print before the syntax error, with their lines.
+    notes: Vec<(usize, String)>,
+}
+
+/// Unquoted literal unary operators of `[[ ]]`.
+fn is_cond_unary(w: &Word) -> bool {
+    matches!(w.as_slice(), [WordPart::Lit(s)]
+        if matches!(s.as_slice(), [b'-', c] if b"abcdefghknoprstuvwxzGLNORS".contains(c)))
+}
+
+/// Unquoted literal binary operators of `[[ ]]`.
+fn is_cond_binary(w: &Word) -> bool {
+    matches!(w.as_slice(), [WordPart::Lit(s)] if matches!(
+        s.as_slice(),
+        b"=" | b"==" | b"!=" | b"=~" | b"<" | b">" | b"-eq" | b"-ne" | b"-lt" | b"-le"
+            | b"-gt" | b"-ge" | b"-nt" | b"-ot" | b"-ef"
+    ))
+}
+
 /// Whether the last `[[ ]]` token is a pattern-matching operator, so that
 /// `!(` next starts an extended pattern rather than negating.
 fn cond_after_match_op(toks: &[CondToken]) -> bool {
@@ -2359,6 +2618,17 @@ fn ansi_c_as_single(text: &[u8]) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// Parses `sub`, the text between the brackets of `name[sub]` that
+/// came from a string at run time (`test -v 'a[$i]'`), into a word to
+/// expand. `None` if it does not parse as one subscript.
+pub(crate) fn parse_subscript(sub: &[u8]) -> Option<Word> {
+    let mut text = sub.to_vec();
+    text.push(b']');
+    let mut p = Parser::new(&text);
+    let w = p.parse_word(Mode::Index).ok()?;
+    (p.pos == sub.len()).then_some(w)
 }
 
 /// What may follow `~` in a tilde prefix: a user name, nothing, `+`,
@@ -2499,6 +2769,7 @@ impl Reader {
                     msg: "alias expansion loops".into(),
                     incomplete: false,
                     line: 1,
+                    notes: Vec::new(),
                 });
             }
             let grow = sp.value.len() as isize - (sp.end - sp.start) as isize;
