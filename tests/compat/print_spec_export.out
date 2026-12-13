@@ -67,6 +67,40 @@ C
  w;
  done
 }
+BASH_FUNC_p2%%=() {  while cat <<A
+1
+A
+ do
+ x;
+ done;
+ cat <<B |
+2
+B
+  if y;then
+ x;
+ fi
+}
+BASH_FUNC_p3%%=() {  if :; then
+ if :; then
+ while cat <<A
+1
+A
+ do
+ x;
+ done;
+ fi;
+ fi;
+ if :; then
+ if :; then
+ cat <<A |
+1
+A
+  until y; do
+ x;
+ done;
+ fi;
+ fi
+}
 BASH_FUNC_n%%=() {  n2 () 
  { 
  :

@@ -216,6 +216,28 @@ A
 esac b; c
 
 [0]
+if :; then
+    if :; then
+        while cat <<A
+1
+A
+        do
+            x;
+        done;
+    fi;
+fi
+if :; then
+    if :; then
+        cat <<A |
+1
+A
+  until y;        do
+            x;
+        done;
+    fi;
+fi
+
+[0]
 in.sh: line 1: syntax error near unexpected token `newline'
 in.sh: line 1: `a ('
 [1]

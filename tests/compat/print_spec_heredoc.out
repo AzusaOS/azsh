@@ -627,4 +627,36 @@ A
     b
     c
 }
+w1 () 
+{ 
+    if :; then
+        if :; then
+            while cat <<A
+1
+A
+            do
+                x;
+            done;
+        fi;
+    fi;
+    if :; then
+        if :; then
+            cat <<A |
+1
+A
+  until y;            do
+                x;
+            done;
+        fi;
+    fi
+}
+w2 () 
+{ 
+    while cat <<A
+1
+A
+    do
+        x;
+    done
+}
 [exit 0]

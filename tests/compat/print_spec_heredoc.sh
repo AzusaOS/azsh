@@ -275,4 +275,16 @@ s6() { cat <<A >x; b; c
 1
 A
 }
+w1() {
+if :; then if :; then while cat <<A; do x; done; fi; fi
+1
+A
+if :; then if :; then cat <<A | until y; do x; done; fi; fi
+1
+A
+}
+w2() { while cat <<A; do x; done
+1
+A
+}
 declare -f

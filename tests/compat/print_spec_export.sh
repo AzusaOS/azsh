@@ -22,6 +22,20 @@ B
 3
 C
 }
-for fn in f g h k m n p; do (export -f $fn; show); done
+p2() { while cat <<A; do x; done; cat <<B | if y; then x; fi
+1
+A
+2
+B
+}
+p3() {
+if :; then if :; then while cat <<A; do x; done; fi; fi
+1
+A
+if :; then if :; then cat <<A | until y; do x; done; fi; fi
+1
+A
+}
+for fn in f g h k m n p p2 p3; do (export -f $fn; show); done
 set -o posix
 (export -f n; show)
