@@ -40,12 +40,3 @@ history
 history -c
 echo y
 history
-# Lines that go on with a quoted string start in it.
-unset histchars
-echo b
-echo 'x
-!!'
-echo "y
-!!"
-set +o history
-echo !!

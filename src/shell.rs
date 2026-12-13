@@ -500,8 +500,8 @@ impl Shell {
     }
 
     /// [`Shell::run_text`]; `by_lines`: a script read a line at a time
-    /// once history is on (`set -o history`), as bash reads it then (for
-    /// `!` expansion and the history list).
+    /// once history or `!` expansion is on (`set -o history`, `set -H`),
+    /// as bash reads it then.
     fn run_text_as(
         &mut self,
         src: &[u8],
@@ -513,7 +513,8 @@ impl Shell {
             .starting_at_line(first_line)
             .final_input(true);
         loop {
-            if by_lines && !self.opts.interactive && self.edit.history_on {
+            if by_lines && !self.opts.interactive && (self.edit.history_on || self.edit.hist_expand)
+            {
                 let at = parser.offset().min(src.len());
                 let line = first_line + src[..at].iter().filter(|&&c| c == b'\n').count();
                 return self.run_script_lines(&src[at..], line);
@@ -601,12 +602,18 @@ impl Shell {
     fn run_script_lines(&mut self, src: &[u8], mut line: usize) -> Exec {
         let mut buf = Vec::new();
         let mut buf_line = line;
+        let mut heredocs = crate::edit::history::HeredocLines::default();
         for raw in src.split_inclusive(|&c| c == b'\n') {
             if buf.is_empty() {
                 buf_line = line;
+                heredocs = Default::default();
             }
             self.specials.lineno = line;
-            let expanded = crate::edit::expand_next_line(self, &buf, raw, false);
+            let expanded = if heredocs.body_line(raw) {
+                Some(raw.to_vec())
+            } else {
+                crate::edit::expand_line(self, raw, false)
+            };
             // As bash: a line dropped (a failed expansion, `:p`) is not
             // counted.
             if expanded.is_some() {

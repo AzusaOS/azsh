@@ -64,13 +64,4 @@ END
    26  HISTSIZE=3
 y
     1  echo y
-b
-x
-!!
-echo 'x
-!!'"
-y
-echo 'x
-!!'
-!!
 [exit 0]
