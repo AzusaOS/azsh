@@ -375,6 +375,8 @@ fn restricted_invocation() {
     // `-r` restricts once the startup files are read.
     let (o, e, s) = run_with(
         &[
+            // `BASH_CMDS[x]=sh` needs `sh` in PATH: the host's, not apkg's.
+            "--system-path",
             "-r",
             "-c",
             "shopt restricted_shell; echo $-; cd /; echo $?; BASH_CMDS[x]=sh; echo $?",
