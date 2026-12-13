@@ -531,6 +531,16 @@ impl Shell {
         }
         if !in_dq && ctx == Ctx::Fields {
             let ifs = self.ifs();
+            // As bash: joined with the first character of IFS, then
+            // split; it matters when that is not a blank (`a:` `:b` with
+            // IFS=: are three fields).
+            if let Some(&c) = ifs.first()
+                && !matches!(c, b' ' | b'\t' | b'\n')
+                && !items.is_empty()
+            {
+                f.split(&items.join(&[c][..]), &ifs);
+                return;
+            }
             for (i, a) in items.iter().enumerate() {
                 if i > 0 {
                     f.finish(false);
@@ -644,6 +654,9 @@ impl Shell {
                         ParamOp::Default(..) => return self.expand_operand(w, f, ctx, in_dq),
                         ParamOp::Assign(..) => {
                             let v = self.expand_string(w)?;
+                            // `${IFS:=-}`: its own value is split with the
+                            // IFS from before (bash).
+                            let old_ifs = (name == b"IFS").then(|| self.ifs());
                             match &t.index {
                                 None if is_name(name) => self.assign_scalar(name, v, false)?,
                                 Some(Sel::Text(sub)) => self.assign_element(name, sub, v, false)?,
@@ -657,7 +670,12 @@ impl Shell {
                             }
                             // The value as stored (attributes applied).
                             let v = self.lookup(&t)?;
-                            self.emit_pval(f, v, ctx, in_dq);
+                            match (old_ifs, v) {
+                                (Some(ifs), PVal::One(v)) if !in_dq && ctx == Ctx::Fields => {
+                                    f.split(&v.unwrap_or_default(), &ifs)
+                                }
+                                (_, v) => self.emit_pval(f, v, ctx, in_dq),
+                            }
                             return Ok(());
                         }
                         _ => {
@@ -680,8 +698,9 @@ impl Shell {
                 if present {
                     return self.expand_operand(w, f, ctx, in_dq);
                 }
-                // `"${a[@]+x}"` of an empty array is no word, as `"$@"`.
-                if matches!(t.index, Some(Sel::At)) || t.name == b"@" {
+                // `"${a[@]+x}"` of an empty array is no word, as `"$@"`
+                // (but `"${a[@]:+x}"` of `a=('')` is an empty one).
+                if (matches!(t.index, Some(Sel::At)) || t.name == b"@") && !set {
                     f.at_empty = true;
                 } else if in_dq {
                     f.used = true;
