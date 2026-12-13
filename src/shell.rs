@@ -898,7 +898,7 @@ impl Shell {
                 Err(Flow::Error(1))
             }
             Ok(Some(pid)) => {
-                let text = crate::print::job_and_or(ao);
+                let text = crate::print::and_or(ao);
                 let job = crate::jobs::Job::new(
                     pgid,
                     vec![crate::jobs::Proc {
@@ -1166,7 +1166,7 @@ impl Shell {
                     procs.push(Proc {
                         pid,
                         state: ProcState::Running,
-                        text: crate::print::job_command(cmd),
+                        text: crate::print::command(cmd),
                     });
                     if let Some(r) = prev_read.take() {
                         sys::close(r);
