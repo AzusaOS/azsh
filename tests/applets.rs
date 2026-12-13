@@ -698,3 +698,63 @@ fn install_mkfifo() {
         "install: missing file operand\nTry 'install --help' for more information.\ninstall: missing destination file operand after 'a'\nTry 'install --help' for more information.\ninstall: cannot stat 'nonex': No such file or directory\ninstall: omitting directory 'd'\ninstall: target 'c': No such file or directory\n'a' -> 'b'\ninstall: creating directory 'p'\ninstall: creating directory 'p/q'\n'a' -> 'p/q/r'\ninstall: creating directory 'x'\ninstall: creating directory 'x/y'\ninstall: creating directory 'z'\ninstall: invalid mode 'bad'\n'a' -> 'd/a'\ninstall: cannot overwrite directory 'd' with non-directory 'a'\ninstall: invalid group 'nosuchgroup'\nmkfifo: cannot create fifo 'f': File exists\n-rwxr-xr-x\nprw-r--r--\nprw-------\n-rw-r--r--\n---x------\ndrwx------\ndrwxr-xr-x\ndrwxr-xr-x\ndrwxr-xr-x\ndrwxr-xr-x\n",
     );
 }
+
+/// Keep stdin open until output arrives, with a deadline for a regression
+/// that would otherwise block the entire suite.
+fn check_stream(args: &[&str], input: &[u8], expected: &[u8]) {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .arg("--applet")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (send, recv) = mpsc::channel();
+    let mut buf = vec![0; expected.len()];
+    let reader = std::thread::spawn(move || {
+        let result = stdout.read_exact(&mut buf).map(|_| buf);
+        let _ = send.send(result);
+    });
+    stdin.write_all(input).unwrap();
+    let result = recv.recv_timeout(Duration::from_secs(5));
+    let _ = child.kill();
+    child.wait().unwrap();
+    reader.join().unwrap();
+    assert_eq!(result.unwrap().unwrap(), expected);
+}
+
+#[test]
+fn yes_accepts_lines_larger_than_its_buffer() {
+    let line = "ab".repeat(5000);
+    check_stream(&["yes", &line], b"", format!("{line}\n").as_bytes());
+}
+
+#[test]
+fn tail_keeps_partial_records_across_blocks() {
+    let mut input = "discard\n".repeat(65536);
+    input.push_str("last\npartial");
+    for (args, expected) in [(["-n", "2"], "last\npartial"), (["-c", "6"], "artial")] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+            .args(["--applet", "tail"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+}

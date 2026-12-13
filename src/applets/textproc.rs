@@ -3,6 +3,7 @@
 
 use super::{err, fail, number, qf, quote, read_input};
 use crate::sys;
+use std::collections::VecDeque;
 
 /// The operands, or `-` (standard input) when there are none.
 fn inputs(ops: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
@@ -96,7 +97,7 @@ fn last_lines_start(fd: i32, size: u64, n: u64, delim: u8) -> Result<u64, sys::E
     let mut end = size;
     let mut buf = vec![0u8; 64 * 1024];
     while end > 0 {
-        let len = buf.len().min(end as usize);
+        let len = end.min(buf.len() as u64) as usize;
         let start = end - len as u64;
         let mut got = 0;
         while got < len {
@@ -165,7 +166,7 @@ fn copy_rest(f: &TailFile, from: u64, skip: u64, delim: Option<u8>) -> Option<u6
         while skip > 0 && !chunk.is_empty() {
             match delim {
                 None => {
-                    let k = (skip as usize).min(chunk.len());
+                    let k = skip.min(chunk.len() as u64) as usize;
                     chunk = &chunk[k..];
                     skip -= k as u64;
                 }
@@ -393,31 +394,7 @@ pub fn tail(argv: &[Vec<u8>]) -> i32 {
                     None
                 }
             },
-            (_, (false, n), false) => {
-                let mut data = Vec::new();
-                match sys::read_to_end(fd, &mut data) {
-                    Ok(()) => {
-                        let start = if bytes {
-                            data.len()
-                                .saturating_sub(usize::try_from(n).unwrap_or(usize::MAX))
-                        } else {
-                            last_start_in(&data, n, delim)
-                        };
-                        if out(&data[start..]) {
-                            Some(data.len() as u64)
-                        } else {
-                            None
-                        }
-                    }
-                    Err(e) => {
-                        err(
-                            "tail",
-                            format!("error reading {}: {}", qf(name), sys::strerror(e)),
-                        );
-                        None
-                    }
-                }
-            }
+            (_, (false, n), false) => tail_stream(&f, n, (!bytes).then_some(delim)),
         };
         match end {
             Some(e) => f.pos = e,
@@ -458,22 +435,61 @@ pub fn tail(argv: &[Vec<u8>]) -> i32 {
     )
 }
 
-/// The start of the last `n` records of `data`.
-fn last_start_in(data: &[u8], n: u64, delim: u8) -> usize {
-    if n == 0 {
-        return data.len();
+/// Keep a suffix of a stream without seeking or reserving space for
+/// the requested count up front (which can be arbitrarily large).
+#[derive(Default)]
+struct Suffix {
+    data: VecDeque<u8>,
+    delimiters: u64,
+}
+
+impl Suffix {
+    fn push(&mut self, chunk: &[u8], n: u64, delim: Option<u8>) {
+        if n == 0 {
+            return;
+        }
+        self.data.extend(chunk);
+        if let Some(d) = delim {
+            self.delimiters += chunk.iter().filter(|&&c| c == d).count() as u64;
+            let partial = u64::from(self.data.back() != Some(&d));
+            while self.delimiters + partial > n {
+                let end = self
+                    .data
+                    .iter()
+                    .position(|&c| c == d)
+                    .expect("counted delimiter");
+                self.data.drain(..=end);
+                self.delimiters -= 1;
+            }
+        } else {
+            let excess = (self.data.len() as u64).saturating_sub(n);
+            self.data.drain(..excess as usize);
+        }
     }
-    let body = data.strip_suffix(&[delim]).unwrap_or(data);
-    let mut seen = 0;
-    for i in (0..body.len()).rev() {
-        if body[i] == delim {
-            seen += 1;
-            if seen == n {
-                return i + 1;
+}
+
+fn tail_stream(file: &TailFile, n: u64, delim: Option<u8>) -> Option<u64> {
+    let mut suffix = Suffix::default();
+    let mut pos = 0;
+    let mut buf = [0; 8192];
+    while n > 0 {
+        match sys::read(file.fd, &mut buf) {
+            Ok(0) => break,
+            Ok(size) => {
+                pos += size as u64;
+                suffix.push(&buf[..size], n, delim);
+            }
+            Err(e) => {
+                err(
+                    "tail",
+                    format!("error reading {}: {}", qf(&file.name), sys::strerror(e)),
+                );
+                return None;
             }
         }
     }
-    0
+    let (first, last) = suffix.data.as_slices();
+    (out(first) && out(last)).then_some(pos)
 }
 
 /// Whether process `pid` runs: it exists (no ESRCH) and is not a zombie
@@ -2194,7 +2210,7 @@ pub fn yes(argv: &[Vec<u8>]) -> i32 {
     };
     line.push(b'\n');
     let mut chunk = Vec::with_capacity(8192);
-    while chunk.len() + line.len() <= 8192 {
+    while chunk.is_empty() || chunk.len() + line.len() <= 8192 {
         chunk.extend_from_slice(&line);
     }
     loop {
@@ -2222,9 +2238,23 @@ mod tests {
 
     #[test]
     fn tail_offsets() {
-        assert_eq!(last_start_in(b"a\nb\nc\n", 2, b'\n'), 2);
-        assert_eq!(last_start_in(b"a\nb\nc", 1, b'\n'), 4);
-        assert_eq!(last_start_in(b"a\n", 5, b'\n'), 0);
+        for (data, n, delim, expected) in [
+            (&b"a\nb\nc\n"[..], 2, Some(b'\n'), &b"b\nc\n"[..]),
+            (b"a\nb\nc", 1, Some(b'\n'), b"c"),
+            (b"a\n", 5, Some(b'\n'), b"a\n"),
+            (b"a\0b\0\0", 2, Some(0), b"b\0\0"),
+            (b"abcdefgh", 3, None, b"fgh"),
+            (b"abc", u64::MAX, None, b"abc"),
+            (b"abc", 0, Some(b'\n'), b""),
+        ] {
+            for size in 1..=data.len() {
+                let mut suffix = Suffix::default();
+                for chunk in data.chunks(size) {
+                    suffix.push(chunk, n, delim);
+                }
+                assert_eq!(suffix.data.make_contiguous(), expected);
+            }
+        }
         assert_eq!(parse_count(b"+2K"), Some((true, false, 2048)));
         assert_eq!(parse_count(b"1kB"), Some((false, false, 1000)));
         assert_eq!(parse_count(b"x"), None);
