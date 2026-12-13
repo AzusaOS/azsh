@@ -1480,6 +1480,10 @@ pub(crate) fn table_assign(
         return true;
     }
     if var == b"BASH_ALIASES" {
+        if !crate::builtins_misc::valid_alias_name(key) {
+            sh.error(format!("`{}': invalid alias name", lossy(key)));
+            return false;
+        }
         sh.misc.aliases.insert(key.to_vec(), value.to_vec());
         return true;
     }

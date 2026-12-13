@@ -876,6 +876,10 @@ impl<'a> Parser<'a> {
         let Some(value) = map.get(word) else {
             return Ok(());
         };
+        // POSIX mode: a reserved word is never an alias.
+        if self.posix && is_reserved(word) {
+            return Ok(());
+        }
         let p = self.pos;
         if self
             .spans
@@ -1925,6 +1929,12 @@ impl<'a> Parser<'a> {
             rest = &rest[close + 1..];
         }
         let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        // Digits that end an alias's text are a word of their own
+        // (`alias foo='echo 0'; foo>&2`).
+        if digits > 0 && self.spans.iter().any(|s| s.end == self.pos + digits) {
+            self.pos = start;
+            return Ok(None);
+        }
         let after = &rest[digits..];
         let ops: &[(&[u8], RedirOp)] = &[
             (b"<<<", RedirOp::HereString),
@@ -1964,6 +1974,10 @@ impl<'a> Parser<'a> {
         };
         self.pos += digits + tok.len();
         self.skip_blanks();
+        // After an alias ending in a blank, the target is checked too.
+        if self.after_blank_alias() {
+            self.check_alias()?;
+        }
         let word_start = self.pos;
         let word = self.parse_word(Mode::Normal)?;
         if word.is_empty() {

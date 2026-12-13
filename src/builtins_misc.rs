@@ -66,7 +66,7 @@ fn alias_line(name: &[u8], value: &[u8]) -> Vec<u8> {
     l
 }
 
-fn valid_alias_name(n: &[u8]) -> bool {
+pub(crate) fn valid_alias_name(n: &[u8]) -> bool {
     !n.is_empty()
         && n.iter().all(|&c| {
             !matches!(
