@@ -265,6 +265,11 @@ e) $(a & b) $(a) $(a) $() $() $(function f ()·
 })
 ```
 
+A `case` inside a substitution keeps its first item on the `case` line:
+`$(case a in a) b;; c) d;; esac)` ⇒ `$(case a in a)`, newline,
+`        b`, `    ;;`, `    c)`... (the later items start their own lines
+as usual).
+
 Other cases: `$(  x  )` ⇒ `$(x)`, `$(<file)` and `$( <file )` ⇒
 `$(< file)`, `<( a ;b )` ⇒ `<(a; b)`, `$( ((1)) )` ⇒ `$( ((1)))`,
 `$( (a) | b)` ⇒ `$( ( a ) | b)`.
@@ -1045,6 +1050,10 @@ I}[ REDIRECTIONS]
 - The keyword `function` and the original form (`function f`, `f()`,
   `function f()`) are not kept for the top-level function of `declare -f`
   and `type`: always `NAME ()` followed by a trailing space.
+- Exception: a name that reads as an assignment (`a=2`, `a+=1`,
+  `a[1]=x`, `b=`; not `=a` or `1=2`) is always printed with `function`
+  before it, in POSIX mode too, so that the text reads back as a
+  definition: `function a=2 ()·`.
 - If the body is not a brace group (`f() ( : )`, `f() [[ a ]]`,
   `f() (( 1 ))`, `f() if ...; fi > /dev/null`, `f() for ...`), it is
   wrapped: the compound command, with its own redirections, becomes the
