@@ -823,10 +823,10 @@ fn compat31(sh: &Shell) -> bool {
 /// An arithmetic operand of `-eq`...: `None` after an error that only
 /// makes the comparison false (it has been reported).
 fn cond_arith(sh: &mut Shell, expr: &[u8]) -> Result<Option<i64>, Flow> {
-    match sh.arith(expr) {
+    match sh.arith_context(expr, "[[: ") {
         Ok(v) => Ok(Some(v)),
         Err(e) => match sh.arith_error("[[: ", &e) {
-            Some(f) if e.fatal => Err(f),
+            Some(f) => Err(f),
             _ => Ok(None),
         },
     }

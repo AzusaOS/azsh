@@ -17,7 +17,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::arith::Error as ArithError;
+use crate::arith::{Error as ArithError, Subscript};
 use crate::ast::{ArrayItem, Assign, AssignValue, Word};
 use crate::shell::{Flow, Shell, lossy};
 use crate::sys;
@@ -81,6 +81,8 @@ pub struct Specials {
     pub func_attrs: std::collections::HashMap<Vec<u8>, FuncAttrs>,
     /// How deep arithmetic evaluation is (see [`crate::arith::Env::depth`]).
     pub arith_depth: usize,
+    /// Diagnostic prefix while a builtin assigns an integer variable.
+    integer_prefix: String,
 }
 
 /// The attributes a function can have.
@@ -134,6 +136,7 @@ impl Default for Specials {
             func_source: std::collections::HashMap::new(),
             func_attrs: std::collections::HashMap::new(),
             arith_depth: 0,
+            integer_prefix: String::new(),
         }
     }
 }
@@ -223,6 +226,18 @@ impl crate::arith::Env for ReadArith<'_> {
         )))
     }
 
+    fn subscript(&mut self, name: &[u8], sub: &[u8], _: bool) -> Result<Subscript, ArithError> {
+        Ok(if self.0.is_assoc(name) {
+            Subscript::Key(arith_key(sub))
+        } else {
+            Subscript::Index(sub.to_vec())
+        })
+    }
+
+    fn get_index(&mut self, name: &[u8], index: i64) -> Result<Option<Vec<u8>>, ArithError> {
+        Ok(self.0.var_index(name, index))
+    }
+
     fn get_elem(
         &mut self,
         name: &[u8],
@@ -237,7 +252,35 @@ impl crate::arith::Env for ReadArith<'_> {
 }
 
 /// What arithmetic reads and assigns in a shell.
-struct ShellArith<'a>(&'a mut Shell);
+struct ShellArith<'a>(&'a mut Shell, &'a str);
+
+/// Remove quoting from an already expanded associative key without
+/// interpreting any dollar signs or command substitutions again.
+fn arith_key(sub: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(sub.len());
+    let mut quote = None;
+    let mut iter = sub.iter().copied();
+    while let Some(c) = iter.next() {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, b'\'' | b'"') {
+            quote = Some(c);
+        } else if c == b'\\' && quote != Some(b'\'') {
+            key.push(iter.next().unwrap_or(c));
+        } else {
+            key.push(c);
+        }
+    }
+    key
+}
+
+/// Expansion itself already printed the diagnostic.
+fn reported_arith_error(flow: Flow) -> ArithError {
+    let mut error = ArithError::raw("");
+    error.fatal = matches!(flow, Flow::Exit(_));
+    error.discard = matches!(flow, Flow::Discard(_));
+    error
+}
 
 impl crate::arith::Env for ShellArith<'_> {
     fn get(&mut self, name: &[u8]) -> Option<Vec<u8>> {
@@ -245,10 +288,57 @@ impl crate::arith::Env for ShellArith<'_> {
     }
 
     fn set(&mut self, name: &[u8], value: i64) -> Result<(), ArithError> {
+        let resolved = self.0.vars.resolve(name).to_vec();
+        if self.0.is_dynamic(&resolved) {
+            return self
+                .0
+                .set_var(name, value.to_string())
+                .map_err(reported_arith_error);
+        }
         self.0
-            .vars
-            .set(name, value.to_string())
-            .map_err(|_| ArithError::raw(format!("{}: readonly variable", lossy(name))))
+            .store_scalar(name, &resolved, value.to_string().into_bytes())
+            .map_err(|_| ArithError::raw(format!("{}: readonly variable", lossy(&resolved))))
+    }
+
+    fn subscript(
+        &mut self,
+        name: &[u8],
+        sub: &[u8],
+        expanded: bool,
+    ) -> Result<Subscript, ArithError> {
+        if sub.is_empty() || matches!(sub, b"@" | b"*") {
+            return Ok(Subscript::Key(sub.to_vec()));
+        }
+        let assoc = self.0.is_assoc(name);
+        if expanded || (assoc && self.0.shopt.assoc_expand_once) {
+            return Ok(if assoc {
+                Subscript::Key(arith_key(sub))
+            } else {
+                Subscript::Index(sub.iter().copied().filter(|&c| c != b'"').collect())
+            });
+        }
+        let word = if assoc {
+            crate::parser::parse_subscript(sub)
+        } else {
+            crate::parser::parse_arith_subscript(sub)
+        };
+        let text = match word {
+            Some(w) => self.0.expand_string(&w).map_err(reported_arith_error)?,
+            None => sub.to_vec(),
+        };
+        Ok(if assoc {
+            Subscript::Key(text)
+        } else {
+            Subscript::Index(text)
+        })
+    }
+
+    fn get_index(&mut self, name: &[u8], i: i64) -> Result<Option<Vec<u8>>, ArithError> {
+        if i < 0 && self.0.array_end(name) + i < 0 {
+            self.0
+                .error(format!("{}: bad array subscript", lossy(name)));
+        }
+        Ok(self.0.var_index(name, i))
     }
 
     fn get_elem(
@@ -256,29 +346,15 @@ impl crate::arith::Env for ShellArith<'_> {
         name: &[u8],
         sub: &[u8],
     ) -> Result<(Option<Vec<u8>>, Option<i64>), ArithError> {
-        if self.0.is_assoc(name) {
+        if !sub.is_empty() && self.0.is_assoc(name) {
             return Ok((self.0.vars.get_key(name, sub).map(<[u8]>::to_vec), None));
         }
-        if sub == b"@" || sub == b"*" {
-            self.0.error(format!(
-                "{}[{}]: bad array subscript",
-                lossy(name),
-                lossy(sub)
-            ));
-            return Ok((None, None));
+        let msg = format!("{}[{}]: bad array subscript", lossy(name), lossy(sub));
+        self.0.error(&msg);
+        if sub.is_empty() {
+            self.0.error(&msg);
         }
-        let i = crate::arith::eval(sub, self)?;
-        if i < 0 && self.0.is_array(name) && self.0.var_index(name, i).is_none() {
-            let len = self.0.with_value(name, |v| match v {
-                Some(Value::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
-                _ => 0,
-            });
-            if len + i < 0 {
-                self.0
-                    .error(format!("{}: bad array subscript", lossy(name)));
-            }
-        }
-        Ok((self.0.var_index(name, i), Some(i)))
+        Ok((None, None))
     }
 
     fn set_elem(
@@ -289,20 +365,25 @@ impl crate::arith::Env for ShellArith<'_> {
         value: i64,
     ) -> Result<(), ArithError> {
         let v = value.to_string().into_bytes();
-        let r = if self.0.is_assoc(name) {
+        let r = if let Some(i) = index {
+            self.0.vars.set_index(name, i, v)
+        } else if sub.is_empty() {
+            self.0.error(format!(
+                "{}`{}[]': not a valid identifier",
+                self.1,
+                lossy(name)
+            ));
+            return Ok(());
+        } else if self.0.is_assoc(name) {
             self.0.vars.set_key(name, sub.to_vec(), v)
         } else {
-            let i = match index {
-                Some(i) => i,
-                None => crate::arith::eval(sub, self)?,
-            };
-            self.0.vars.set_index(name, i, v)
+            Err(VarError::BadSubscript)
         };
         match r {
             Ok(()) => Ok(()),
             Err(VarError::ReadOnly) => Err(ArithError::raw(format!(
                 "{}: readonly variable",
-                lossy(name)
+                lossy(self.0.vars.resolve(name))
             ))),
             Err(VarError::BadSubscript) => {
                 self.0.error(format!(
@@ -411,19 +492,40 @@ impl Shell {
 
     /// Evaluates an arithmetic expression.
     pub fn arith(&mut self, expr: &[u8]) -> Result<i64, ArithError> {
-        crate::arith::eval(expr, &mut ShellArith(self))
+        self.arith_context(expr, "")
+    }
+
+    /// The context is used for non-fatal warnings during assignment.
+    pub(crate) fn arith_context(&mut self, expr: &[u8], prefix: &str) -> Result<i64, ArithError> {
+        crate::arith::eval(expr, &mut ShellArith(self, prefix))
+    }
+
+    pub(crate) fn arith_raw(&mut self, expr: &[u8], prefix: &str) -> Result<i64, ArithError> {
+        crate::arith::eval_raw(expr, &mut ShellArith(self, prefix))
+    }
+
+    /// Names the builtin in integer assignment errors, for just the
+    /// duration of its assignments.
+    pub(crate) fn assigning_builtin<T>(&mut self, name: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.specials.integer_prefix, format!("{name}: "));
+        let result = f(self);
+        self.specials.integer_prefix = saved;
+        result
     }
 
     /// Reports an arithmetic error as bash: `prefix` (`((: `, `let: `...)
     /// and the expression it is in, then the message. An unset variable
     /// under `set -u` ends the shell: the flow to return then.
     pub fn arith_error(&self, prefix: &str, e: &ArithError) -> Option<Flow> {
-        if e.expr.is_some() {
+        if e.expr.is_some() && !e.discard {
             self.error(format!("{prefix}{e}"));
-        } else {
-            self.error(&e.msg);
+        } else if !e.msg.is_empty() {
+            self.error(e.to_string());
         }
-        e.fatal.then(|| self.fatal())
+        if e.fatal {
+            return Some(self.fatal());
+        }
+        e.discard.then(|| self.discard(true))
     }
 
     /// Defines the functions a parent shell exported, from environment
@@ -959,12 +1061,14 @@ impl Shell {
             None => (false, false, false, false),
         };
         let mut value = if integer {
-            let mut v = match self.arith(&value) {
-                Ok(v) => v,
-                Err(e) => return Err(self.arith_error("", &e).unwrap_or(self.discard(true))),
+            let prefix = self.specials.integer_prefix.clone();
+            let mut integer_value = |text: &[u8]| {
+                self.arith_raw(text, &prefix)
+                    .map_err(|e| self.arith_error(&prefix, &e).unwrap_or(self.discard(true)))
             };
+            let mut v = integer_value(&value)?;
             if let Some(c) = cur {
-                let c = self.arith(&c).unwrap_or(0);
+                let c = integer_value(&c)?;
                 v = c.wrapping_add(v);
             }
             v.to_string().into_bytes()
@@ -1051,9 +1155,19 @@ impl Shell {
             None
         };
         let value = self.convert_value(name, value, cur)?;
-        if self.vars.set(name, value).is_err() {
-            return Err(self.readonly_error(&resolved));
-        }
+        self.store_scalar(name, &resolved, value)
+            .map_err(|_| self.readonly_error(&resolved))
+    }
+
+    /// Store a converted value. An arithmetic result is already decimal
+    /// and must not recursively pass through integer conversion.
+    fn store_scalar(
+        &mut self,
+        name: &[u8],
+        resolved: &[u8],
+        value: Vec<u8>,
+    ) -> Result<(), crate::vars::ReadOnly> {
+        self.vars.set(name, value)?;
         if resolved == b"PATH" {
             self.resolver.clear();
         }
@@ -1062,7 +1176,7 @@ impl Shell {
             self.misc.getopts_char = 0;
         }
         if self.opts.allexport {
-            self.vars.export(&resolved, true);
+            self.vars.export(resolved, true);
         }
         Ok(())
     }

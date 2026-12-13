@@ -632,10 +632,10 @@ pub fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let status = format_to(sh, fmt, args, &mut buf, var.is_none());
     match var {
         Some(v) => {
-            match element {
-                Some((name, sub)) => sh.assign_element(&name, &sub, buf, false)?,
-                None => sh.set_var(&v, buf)?,
-            }
+            sh.assigning_builtin("printf", |sh| match element {
+                Some((name, sub)) => sh.assign_element(&name, &sub, buf, false),
+                None => sh.set_var(&v, buf),
+            })?;
             Ok(status)
         }
         None => {

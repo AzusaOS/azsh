@@ -848,13 +848,15 @@ fn declare_one(
             && val.last() == Some(&b')')
             && sub.is_none()
             && (attrs.indexed || attrs.assoc || compound.iter().any(|c| c == arg));
-        if is_compound {
-            sh.assign_array(name, parse_compound(val), append)?;
-        } else if let Some(sub) = sub {
-            sh.assign_element(name, sub, val.to_vec(), append)?;
-        } else {
-            sh.assign_scalar(name, val.to_vec(), append)?;
-        }
+        sh.assigning_builtin(bname, |sh| {
+            if is_compound {
+                sh.assign_array(name, parse_compound(val), append)
+            } else if let Some(sub) = sub {
+                sh.assign_element(name, sub, val.to_vec(), append)
+            } else {
+                sh.assign_scalar(name, val.to_vec(), append)
+            }
+        })?;
     }
 
     if attrs.readonly == Some(true) {
@@ -980,7 +982,7 @@ pub fn let_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     let mut last = 0;
     for e in &a[1..] {
-        match sh.arith(e) {
+        match sh.arith_raw(e, "let: ") {
             Ok(v) => last = v,
             Err(e) => {
                 if let Some(f) = sh.arith_error("let: ", &e) {
