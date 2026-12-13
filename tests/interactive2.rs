@@ -661,3 +661,49 @@ fn meta_key_notation() {
     );
     assert_eq!(o, "set input-meta off\nset meta-flag off\n");
 }
+
+#[test]
+fn startup_sees_arguments_and_printing_skips_startup() {
+    let d = scratch("startup-args");
+    std::fs::write(d.join("rc"), "echo marker $0 $# $*; shift\n").unwrap();
+    std::fs::write(d.join("script"), "echo $\"translated\"\n").unwrap();
+    let (o, e, s) = run(
+        &d,
+        &[
+            "--rcfile", "rc", "-i", "+m", "-c", "echo $1", "testname", "aa", "bb",
+        ],
+        &[],
+        "",
+    );
+    assert_eq!((o.as_str(), s), ("marker testname 2 aa bb\nbb\n", 0), "{e}");
+    for flag in [
+        "--pretty-print",
+        "-D",
+        "--dump-strings",
+        "--dump-po-strings",
+    ] {
+        for (args, input) in [
+            (vec![flag, "-c", "echo $\"translated\""], ""),
+            (vec![flag, "script"], ""),
+            (vec![flag], "echo $\"translated\"\n"),
+            (
+                vec![
+                    flag,
+                    "--rcfile",
+                    "rc",
+                    "-i",
+                    "+m",
+                    "-c",
+                    "echo $\"translated\"",
+                ],
+                "",
+            ),
+        ] {
+            let (o, e, s) = run(&d, &args, &[("BASH_ENV", "rc")], input);
+            assert!(
+                s == 0 && o.contains("translated") && !o.contains("marker"),
+                "{args:?}: {s} {o} {e}"
+            );
+        }
+    }
+}

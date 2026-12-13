@@ -285,7 +285,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
 
     sh.opts.interactive = startup.interactive;
     sh.specials.interactive_shell = startup.interactive;
-    sh.shopt.expand_aliases = sh.opts.interactive;
+    sh.shopt.expand_aliases |= sh.opts.interactive || sh.opts.posix;
     if sh.opts.interactive {
         sh.set_default_prompts();
     }
@@ -311,21 +311,9 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         }
         sh.sync_signals();
     }
-    if startup.interactive || startup.login {
-        if let Some(n) = edit::run_startup(&mut sh, &startup) {
-            edit::on_exit(&mut sh, &startup);
-            return sh.finish(n);
-        }
-        if startup.interactive {
-            // As bash, `-c` does not read the history file.
-            edit::start(&mut sh, !use_c);
-        }
-    }
-    // A non-interactive shell (not POSIX) sources `$BASH_ENV` first, once
-    // `$0` and the arguments are set.
-    let bash_env = !startup.interactive && !startup.posix && !sh.opts.posix;
-
-    if use_c {
+    // Startup files see the invocation's $0 and positional arguments.
+    // Keep any changes the files make to these variables.
+    let script = if use_c {
         if rest.is_empty() {
             print(
                 2,
@@ -343,6 +331,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         }
         sh.positional = rest;
         inherit_argv0(&mut sh);
+        None
     } else if !stdin_mode && !rest.is_empty() {
         let mut script = rest.remove(0);
         sh.positional = rest;
@@ -353,6 +342,29 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
         {
             script = found;
         }
+        sh.arg0 = script.clone();
+        inherit_argv0(&mut sh);
+        Some(script)
+    } else {
+        sh.positional = rest;
+        None
+    };
+    let printing = pretty || dump.is_some();
+    if !printing && (startup.interactive || startup.login) {
+        if let Some(n) = edit::run_startup(&mut sh, &startup) {
+            edit::on_exit(&mut sh, &startup);
+            return sh.finish(n);
+        }
+        if startup.interactive {
+            // As bash, `-c` does not read the history file.
+            edit::start(&mut sh, !use_c);
+        }
+    }
+    // A non-interactive shell (not POSIX) sources `$BASH_ENV` first, once
+    // `$0` and the arguments are set.
+    let bash_env = !printing && !startup.interactive && !startup.posix && !sh.opts.posix;
+
+    if let Some(script) = script {
         let src = match std::fs::read(
             <std::ffi::OsStr as shell::FromBytesCompat>::from_bytes_compat(&script),
         ) {
@@ -387,12 +399,10 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             );
             return 126;
         }
-        if pretty || dump.is_some() {
+        if printing {
             return print_commands(&sh, &script, &script, &src, pretty, dump);
         }
         sh.specials.source = script.clone();
-        sh.arg0 = script;
-        inherit_argv0(&mut sh);
         if debugger {
             start_debugger(&mut sh);
         }
@@ -409,8 +419,6 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
             Err(_) => sh.status,
         };
         return sh.finish(status);
-    } else {
-        sh.positional = rest;
     }
     if bash_env && let Some(n) = edit::run_bash_env(&mut sh) {
         return sh.finish(n);
@@ -418,7 +426,7 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
     if restricted {
         builtins::set_restricted(&mut sh);
     }
-    if pretty || dump.is_some() {
+    if printing {
         let src = match &command {
             Some(c) => c.clone(),
             None => {
