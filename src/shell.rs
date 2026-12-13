@@ -2057,16 +2057,21 @@ impl Shell {
             return self.with_redirects(&cmd.redirects, |sh| builtins::call(sh, b, &argv));
         }
         if let Some(body) = self.funcs.get(name).cloned() {
-            let saved = self.push_temp_assigns(&assigns);
-            let r = self.with_redirects(&cmd.redirects, |sh| sh.call_function(&body, &argv));
-            self.pop_temp_assigns(saved);
-            return r;
+            // Redirections are made first, without the assignments.
+            return self.with_redirects(&cmd.redirects, |sh| {
+                let saved = sh.push_temp_assigns(&assigns);
+                let r = sh.call_function(&body, &argv);
+                sh.pop_temp_assigns(saved);
+                r
+            });
         }
         if let Some(b) = builtins::regular_enabled(self, name) {
-            let saved = self.push_temp_assigns(&assigns);
-            let r = self.with_redirects(&cmd.redirects, |sh| builtins::call(sh, b, &argv));
-            self.pop_temp_assigns(saved);
-            return r;
+            return self.with_redirects(&cmd.redirects, |sh| {
+                let saved = sh.push_temp_assigns(&assigns);
+                let r = builtins::call(sh, b, &argv);
+                sh.pop_temp_assigns(saved);
+                r
+            });
         }
         let path = if name.contains(&b'/') {
             if self.opts.restricted {

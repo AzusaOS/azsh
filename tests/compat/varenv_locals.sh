@@ -36,3 +36,8 @@ ddd() { local -r x=0; aaa; }; aaa() { local x='1 2 3'; echo "aaa $x"; local y=(7
 f() { local v=x; unset v; declare -p v; }; v=g; f; v=t f
 f() { local -i v=1; unset v; declare -p v; v=3+1; echo $v; }; f
 k() { local -r r=1; unset r; }; k
+# Redirections of a builtin or function are expanded without its assignments.
+FOO=q read x < <(echo $FOO:1); echo "[$x]"; f() { read y; echo "[$y]"; }; FOO=w f < <(echo $FOO:2)
+# set -o ignoreeof is IGNOREEOF.
+set -o ignoreeof; echo "$IGNOREEOF"; IGNOREEOF=3; set -o | while read -r a b; do [[ $a = ignoreeof ]] && echo $b; done
+unset IGNOREEOF; shopt -po ignoreeof; set +o ignoreeof; echo ${IGNOREEOF-unset}

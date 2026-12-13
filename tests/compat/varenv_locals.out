@@ -65,4 +65,10 @@ declare -x v
 declare -- v
 3+1
 varenv_locals.sh: line 38: unset: r: cannot unset: readonly variable
-[exit 1]
+[:1]
+[:2]
+10
+on
+set +o ignoreeof
+unset
+[exit 0]
