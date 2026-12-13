@@ -134,6 +134,8 @@ pub struct Parser<'a> {
     pending: Vec<PendingHereDoc>,
     /// Parse extended glob groups as part of ordinary words.
     extglob: bool,
+    /// A syntax error occurred within a current-shell substitution.
+    substitution_error: bool,
     /// Reading the right side of `[[ =~ ]]`: `(`, `)` and `|` are text.
     regex: bool,
     /// The last line number computed, and where: lines are counted from
@@ -183,6 +185,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             pending: Vec::new(),
             extglob: false,
+            substitution_error: false,
             regex: false,
             line_cache: Cell::new((0, 1)),
             aliases: None,
@@ -566,10 +569,25 @@ impl<'a> Parser<'a> {
     /// A list inside a compound command, up to one of `ends` (reserved
     /// words), a `)` or a `;;`.
     fn parse_compound_list(&mut self, ends: &[&[u8]]) -> R<Program> {
+        self.parse_list_until(ends, false)
+    }
+
+    fn parse_list_until(&mut self, ends: &[&[u8]], brace_sub: bool) -> R<Program> {
         let mut items = Vec::new();
         loop {
             self.skip_linebreaks()?;
+            // A closing brace after a list terminator ends a substitution
+            // even when followed by another part of the same word.
+            if brace_sub && self.peek() == Some(b'}') {
+                break;
+            }
             if self.at_eof() {
+                if brace_sub {
+                    return self.eof_err("matching `}'").map_err(|mut e| {
+                        e.line += usize::from(!self.src.ends_with(b"\n"));
+                        e
+                    });
+                }
                 let what = ends
                     .first()
                     .map_or(")".to_string(), |e| String::from_utf8_lossy(e).into_owned());
@@ -610,7 +628,7 @@ impl<'a> Parser<'a> {
                 newline,
             });
         }
-        if items.is_empty() {
+        if items.is_empty() && !brace_sub {
             return self.unexpected();
         }
         Ok(items)
@@ -2115,6 +2133,32 @@ impl<'a> Parser<'a> {
         Ok(prog)
     }
 
+    /// A brace substitution has an independent command list, even in
+    /// double quotes and in the middle of a pending here-document.
+    fn brace_substitution(&mut self) -> R<WordPart> {
+        let reply = self.eat(b"|");
+        let unescape = std::mem::take(&mut self.dq_unescape);
+        let heredoc = std::mem::take(&mut self.heredoc);
+        let pending = std::mem::take(&mut self.pending);
+        let list = self.parse_list_until(&[b"}"], true).and_then(|body| {
+            if self.eat(b"}") {
+                Ok(WordPart::FunctionSub { body, reply })
+            } else {
+                self.unexpected()
+            }
+        });
+        (self.dq_unescape, self.heredoc, self.pending) = (unescape, heredoc, pending);
+        list.map_err(|mut e| {
+            if !e.incomplete && e.msg.starts_with("syntax error near unexpected token") {
+                self.substitution_error = true;
+                if !e.msg.ends_with("`}'") {
+                    e.msg.push_str(" while looking for matching `}'");
+                }
+            }
+            e
+        })
+    }
+
     /// After a `$`: the expansion, or `None` for a literal `$`.
     fn parse_dollar(&mut self, mode: Mode) -> R<Option<WordPart>> {
         let Some(b) = self.peek() else {
@@ -2140,6 +2184,9 @@ impl<'a> Parser<'a> {
             b'{' => {
                 let start = self.pos - 1;
                 self.pos += 1;
+                if matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'|')) {
+                    return self.brace_substitution().map(Some);
+                }
                 // Inside double quotes (directly, or in the word of a
                 // `${...}` that is).
                 let saved = (self.in_dq_param, self.dq_default, self.dq_unescape);
@@ -2750,6 +2797,7 @@ pub struct Reader {
     spans: Vec<AliasSpan>,
     last: usize,
     splices: usize,
+    substitution_error: bool,
     first_line: usize,
     /// A position and its line number, so that lines are not counted
     /// from the start for every command.
@@ -2766,6 +2814,7 @@ impl Reader {
             spans: Vec::new(),
             last: 0,
             splices: 0,
+            substitution_error: false,
             first_line: 1,
             line_at: (0, 1),
         }
@@ -2787,6 +2836,11 @@ impl Reader {
     /// The text of the last command read (aliases expanded).
     pub fn last_text(&self) -> &[u8] {
         &self.buf[self.last.min(self.pos)..self.pos]
+    }
+
+    /// Whether the last syntax error was inside `${ list; }` or `${| list; }`.
+    pub fn substitution_syntax_error(&self) -> bool {
+        self.substitution_error
     }
 
     /// The line `n` (1-based) of the input, for error messages.
@@ -2817,6 +2871,7 @@ impl Reader {
                 p.spans = self.spans.clone();
             }
             let r = p.next_command();
+            self.substitution_error = r.is_err() && p.substitution_error;
             let Some(sp) = p.splice.take() else {
                 self.splices = 0;
                 if r.is_ok() {
@@ -2910,6 +2965,7 @@ fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
                 out.extend_from_slice(&p.name);
             }
             WordPart::CmdSub(_)
+            | WordPart::FunctionSub { .. }
             | WordPart::Backquote(..)
             | WordPart::Arith(_)
             | WordPart::OldArith(_)

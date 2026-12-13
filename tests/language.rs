@@ -100,3 +100,102 @@ echo "$? <$y>""#);
     );
     assert_eq!(err.lines().count(), 2);
 }
+
+#[test]
+fn function_substitutions_share_state_but_scope_locals_and_return() {
+    let (out, err, code) = run(r#"
+set -- first second
+name=outer
+x=prefix${ local name=inner; shared=kept; shift; printf '%s\n\n' "$name $BASH_SUBSHELL"; return 31; echo skipped; }suffix
+echo "$? <$x> $name $shared $1"
+x=${ echo first; nested=${ echo second; }; echo "$nested"; }
+echo "<$x> <$nested>"
+for i in one two; do x=${ break; }; echo skipped; done
+echo restored
+"#);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "31 <prefixinner 0suffix> outer kept second\n<first\nsecond> <second>\nrestored\n"
+    );
+    assert_eq!(err, "");
+}
+
+#[test]
+fn reply_substitutions_inherit_stdout_and_preserve_newlines() {
+    let (out, err, code) = run(r#"
+REPLY=before
+value=${| echo "${REPLY-unset}"; REPLY=$'a b\n\n'; return 7; }
+printf 'status=%s <%s> <%s>\n' "$?" "$value" "$REPLY"
+value=${|REPLY=outer; inner=${|REPLY=inner; }; }
+echo "$value $inner $REPLY"
+"#);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "unset\nstatus=7 <a b\n\n> <before>\nouter inner before\n"
+    );
+    assert_eq!(err, "");
+}
+
+#[test]
+fn function_substitutions_capture_long_output_and_filter_nulls() {
+    let (out, err, code) = run(r#"
+x=${ /usr/bin/printf '%0200000d' 123; }
+echo "${#x} ${x: -3}"
+x=${ printf 'a\0b\n\0'; false; }
+echo "$? <$x>"
+"#);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "200000 123\n1 <ab>\n");
+    assert_eq!(
+        err.matches("ignored null byte in input").count(),
+        1,
+        "{err}"
+    );
+}
+
+#[test]
+fn function_substitutions_cover_here_documents_and_rendering() {
+    let (out, err, code) = run(r#"
+f() { echo "${ echo hi; }"; echo "${| REPLY=foo; }"; }
+declare -f f
+x=${ cat <<EOF2
+body ${ echo here; }
+EOF2
+}
+echo "<$x>"
+"#);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "f () \n{ \n    echo \"${ echo hi; }\";\n    echo \"${|REPLY=foo; }\"\n}\n<body here>\n"
+    );
+    assert_eq!(err, "");
+}
+
+#[test]
+fn function_substitutions_restore_stdout_on_errors_and_exit() {
+    let (out, err, code) = run(r#"readonly name=old
+x=${ echo first; name=new; echo skipped; }
+echo "$? <$x> $name"
+x=${ exit 17; }
+echo skipped"#);
+    assert_eq!(code, 17, "{err}");
+    assert_eq!(out, "1 <first> old\n");
+    assert!(err.contains("name: readonly variable"), "{err}");
+
+    let (_, err, code) = run("x=${ echo hi }");
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("unexpected EOF while looking for matching `}'"),
+        "{err}"
+    );
+    let (_, err, code) = run("x=${ echo hi; | }");
+    assert_eq!(code, 127);
+    assert!(
+        err.contains("unexpected token `|' while looking for matching `}'"),
+        "{err}"
+    );
+    assert_eq!(run("set -e\nx=${ echo hi; | }").2, 2);
+}

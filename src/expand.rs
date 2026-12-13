@@ -280,6 +280,7 @@ impl Shell {
                             p,
                             WordPart::Param(_)
                                 | WordPart::CmdSub(_)
+                                | WordPart::FunctionSub { .. }
                                 | WordPart::Backquote(..)
                                 | WordPart::Arith(_)
                                 | WordPart::OldArith(_)
@@ -327,6 +328,10 @@ impl Shell {
                 }
                 WordPart::CmdSub(prog) | WordPart::Backquote(prog, _) => {
                     let out = self.command_substitution(prog);
+                    self.emit(f, &out, ctx, in_dq);
+                }
+                WordPart::FunctionSub { body, reply } => {
+                    let out = self.function_substitution(body, *reply)?;
                     self.emit(f, &out, ctx, in_dq);
                 }
                 WordPart::ProcSub(write, prog) => {
@@ -1121,6 +1126,70 @@ impl Shell {
         out
     }
 
+    /// Run a brace substitution in this shell. It has a scope for
+    /// `local` and `return`, but shares positional parameters, function
+    /// names, directory and loop control with the caller.
+    fn function_substitution(&mut self, prog: &Program, reply: bool) -> Result<Vec<u8>, Flow> {
+        let io_error = |sh: &Shell, e| {
+            sh.error(format!("command substitution: {}", sys::strerror(e)));
+            Flow::Error(1)
+        };
+        let capture = if reply {
+            None
+        } else {
+            Some(Capture::start().map_err(|e| io_error(self, e))?)
+        };
+
+        let lineno = self.specials.lineno;
+        let errexit = self.opts.errexit;
+        if !self.shopt.inherit_errexit && !self.opts.posix {
+            self.opts.errexit = false;
+        }
+        let getopts = (self.misc.getopts_char, self.misc.getopts_optind);
+        self.vars.push_scope();
+        self.func_depth += 1;
+        self.trace_level += 1;
+        if reply {
+            if self.vars.var(b"REPLY").is_some_and(|v| v.readonly) {
+                self.error("REPLY: readonly variable");
+            } else {
+                self.vars
+                    .make_local_with(b"REPLY", self.shopt.localvar_inherit);
+            }
+        }
+        let result = if prog.is_empty() {
+            Ok(0)
+        } else {
+            self.run_program(prog)
+        };
+        let output = if reply {
+            self.vars.get(b"REPLY").unwrap_or_default().to_vec()
+        } else {
+            Vec::new()
+        };
+        if self.vars.is_local(b"OPTIND") {
+            (self.misc.getopts_char, self.misc.getopts_optind) = getopts;
+        }
+        self.trace_level -= 1;
+        self.func_depth -= 1;
+        self.vars.pop_scope();
+        self.opts.errexit = errexit;
+        self.specials.lineno = lineno;
+        self.status = match result {
+            Ok(status) | Err(Flow::Return(status)) => status,
+            Err(Flow::Discard(_)) => 1,
+            Err(flow) => return Err(flow),
+        };
+        self.substs_run += 1;
+        match capture {
+            Some(c) => c
+                .output()
+                .map(|out| self.substitution_output(out))
+                .map_err(|e| io_error(self, e)),
+            None => Ok(output),
+        }
+    }
+
     /// Runs `prog` in a subshell and returns its output, without trailing
     /// newlines. Sets `$?`.
     pub fn command_substitution(&mut self, prog: &Program) -> Vec<u8> {
@@ -1174,6 +1243,52 @@ impl Shell {
                 self.substitution_output(out)
             }
         }
+    }
+}
+
+/// Save stdout and redirect it to an anonymous file. A pipe would block
+/// on long output because the shell itself is both writer and reader.
+struct Capture {
+    saved: Option<i32>,
+    fd: i32,
+}
+
+impl Capture {
+    fn start() -> sys::Result<Self> {
+        let fd = sys::capture_file()?;
+        let saved = if sys::is_open(1) {
+            match sys::dup_above(1, sys::SAVE_FD_BASE) {
+                Ok(copy) => Some(copy),
+                Err(e) => {
+                    sys::close(fd);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        let capture = Self { saved, fd };
+        sys::dup2(fd, 1)?;
+        Ok(capture)
+    }
+
+    fn output(self) -> sys::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        sys::rewind(self.fd)?;
+        sys::read_to_end(self.fd, &mut out)?;
+        Ok(out)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if let Some(saved) = self.saved {
+            let _ = sys::dup2(saved, 1);
+            sys::close(saved);
+        } else {
+            sys::close(1);
+        }
+        sys::close(self.fd);
     }
 }
 

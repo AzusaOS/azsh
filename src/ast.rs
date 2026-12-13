@@ -25,6 +25,9 @@ pub enum WordPart {
     Param(Box<Param>),
     /// `$(...)`.
     CmdSub(Program),
+    /// Runs the list in this shell, producing its stdout (`${ list; }`)
+    /// or a local REPLY value (`${| list; }`).
+    FunctionSub { body: Program, reply: bool },
     /// `` `...` ``: runs as [`WordPart::CmdSub`]; the text between the
     /// backquotes is kept too, since it prints back unchanged.
     Backquote(Program, Vec<u8>),

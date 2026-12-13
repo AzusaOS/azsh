@@ -522,7 +522,16 @@ impl Shell {
                     if e.msg == crate::parser::HEREDOC_MAX_MSG {
                         return Err(Flow::Exit(if kind == TextKind::Nested { 1 } else { 2 }));
                     }
-                    self.status = 2;
+                    // Bash reports an unexpected token inside `${ list; }`
+                    // as a fatal expansion error in a `-c` string.
+                    self.status = if kind == TextKind::CommandString
+                        && !self.opts.errexit
+                        && parser.substitution_syntax_error()
+                    {
+                        127
+                    } else {
+                        2
+                    };
                     // In POSIX mode, one in `eval` or `.` ends a
                     // non-interactive shell too.
                     let ends_shell = kind != TextKind::Nested

@@ -814,6 +814,9 @@ impl Printer {
             }
             WordPart::Param(p) => self.param(p),
             WordPart::CmdSub(p) => self.substitution("$(", p),
+            WordPart::FunctionSub { body, reply } => {
+                self.substitution(if *reply { "${|" } else { "${ " }, body)
+            }
             WordPart::Backquote(_, text) => {
                 self.out.push(b'`');
                 self.put_bytes(text);
@@ -835,7 +838,7 @@ impl Printer {
         }
     }
 
-    /// `$(...)`, `<(...)`, `>(...)`: the commands laid out afresh.
+    /// Substitutions print their command list with fresh indentation.
     fn substitution(&mut self, open: &str, p: &Program) {
         let mut sub = Printer::new(Layout::Plain, self.posix);
         sub.subst = true;
@@ -844,12 +847,26 @@ impl Printer {
             sub.out.push(b'\n');
             sub.bodies();
         }
+        let braced = open.starts_with("${");
+        if braced && p.is_empty() {
+            self.put("${ }");
+            return;
+        }
         self.put(open);
-        if sub.out.first() == Some(&b'(') {
+        if !braced && sub.out.first() == Some(&b'(') {
             self.out.push(b' ');
         }
         self.put_bytes(&sub.out);
-        self.out.push(b')');
+        if braced {
+            if let Some(item) = p.last()
+                && !item.background
+            {
+                self.out.push(if item.newline { b'\n' } else { b';' });
+            }
+            self.put(" }");
+        } else {
+            self.out.push(b')');
+        }
     }
 
     fn param(&mut self, p: &Param) {
