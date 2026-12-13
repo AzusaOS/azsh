@@ -242,9 +242,9 @@ pub enum Command {
     Simple(SimpleCommand),
     /// A compound command with its redirections.
     Compound(Box<Compound>, Vec<Redirect>),
-    /// `name() body`, and the line the definition starts on (1-based; 0
-    /// when unknown).
-    FuncDef(Vec<u8>, Rc<Command>, usize),
+    /// `name() body`, and the lines the definition starts and ends on
+    /// (1-based; 0 when unknown).
+    FuncDef(Vec<u8>, Rc<Command>, usize, usize),
 }
 
 /// `A=1 cmd arg >file`

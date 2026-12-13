@@ -449,7 +449,7 @@ fn lone_funcdef(items: &[crate::ast::ListItem], name: &[u8]) -> Option<Rc<crate:
         return None;
     }
     match item.and_or.first.commands.as_slice() {
-        [crate::ast::Command::FuncDef(n, body, _)] if n == name => Some(body.clone()),
+        [crate::ast::Command::FuncDef(n, body, ..)] if n == name => Some(body.clone()),
         _ => None,
     }
 }

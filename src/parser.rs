@@ -1037,16 +1037,13 @@ impl<'a> Parser<'a> {
             Some(b"function") => {
                 self.pos += 8;
                 self.skip_blanks();
-                let rest = &self.src[self.pos..];
-                let len = rest
-                    .iter()
-                    .position(|&b| is_meta(b) || matches!(b, b'"' | b'\'' | b'`'))
-                    .unwrap_or(rest.len());
-                if len == 0 || matches!(rest.get(len), Some(b'"' | b'\'' | b'`')) {
+                // Any word, kept as written: one with quotes is an
+                // error when the definition runs, as in bash.
+                let start = self.pos;
+                if self.parse_word(Mode::Normal)?.is_empty() {
                     return self.unexpected_word();
                 }
-                let name = rest[..len].to_vec();
-                self.pos += len;
+                let name = self.src[start..self.pos].to_vec();
                 self.skip_blanks();
                 if self.eat(b"(") {
                     self.skip_blanks();
@@ -1075,7 +1072,7 @@ impl<'a> Parser<'a> {
         for r in redirs {
             r.line = line;
         }
-        Ok(Command::FuncDef(name, Rc::new(body), line))
+        Ok(Command::FuncDef(name, Rc::new(body), line, self.line()))
     }
 
     fn finish_compound(&mut self, c: Compound) -> R<Command> {

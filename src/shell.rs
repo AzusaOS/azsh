@@ -1394,13 +1394,13 @@ impl Shell {
     pub fn run_command(&mut self, cmd: &Command) -> Exec {
         match cmd {
             Command::Simple(s) => self.run_simple(s, false).or_else(flow_status),
-            Command::FuncDef(name, body, line) => {
-                // As bash: no quotes or expansions in the name.
+            Command::FuncDef(name, body, line, end) => {
+                // As bash: no quotes, expansions or `<(...)` in the name.
                 if name
                     .iter()
-                    .any(|b| matches!(b, b'$' | b'\'' | b'"' | b'\\' | b'`'))
+                    .any(|b| matches!(b, b'$' | b'\'' | b'"' | b'\\' | b'`' | b'(' | b')'))
                 {
-                    self.set_lineno(*line);
+                    self.set_lineno(*end);
                     self.error(format!("`{}': not a valid identifier", lossy(name)));
                     if self.opts.posix && !self.specials.interactive_shell {
                         return Err(Flow::Exit(2));
@@ -1408,7 +1408,7 @@ impl Shell {
                     return Ok(1);
                 }
                 if self.opts.posix && builtins::special(name).is_some() {
-                    self.set_lineno(*line);
+                    self.set_lineno(*end);
                     self.error(format!("`{}': is a special builtin", lossy(name)));
                     if !self.specials.interactive_shell {
                         return Err(Flow::Exit(2));
@@ -1421,6 +1421,7 @@ impl Shell {
                     .get(name)
                     .is_some_and(|a| a.readonly)
                 {
+                    self.set_lineno(*end);
                     self.error(format!("{}: readonly function", lossy(name)));
                     return Ok(1);
                 }
@@ -3107,7 +3108,7 @@ fn program_line(p: &Program) -> usize {
 fn command_line(cmd: &Command) -> usize {
     match cmd {
         Command::Simple(s) => s.line,
-        Command::FuncDef(_, _, line) => *line,
+        Command::FuncDef(_, _, line, _) => *line,
         Command::Compound(c, _) => match &**c {
             Compound::Brace(p) | Compound::Subshell(p) => program_line(p),
             Compound::If { branches, .. } => branches.first().map_or(0, |(c, _)| program_line(c)),

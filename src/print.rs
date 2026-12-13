@@ -137,14 +137,13 @@ pub fn function(name: &[u8], body: &Command) -> String {
 }
 
 /// A function as `declare -f` prints it, with a final newline; `posix`:
-/// in POSIX mode, where `function` is left out for names that are valid
-/// identifiers.
+/// in POSIX mode.
 pub fn function_in(name: &[u8], body: &Command, posix: bool) -> String {
     let mut pr = Layout {
         posix,
         ..Layout::default()
     };
-    if !valid_function_name(name, posix) {
+    if !valid_function_name(name) {
         pr.raw("function ");
     }
     pr.raw(&String::from_utf8_lossy(name));
@@ -223,15 +222,7 @@ fn comsub_text(p: &Program) -> String {
 
 /// bash's `valid_function_name`: a name that `declare -f` prints without
 /// `function` before it.
-fn valid_function_name(name: &[u8], posix: bool) -> bool {
-    if posix {
-        if crate::parser::is_reserved(name) {
-            return false;
-        }
-        if !crate::parser::is_name(name) {
-            return false;
-        }
-    }
+fn valid_function_name(name: &[u8]) -> bool {
     // A word that would read as an assignment.
     if let Some(eq) = name.iter().position(|&b| b == b'=') {
         let mut lhs = &name[..eq];
@@ -552,7 +543,7 @@ impl Printer {
     fn command(&mut self, c: &Command) {
         match c {
             Command::Simple(s) => self.simple(s),
-            Command::FuncDef(name, body, _) => {
+            Command::FuncDef(name, body, ..) => {
                 self.raw(&String::from_utf8_lossy(name));
                 self.raw(" () ");
                 self.command(body);
@@ -1290,13 +1281,13 @@ impl<'a> Layout<'a> {
                     self.redirection_list(redirs);
                 }
             }
-            Command::FuncDef(name, body, _) => self.function_def(name, body),
+            Command::FuncDef(name, body, ..) => self.function_def(name, body),
         }
     }
 
     fn function_def(&mut self, name: &[u8], body: &'a Command) {
         let name = String::from_utf8_lossy(name);
-        if !self.pretty && (!self.posix || !valid_function_name(name.as_bytes(), true)) {
+        if !self.pretty && (!self.posix || !valid_function_name(name.as_bytes())) {
             self.raw("function ");
         }
         self.raw(&name);
@@ -1767,7 +1758,7 @@ mod tests {
         let prog = parse(
             "f() { echo hi; if true; then x; fi; case $x in a|b) y;; *) z;; esac; ( sub ); { g; } > o; }",
         );
-        let Command::FuncDef(name, body, _) = &prog[0].and_or.first.commands[0] else {
+        let Command::FuncDef(name, body, ..) = &prog[0].and_or.first.commands[0] else {
             panic!()
         };
         assert_eq!(
