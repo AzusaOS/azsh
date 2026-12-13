@@ -252,7 +252,7 @@ impl Shell {
                         f.unquoted(s);
                     }
                 }
-                WordPart::Quoted(s) => f.quoted(s),
+                WordPart::Quoted(s) | WordPart::Escaped(s) => f.quoted(s),
                 WordPart::Unparsed(_, msg, line) => {
                     let mut text = self.error_name().to_vec();
                     text.extend_from_slice(
@@ -280,6 +280,7 @@ impl Shell {
                             p,
                             WordPart::Param(_)
                                 | WordPart::CmdSub(_)
+                                | WordPart::Backquote(..)
                                 | WordPart::Arith(_)
                                 | WordPart::OldArith(_)
                         )
@@ -324,7 +325,7 @@ impl Shell {
                     let text = self.decl_assign_text(a)?;
                     f.quoted(&text);
                 }
-                WordPart::CmdSub(prog) => {
+                WordPart::CmdSub(prog) | WordPart::Backquote(prog, _) => {
                     let out = self.command_substitution(prog);
                     self.emit(f, &out, ctx, in_dq);
                 }
@@ -792,7 +793,10 @@ impl Shell {
             let piece = self.expand_string(&vec![part.clone()])?;
             if matches!(
                 part,
-                WordPart::Quoted(_) | WordPart::DQuote(_) | WordPart::Tilde(_)
+                WordPart::Quoted(_)
+                    | WordPart::Escaped(_)
+                    | WordPart::DQuote(_)
+                    | WordPart::Tilde(_)
             ) {
                 for c in piece {
                     if matches!(c, b'&' | b'\\') {
@@ -842,12 +846,7 @@ impl Shell {
         };
         let name = t.name.as_slice();
         // Named by the length as written (bash).
-        let mut len_text = String::new();
-        if let Some(w) = len_word {
-            crate::print::arith_part_into(&mut len_text, w);
-        }
-        let len_text = len_text.strip_prefix("((").unwrap_or(&len_text);
-        let len_text = len_text.strip_suffix("))").unwrap_or(len_text);
+        let len_text = len_word.map(crate::print::raw_word).unwrap_or_default();
         let neg_len = |sh: &Shell, _: i64| {
             sh.error(format!("{len_text}: substring expression < 0"));
             sh.discard(false)

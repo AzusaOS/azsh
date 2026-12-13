@@ -118,7 +118,7 @@ struct PendingHereDoc {
     delim: Vec<u8>,
     strip_tabs: bool,
     quoted: bool,
-    body: Rc<RefCell<Word>>,
+    body: Rc<RefCell<HereDocBody>>,
 }
 
 /// The syntax error of more than 16 here-documents on one line, which
@@ -448,6 +448,7 @@ impl<'a> Parser<'a> {
                 body.push(b'\n');
             }
         }
+        let text = body.clone();
         let word = if hd.quoted {
             vec![WordPart::Quoted(body)]
         } else {
@@ -460,7 +461,7 @@ impl<'a> Parser<'a> {
                 Err(e) => vec![WordPart::Unparsed(body.clone(), e.msg, self.line())],
             }
         };
-        *hd.body.borrow_mut() = word;
+        *hd.body.borrow_mut() = HereDocBody { word, text };
         Ok(())
     }
 
@@ -528,8 +529,13 @@ impl<'a> Parser<'a> {
                 }
                 false
             };
-            items.push(ListItem { and_or, background });
             self.skip_blanks();
+            let newline = !separated && self.peek() == Some(b'\n');
+            items.push(ListItem {
+                and_or,
+                background,
+                newline,
+            });
             match self.peek() {
                 None => break,
                 Some(b'\n') => {
@@ -569,6 +575,7 @@ impl<'a> Parser<'a> {
             let and_or = self.parse_and_or()?;
             self.skip_blanks();
             let mut background = false;
+            let mut newline = false;
             if self.starts_with(b"&") && !self.starts_with(b"&&") {
                 self.pos += 1;
                 background = true;
@@ -577,6 +584,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             } else if self.peek() == Some(b'\n') {
                 self.newline()?;
+                newline = true;
             } else if !(self.at_eof()
                 || self.peek() == Some(b')')
                 || self.starts_with(b";;")
@@ -585,7 +593,11 @@ impl<'a> Parser<'a> {
             {
                 return self.unexpected();
             }
-            items.push(ListItem { and_or, background });
+            items.push(ListItem {
+                and_or,
+                background,
+                newline,
+            });
         }
         if items.is_empty() {
             return self.unexpected();
@@ -629,7 +641,12 @@ impl<'a> Parser<'a> {
                 let w = self.peek_bare();
                 if w == b"-p" {
                     posix = true;
-                } else if w != b"--" {
+                } else if w == b"--" {
+                    // `time --` prints back as `time -p` (as bash does).
+                    posix = true;
+                    self.pos += 2;
+                    break;
+                } else {
                     break;
                 }
                 self.pos += w.len();
@@ -1738,7 +1755,7 @@ impl<'a> Parser<'a> {
             if self.pending.len() >= 16 {
                 return self.err(HEREDOC_MAX_MSG);
             }
-            let body = Rc::new(RefCell::new(Vec::new()));
+            let body = Rc::new(RefCell::new(HereDocBody::default()));
             self.pending.push(PendingHereDoc {
                 delim,
                 strip_tabs: tok == b"<<-",
@@ -1908,7 +1925,7 @@ impl<'a> Parser<'a> {
                         }
                         (_, Some(c)) => {
                             flush(&mut parts, &mut lit, text_quoted);
-                            parts.push(WordPart::Quoted(vec![c]));
+                            parts.push(WordPart::Escaped(vec![c]));
                             self.pos += 2;
                         }
                     }
@@ -1990,6 +2007,7 @@ impl<'a> Parser<'a> {
     /// (`in_dq`), `\"` stands for `"` too.
     fn parse_backquote(&mut self, in_dq: bool) -> R<WordPart> {
         let line = self.line();
+        let start = self.pos;
         let mut inner = Vec::new();
         loop {
             match self.peek() {
@@ -2043,7 +2061,8 @@ impl<'a> Parser<'a> {
             e.incomplete = false;
             e
         })?;
-        Ok(WordPart::CmdSub(prog))
+        let raw = self.src[start..self.pos - 1].to_vec();
+        Ok(WordPart::Backquote(prog, raw))
     }
 
     /// `$(...)` from its `(`.
@@ -2064,6 +2083,21 @@ impl<'a> Parser<'a> {
     }
 
     fn subst_list_inner(&mut self) -> R<Program> {
+        // Nothing but blanks, newlines and comments: no command at all.
+        // (Scanned by hand: reading a newline would also read the bodies
+        // of pending here-documents.)
+        let start = self.pos;
+        loop {
+            self.skip_blanks();
+            if self.peek() != Some(b'\n') {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.eat(b")") {
+            return Ok(Vec::new());
+        }
+        self.pos = start;
         let prog = self.parse_compound_list(&[])?;
         self.skip_linebreaks()?;
         if !self.eat(b")") {
@@ -2832,7 +2866,9 @@ fn split_word(word: Word, sep: u8) -> Vec<Word> {
 fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
     for p in word {
         match p {
-            WordPart::Lit(s) | WordPart::Quoted(s) => out.extend_from_slice(s),
+            WordPart::Lit(s) | WordPart::Quoted(s) | WordPart::Escaped(s) => {
+                out.extend_from_slice(s)
+            }
             WordPart::DQuote(inner) => flatten_literal(inner, out),
             WordPart::Tilde(u) => {
                 out.push(b'~');
@@ -2843,6 +2879,7 @@ fn flatten_literal(word: &Word, out: &mut Vec<u8>) {
                 out.extend_from_slice(&p.name);
             }
             WordPart::CmdSub(_)
+            | WordPart::Backquote(..)
             | WordPart::Arith(_)
             | WordPart::OldArith(_)
             | WordPart::ProcSub(..)
@@ -2878,7 +2915,7 @@ mod tests {
             s.words[4],
             vec![
                 WordPart::Lit(b"e".to_vec()),
-                WordPart::Quoted(b" ".to_vec()),
+                WordPart::Escaped(b" ".to_vec()),
                 WordPart::Lit(b"f".to_vec())
             ]
         );
@@ -2912,7 +2949,7 @@ mod tests {
         let s = simple(&p);
         assert_eq!(s.redirects.len(), 3);
         match &s.redirects[0].target {
-            RedirTarget::HereDoc(b, _) => assert_eq!(b.borrow().len(), 3),
+            RedirTarget::HereDoc(b, _) => assert_eq!(b.borrow().word.len(), 3),
             t => panic!("{t:?}"),
         }
         assert_eq!(s.redirects[2].fd, Some(2));

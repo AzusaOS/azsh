@@ -1049,16 +1049,16 @@ pub fn coproc(sh: &mut Shell, name: &[u8], body: &Command) -> Exec {
             // Not for the commands the shell runs.
             let _ = sys::set_cloexec(rd, true);
             let _ = sys::set_cloexec(wr, true);
-            let mut text = b"coproc ".to_vec();
-            text.extend_from_slice(name);
-            text.push(b' ');
-            text.extend_from_slice(crate::print::command(body).as_bytes());
+            let text = crate::print::compound(&crate::ast::Compound::Coproc {
+                name: name.to_vec(),
+                body: Box::new(body.clone()),
+            });
             let job = crate::jobs::Job::new(
                 pgid,
                 vec![crate::jobs::Proc {
                     pid,
                     state: crate::jobs::ProcState::Running,
-                    text: String::from_utf8_lossy(&text).into_owned(),
+                    text,
                 }],
                 true,
                 false,

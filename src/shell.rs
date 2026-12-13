@@ -1236,10 +1236,13 @@ impl Shell {
                 let Compound::Subshell(p) = &**c else {
                     unreachable!()
                 };
-                self.set_bash_command(&format!("( {} )", crate::print::program(p)));
+                // The text with its redirections: what an `ERR` trap of
+                // the parent shows when the subshell fails.
+                let text = crate::print::command(cmd);
+                self.set_bash_command(&text);
                 // Reports of the job are at the line it starts on.
                 self.set_lineno(program_line(p));
-                self.run_subshell(p, crate::print::command(cmd), redirs)
+                self.run_subshell(p, text, redirs)
             }
             Command::Compound(c, redirs) => {
                 let saved = match self.apply_redirects(redirs, true) {
@@ -1270,7 +1273,7 @@ impl Shell {
         match c {
             Compound::Brace(p) => self.run_program(p),
             Compound::Subshell(p) => {
-                let text = format!("( {} )", crate::print::program(p));
+                let text = crate::print::compound(c);
                 self.set_bash_command(&text);
                 self.run_subshell(p, text, &[])
             }

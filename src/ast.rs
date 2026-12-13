@@ -11,17 +11,23 @@ pub type Word = Vec<WordPart>;
 pub enum WordPart {
     /// Unquoted text: subject to globbing.
     Lit(Vec<u8>),
-    /// Quoted text (single quotes, a backslash, `$'...'`, or the plain text
-    /// of a double-quoted string): taken as is.
+    /// Quoted text (single quotes, `$'...'`, or the plain text of a
+    /// double-quoted string): taken as is.
     Quoted(Vec<u8>),
+    /// A byte quoted by a backslash (`\c`): taken as is, like
+    /// [`WordPart::Quoted`], but kept apart so that it prints as written.
+    Escaped(Vec<u8>),
     /// A double-quoted string: expansions in it are not split or globbed.
     DQuote(Vec<WordPart>),
     /// `~` or `~user` at the start of a word.
     Tilde(Vec<u8>),
     /// `$name`, `${name...}`.
     Param(Box<Param>),
-    /// `$(...)` or `` `...` ``.
+    /// `$(...)`.
     CmdSub(Program),
+    /// `` `...` ``: runs as [`WordPart::CmdSub`]; the text between the
+    /// backquotes is kept too, since it prints back unchanged.
+    Backquote(Program, Vec<u8>),
     /// `$((...))`: the expression, expanded before it is evaluated.
     Arith(Word),
     /// `$[...]`: the old form of [`WordPart::Arith`], kept to be printed
@@ -193,6 +199,9 @@ pub struct ListItem {
     pub and_or: AndOr,
     /// Ended with `&`.
     pub background: bool,
+    /// Ended by a newline (not by `;` or `&`): printing a command
+    /// substitution keeps those line breaks.
+    pub newline: bool,
 }
 
 /// `a && b || c`
@@ -421,5 +430,15 @@ pub enum RedirTarget {
     Word(Word),
     /// A here-document body, filled in when the parser reaches it, and
     /// what followed `<<` as written (`EOF`, `'EOF'`, `-X`), for printing.
-    HereDoc(Rc<RefCell<Word>>, Vec<u8>),
+    HereDoc(Rc<RefCell<HereDocBody>>, Vec<u8>),
+}
+
+/// The body of a here-document, filled in once the parser reads it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HereDocBody {
+    /// What the body expands: its parts, or one quoted text when the
+    /// delimiter was quoted.
+    pub word: Word,
+    /// The lines as read (tabs removed for `<<-`), for printing.
+    pub text: Vec<u8>,
 }
