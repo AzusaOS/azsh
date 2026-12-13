@@ -251,4 +251,28 @@ q4() { cat <<A &
 1
 A
 }
+s1() { cat <<A; b >x; c; d
+1
+A
+}
+s2() { cat <<A; b <<<x; c; d
+1
+A
+}
+s3() { cat <<A; b 2>&1; c; d
+1
+A
+}
+s4() { cat <<A; b $(x); c; d
+1
+A
+}
+s5() { cat <<A; { b; } >x; c; d
+1
+A
+}
+s6() { cat <<A >x; b; c
+1
+A
+}
 declare -f
