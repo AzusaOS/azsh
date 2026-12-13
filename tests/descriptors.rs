@@ -109,3 +109,30 @@ read -r text; echo "parent:$text""#);
         ("<first>\n<second>\nthird\nfourth\nparent:later\n", "", 0)
     );
 }
+
+#[test]
+fn wait_retains_completed_substitution_statuses_without_creating_jobs() {
+    let (out, err, status) = run(r#"cat <(exit 23); first=$!
+cat <(exit 37); second=$!
+jobs -p
+wait -p finished "$first"; echo "$? $((finished == first))"
+wait "$second"; echo "$?"
+wait "$first"; echo "$?"
+wait
+wait "$first" 2>/dev/null; echo "$?""#);
+    assert_eq!(
+        (out.as_str(), err.as_str(), status),
+        ("23 1\n37\n23\n127\n", "", 0)
+    );
+}
+
+#[test]
+fn wait_for_running_substitution_uses_the_requested_pid() {
+    let (out, err, status) = run(r#"(:) & other=$!
+: <(sleep 0.05; exit 31); pid=$!
+wait -n -p finished "$pid"; echo "$? $((finished == pid))"
+wait "$other"; echo "$?"
+: >(cat >/dev/null; exit 24)
+wait "$!""#);
+    assert_eq!((out.as_str(), err.as_str(), status), ("31 1\n0\n", "", 24));
+}

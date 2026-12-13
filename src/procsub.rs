@@ -73,6 +73,8 @@ impl Shell {
                         mine
                     }
                 };
+                self.forget_inherited_jobs();
+                self.jobs.substitutions.push(pid);
                 self.procsubs.push((fd, pid));
                 self.last_bg = Some(pid);
                 Ok(format!("/dev/fd/{fd}").into_bytes())
@@ -84,14 +86,11 @@ impl Shell {
     /// those that ended (others are reaped later).
     pub fn close_procsubs(&mut self, mark: usize) {
         let mark = mark.min(self.procsubs.len());
-        for (fd, _) in &mut self.procsubs[mark..] {
-            if *fd >= 0 {
-                sys::close(*fd);
-                *fd = -1;
-            }
+        // Descriptor lifetimes follow the nesting of list items. Child
+        // status lifetimes are independent: wait "$!" can run much later.
+        for (fd, _) in self.procsubs.drain(mark..) {
+            sys::close(fd);
         }
-        self.procsubs.retain(|&(fd, pid)| {
-            fd >= 0 || !matches!(sys::wait(pid as i32, true), Ok(Some(_)) | Err(_))
-        });
+        self.update_jobs();
     }
 }

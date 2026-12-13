@@ -527,6 +527,9 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             sh.jobs.jobs.iter().all(|j| j.state() != JobState::Running)
         });
         sh.forget_done();
+        if r.is_ok() && !stopped {
+            sh.jobs.saved.clear();
+        }
         return Ok(r.err().unwrap_or(0));
     }
 
@@ -555,8 +558,17 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             match sh.jobs.find_pid(pid) {
                 Some(id) => (id, Some(pid)),
                 None => {
+                    if sh.jobs.substitutions.contains(&pid)
+                        && let Err(n) =
+                            sh.wait_until(false, |sh| !sh.jobs.substitutions.contains(&pid))
+                    {
+                        return Ok(n);
+                    }
                     if let Some(&(_, st)) = sh.jobs.saved.iter().rev().find(|(p, _)| *p == pid) {
                         status = st;
+                        if let Some(v) = &pvar {
+                            sh.set_var(v, pid.to_string())?;
+                        }
                     } else {
                         sh.error(format!("wait: pid {pid} is not a child of this shell"));
                         status = 127;
@@ -651,6 +663,10 @@ fn wait_inherited(
 /// `wait -n`: the next job (of `args`, or any) to end.
 fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]>) -> Exec {
     let mut ids = Vec::new();
+    let mut substitutions = Vec::new();
+    if args.is_empty() {
+        substitutions.clone_from(&sh.jobs.substitutions);
+    }
     for arg in args {
         if arg.first() == Some(&b'%') {
             if let Some(id) = sh.find_job_strict("wait", arg) {
@@ -670,6 +686,12 @@ fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]
         match pid.and_then(|p| sh.jobs.find_pid(p)) {
             Some(id) => ids.push(id),
             None => {
+                if let Some(p) = pid
+                    && sh.jobs.substitutions.contains(&p)
+                {
+                    substitutions.push(p);
+                    continue;
+                }
                 // Already waited for: its status, at once.
                 if let Some(p) = pid
                     && !sh.jobs.waited.contains(&p)
@@ -687,17 +709,16 @@ fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]
             }
         }
     }
-    if !args.is_empty() && ids.is_empty() {
+    if !args.is_empty() && ids.is_empty() && substitutions.is_empty() {
         return Ok(127);
     }
-    let wanted =
-        |sh: &Shell, id: usize| ids.is_empty() || ids.contains(&id) && sh.jobs.get(id).is_some();
+    let wanted = |id: usize| args.is_empty() || ids.contains(&id);
     // A job that is done (or newly stopped), oldest first.
     let finished = |sh: &Shell| {
         sh.jobs
             .jobs
             .iter()
-            .filter(|j| wanted(sh, j.id))
+            .filter(|j| wanted(j.id))
             .find(|j| {
                 let st = j.state();
                 st == JobState::Done || untraced && matches!(st, JobState::Stopped(_)) && j.changed
@@ -708,12 +729,30 @@ fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]
         sh.jobs
             .jobs
             .iter()
-            .any(|j| wanted(sh, j.id) && j.state() == JobState::Running)
+            .any(|j| wanted(j.id) && j.state() == JobState::Running)
     };
-    if let Err(n) = sh.wait_until(false, |sh| finished(sh).is_some() || !waiting(sh)) {
+    let completed_substitution = |sh: &Shell| {
+        substitutions
+            .iter()
+            .copied()
+            .find(|p| !sh.jobs.substitutions.contains(p))
+    };
+    if let Err(n) = sh.wait_until(false, |sh| {
+        finished(sh).is_some()
+            || completed_substitution(sh).is_some()
+            || (substitutions.is_empty() && !waiting(sh))
+    }) {
         return Ok(n);
     }
     let Some(id) = finished(sh) else {
+        if let Some(pid) = completed_substitution(sh)
+            && let Some(&(_, st)) = sh.jobs.saved.iter().rev().find(|(p, _)| *p == pid)
+        {
+            if let Some(v) = pvar {
+                sh.set_var(v, pid.to_string())?;
+            }
+            return Ok(st);
+        }
         return Ok(127);
     };
     let job = sh.jobs.get(id).expect("job");

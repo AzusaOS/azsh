@@ -202,6 +202,9 @@ pub struct JobTable {
     /// Processes `wait` waited for while they ran: `wait -n` no longer
     /// finds them (`wait` still does), as in bash.
     pub waited: Vec<u32>,
+    /// Process substitutions have waitable PIDs but never occupy a job
+    /// number or appear in jobs output.
+    pub substitutions: Vec<u32>,
 }
 
 /// How many statuses of forgotten background processes are kept (bash's
@@ -881,6 +884,7 @@ impl Shell {
             .flat_map(|j| j.procs.iter())
             .filter(|p| !matches!(p.state, ProcState::Done(_)))
             .map(|p| p.pid)
+            .chain(self.jobs.substitutions.iter().copied())
             .collect();
         for pid in pids {
             loop {
@@ -913,6 +917,13 @@ impl Shell {
     /// Records what `wait4` said of `pid`. A job that stops becomes the
     /// current job, as in bash.
     pub fn record_status(&mut self, pid: u32, st: WaitStatus) -> bool {
+        if let Some(index) = self.jobs.substitutions.iter().position(|&p| p == pid) {
+            if !matches!(st, WaitStatus::Stopped(_) | WaitStatus::Continued) {
+                self.jobs.substitutions.swap_remove(index);
+                self.jobs.save_status(pid, st.code());
+            }
+            return true;
+        }
         let was_done = self
             .jobs
             .find_pid(pid)
