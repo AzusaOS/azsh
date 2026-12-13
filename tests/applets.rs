@@ -689,3 +689,24 @@ fn grep_perl() {
         "123\n42\n15\n99\n7\n2024\n01\n15\n10\n30\n00\n<a href=\"x.html\">\n</a>\n<b>\n</b>\nfoo\nfoo123\nfoobaz\n15.99\n7\n42\n99\n2024\n01\n15\n30\n00\nvalue\noo\n99\noo\noo\n00\ncatcat\ndogdog\nAA\naa\nfoo\nbar\nfoobar\nfoo\n12\n42\n15\n99\n20\n24\n01\n15\n10\n30\n00\nAAA\naaa\nfoo123 bar\nfoobar foobaz\nAAA aaa\n$15.99\n1\ngrep: missing closing parenthesis\ngrep: \\ at end of pattern\ngrep: quantifier does not follow a repeatable item\nrc=2\n",
     );
 }
+
+/// `cmp`, `comm`, `paste`, `tac`, `printenv`, `tty`, `nproc` (expected
+/// from GNU diffutils 3.12 and coreutils 9.11).
+#[test]
+fn small_text_tools() {
+    check(
+        "printf 'abc\\ndef\\n' > c1; printf 'abc\\ndXf\\n' > c2; printf 'abc\\n' > c3; printf 'abc' > c5; : > e; printf 'a\\200' > h1; printf 'a\\001' > h2; printf 'a\\nb\\n' > p1; printf '1\\n2\\n3\\n' > p2; printf 'a\\nb\\nc\\n' > s1; printf 'b\\nc\\nd\\n' > s2; printf 'b\\na\\n' > u1; echo hi > a; mkdir d",
+        "umask 022; (cmp c1 c2; cmp c1 c3; cmp c5 c1; cmp c1 c1; echo $?; cmp -s c1 c2; echo $?; cmp -l c1 c2; cmp -b c1 c2; cmp -lb h1 h2; cmp nonex c1; echo $?; cmp c1 - < c2; cmp -i 1:2 c1 c2; cmp -n 4 c1 c2; echo $?; cmp; cmp -l c1 c3; cmp e c1; cmp c1 c2 x; cmp --bytes=3K c1 c2; comm s1 s2; comm -12 s1 s2; comm -3 --output-delimiter=: s1 s2; comm u1 s1; echo $?; comm --check-order u1 s1; echo $?; comm --total s1 s2; paste p1 p2; paste -d, p1 p2; paste -s p1 p2; paste -sd: p2; paste - - < p2; paste -d '' p1 p2; printf '1\\n2\\n3' | tac; echo; printf 'a:b:c:' | tac -s :; echo; printf 'a:b:c' | tac -b -s :; echo; tac p2 p1; env -i A=1 B=2 printenv; printenv A; echo $?; tty; echo $?; tty -s; echo $?; OMP_NUM_THREADS=3 OMP_THREAD_LIMIT=2 nproc; nproc x) 2>&1",
+        "c1 c2 differ: char 6, line 2\ncmp: EOF on 'c3' after byte 4, line 1\ncmp: EOF on 'c5' after byte 3, in line 1\n0\n1\n6 145 130\nc1 c2 differ: byte 6, line 2 is 145 e 130 X\n2 200 M-^@   1 ^A\ncmp: nonex: No such file or directory\n2\nc1 - differ: char 6, line 2\nc1 c2 differ: char 1, line 1\n0\ncmp: missing operand after 'cmp'\ncmp: Try 'cmp --help' for more information.\ncmp: EOF on 'c3' after byte 4\ncmp: EOF on 'e' which is empty\ncmp: invalid --ignore-initial value 'x'\ncmp: Try 'cmp --help' for more information.\nc1 c2 differ: char 6, line 2\na\n\t\tb\n\t\tc\n\td\nb\nc\na\n:d\n\ta\n\t\tb\ncomm: file 1 is not in sorted order\na\n\tc\ncomm: input is not in sorted order\n1\n\ta\n\t\tb\ncomm: file 1 is not in sorted order\n1\na\n\t\tb\n\t\tc\n\td\n1\t1\t2\ttotal\na\t1\nb\t2\n\t3\na,1\nb,2\n,3\na\tb\n1\t2\t3\n1:2:3\n1\t2\n3\t\na1\nb2\n3\n32\n1\n\nc:b:a:\n:c:ba\n3\n2\n1\nb\na\nA=1\nB=2\n1\nnot a tty\n1\n1\n2\nnproc: extra operand 'x'\nTry 'nproc --help' for more information.\n",
+    );
+}
+
+/// `install` and `mkfifo` (expected from GNU coreutils 9.11).
+#[test]
+fn install_mkfifo() {
+    check(
+        "printf 'abc\\ndef\\n' > c1; printf 'abc\\ndXf\\n' > c2; printf 'abc\\n' > c3; printf 'abc' > c5; : > e; printf 'a\\200' > h1; printf 'a\\001' > h2; printf 'a\\nb\\n' > p1; printf '1\\n2\\n3\\n' > p2; printf 'a\\nb\\nc\\n' > s1; printf 'b\\nc\\nd\\n' > s2; printf 'b\\na\\n' > u1; echo hi > a; mkdir d",
+        "umask 022; (install; install a; install nonex x; install d x; install a b c; install -v a b; install -v -D a p/q/r; install -vd x/y z; install -m 644 a m1; install -m u+x a m2; install -m bad a m3; install -d -m 700 dd; install -t d a -v; install -T a d; install -C -v a b; install -g nosuchgroup a g1; mkfifo f; mkfifo f; mkfifo -m 600 f2; ls -l b m1 m2 f f2 | cut -c1-10; ls -ld dd x x/y p p/q | cut -c1-10) 2>&1",
+        "install: missing file operand\nTry 'install --help' for more information.\ninstall: missing destination file operand after 'a'\nTry 'install --help' for more information.\ninstall: cannot stat 'nonex': No such file or directory\ninstall: omitting directory 'd'\ninstall: target 'c': No such file or directory\n'a' -> 'b'\ninstall: creating directory 'p'\ninstall: creating directory 'p/q'\n'a' -> 'p/q/r'\ninstall: creating directory 'x'\ninstall: creating directory 'x/y'\ninstall: creating directory 'z'\ninstall: invalid mode 'bad'\n'a' -> 'd/a'\ninstall: cannot overwrite directory 'd' with non-directory 'a'\ninstall: invalid group 'nosuchgroup'\nmkfifo: cannot create fifo 'f': File exists\n-rwxr-xr-x\nprw-r--r--\nprw-------\n-rw-r--r--\n---x------\ndrwx------\ndrwxr-xr-x\ndrwxr-xr-x\ndrwxr-xr-x\ndrwxr-xr-x\n",
+    );
+}

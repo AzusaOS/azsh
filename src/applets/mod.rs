@@ -19,6 +19,7 @@ mod fs;
 mod grep;
 mod ls;
 mod lscolor;
+mod misc;
 mod od;
 mod sed;
 mod sysinfo;
@@ -37,6 +38,8 @@ const LIST: &[(&str, Applet)] = &[
     ("cat", text::cat),
     ("chmod", fs::chmod),
     ("clear", sysinfo::clear),
+    ("cmp", misc::cmp),
+    ("comm", misc::comm),
     ("cp", fs::cp),
     ("cut", textproc::cut),
     ("date", sysinfo::date),
@@ -50,14 +53,21 @@ const LIST: &[(&str, Applet)] = &[
     ("find", find::find),
     ("grep", grep::grep),
     ("head", text::head),
+    ("hostname", misc::hostname),
     ("id", sysinfo::id),
+    ("install", fs::install),
     ("kill", sysinfo::kill),
     ("ln", fs::ln),
+    ("logname", misc::logname),
     ("ls", ls::ls),
     ("mkdir", fs::mkdir),
+    ("mkfifo", misc::mkfifo),
     ("mktemp", fs::mktemp),
     ("mv", fs::mv),
+    ("nproc", misc::nproc),
     ("od", od::od),
+    ("paste", misc::paste),
+    ("printenv", misc::printenv),
     ("printf", sysinfo::printf),
     ("pwd", sysinfo::pwd),
     ("readlink", fs::readlink),
@@ -69,16 +79,20 @@ const LIST: &[(&str, Applet)] = &[
     ("sleep", text::sleep),
     ("sort", textproc::sort),
     ("stat", fs::stat),
+    ("sync", misc::sync),
+    ("tac", misc::tac),
     ("tail", textproc::tail),
     ("tee", textproc::tee),
     ("test", sysinfo::test),
     ("touch", fs::touch),
     ("tr", textproc::tr),
     ("true", sysinfo::true_),
+    ("tty", misc::tty),
     ("uname", sysinfo::uname),
     ("uniq", textproc::uniq),
     ("wc", text::wc),
     ("which", sysinfo::which),
+    ("whoami", misc::whoami),
     ("xargs", find::xargs),
     ("yes", textproc::yes),
 ];

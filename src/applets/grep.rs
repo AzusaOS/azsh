@@ -193,12 +193,18 @@ struct Out {
     buf: Vec<u8>,
     /// Some context group was printed (a `--` goes before the next).
     any_group: bool,
+    /// The output failed (a closed pipe): grep stops, and fails.
+    error: Option<sys::Error>,
 }
 
 impl Out {
     fn flush(&mut self) {
         if !self.buf.is_empty() {
-            let _ = sys::write_all(1, &self.buf);
+            if self.error.is_none()
+                && let Err(e) = sys::write_all(1, &self.buf)
+            {
+                self.error = Some(e);
+            }
             self.buf.clear();
         }
     }
@@ -460,6 +466,12 @@ fn search(
         after_left = o.after;
         if o.line_buffered || out.buf.len() > 1 << 16 {
             out.flush();
+            if out.error.is_some() {
+                return Ok(Found {
+                    selected,
+                    stop: true,
+                });
+            }
         }
     }
     if let Some(e) = lines.error {
@@ -1067,6 +1079,7 @@ pub fn grep(argv: &[Vec<u8>]) -> i32 {
         out: Out {
             buf: Vec::new(),
             any_group: false,
+            error: None,
         },
         show,
         any: false,
@@ -1080,6 +1093,10 @@ pub fn grep(argv: &[Vec<u8>]) -> i32 {
         }
     }
     run.out.flush();
+    if let Some(e) = run.out.error {
+        err("grep", format!("write error: {}", sys::strerror(e)));
+        return 2;
+    }
     if run.any && (o.quiet || !run.error) {
         0
     } else if run.error {

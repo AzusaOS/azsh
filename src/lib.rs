@@ -104,15 +104,15 @@ fn print(fd: i32, s: &str) {
 pub fn main(args: Vec<Vec<u8>>) -> i32 {
     let arg0 = args.first().cloned().unwrap_or_else(|| b"azsh".to_vec());
 
+    // Rust's runtime ignores SIGPIPE; a shell and what it runs want the
+    // default, so that `yes | head` ends.
+    sys::default_signal(sys::sig::SIGPIPE);
+
     // Called as `ls` through a link: be `ls`.
     let invoked = applets_base(&arg0);
     if let Some(applet) = applets::find(invoked) {
         return applet(&args);
     }
-
-    // Rust's runtime ignores SIGPIPE; a shell and what it runs want the
-    // default, so that `yes | head` ends.
-    sys::default_signal(sys::sig::SIGPIPE);
 
     let mut command: Option<Vec<u8>> = None;
     let mut use_c = false;

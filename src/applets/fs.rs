@@ -3065,6 +3065,265 @@ pub fn mktemp(argv: &[Vec<u8>]) -> i32 {
     1
 }
 
+// ---- install ----------------------------------------------------------------------
+
+/// A user or group (`group`) by name or number, from `/etc/passwd` or
+/// `/etc/group`.
+fn id_by_name(name: &[u8], group: bool) -> Option<u32> {
+    let file = if group { "/etc/group" } else { "/etc/passwd" };
+    let found = std::fs::read(file).ok().and_then(|d| {
+        d.split(|&b| b == b'\n').find_map(|l| {
+            let f: Vec<&[u8]> = l.split(|&b| b == b':').collect();
+            (f.len() > 2 && f[0] == name)
+                .then(|| super::number::<u32>(f[2]))
+                .flatten()
+        })
+    });
+    found.or_else(|| super::number::<u32>(name))
+}
+
+/// Creates `dir` and its missing parents, mode 0755 (`install -d`,
+/// `-D`); `verbose` reports each.
+fn install_dirs(dir: &[u8], verbose: bool) -> Result<(), (Vec<u8>, sys::Error)> {
+    let trimmed = trim_slashes(dir);
+    let mut cur = Vec::new();
+    for (i, comp) in trimmed.split(|&b| b == b'/').enumerate() {
+        if i > 0 {
+            cur.push(b'/');
+        }
+        cur.extend_from_slice(comp);
+        if comp.is_empty() || fs::metadata(&cur[..]).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        match fs::create_dir_with_mode(&cur[..], 0o755) {
+            Ok(()) => {
+                let _ = fs::set_permissions(&cur[..], fs::Permissions::from_mode(0o755));
+                if verbose {
+                    say(&format!("install: creating directory {}", qf(&cur)));
+                }
+            }
+            Err(e)
+                if e.raw_os_error() == EEXIST
+                    && fs::metadata(&cur[..]).is_ok_and(|m| m.is_dir()) => {}
+            Err(e) => return Err((cur, e)),
+        }
+    }
+    Ok(())
+}
+
+/// Whether files `a` and `b` have the same bytes.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let read =
+        |p: &[u8]| std::fs::read(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(p));
+    matches!((read(a), read(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// `install [-CDdpsv] [-m MODE] [-o OWNER] [-g GROUP] [-t DIR] [-T]
+/// SRC... DST`, or `install -d DIR...`
+pub fn install(argv: &[Vec<u8>]) -> i32 {
+    const LONG: &[LongOpt] = &[
+        ("backup", b'b', Optional),
+        ("compare", b'C', No),
+        ("directory", b'd', No),
+        ("group", b'g', Yes),
+        ("mode", b'm', Yes),
+        ("owner", b'o', Yes),
+        ("preserve-timestamps", b'p', No),
+        ("strip", b's', No),
+        ("strip-program", 0x80, Yes),
+        ("suffix", b'S', Yes),
+        ("target-directory", b't', Yes),
+        ("no-target-directory", b'T', No),
+        ("verbose", b'v', No),
+        ("preserve-context", 0x81, No),
+        ("context", b'Z', Optional),
+        ("help", b'h', No),
+        ("version", b'V', No),
+    ];
+    let Some((opts, ops)) = getopt("install", argv, "bcCdDg:m:o:psS:t:TvZ", LONG, false) else {
+        return 1;
+    };
+    if let Some(r) = help_or_version("install", &opts, "[OPTION]... SOURCE... DEST") {
+        return r;
+    }
+    let has = |c: u8| opts.iter().any(|o| o.0 == c);
+    let value = |c: u8| {
+        opts.iter()
+            .rev()
+            .find(|o| o.0 == c)
+            .and_then(|o| o.1.clone())
+    };
+    let (dirs, verbose, compare, parents) = (has(b'd'), has(b'v'), has(b'C'), has(b'D'));
+    let mut mode = 0o755;
+    if let Some(spec) = value(b'm') {
+        match apply_mode(&spec, 0, dirs) {
+            Some(m) => mode = m,
+            None => {
+                err("install", format!("invalid mode {}", qf(&spec)));
+                return 1;
+            }
+        }
+    }
+    let owner = match value(b'o') {
+        Some(o) => match id_by_name(&o, false) {
+            Some(id) => Some(id),
+            None => {
+                err("install", format!("invalid user {}", qf(&o)));
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let group = match value(b'g') {
+        Some(g) => match id_by_name(&g, true) {
+            Some(id) => Some(id),
+            None => {
+                err("install", format!("invalid group {}", qf(&g)));
+                return 1;
+            }
+        },
+        None => None,
+    };
+    // Mode and owner of what was installed.
+    let finish = |p: &[u8]| -> bool {
+        if (owner.is_some() || group.is_some())
+            && let Err(e) = fs::unix::chown(p, owner, group)
+        {
+            err(
+                "install",
+                format!("cannot change ownership of {}: {}", qf(p), sys::strerror(e)),
+            );
+            return false;
+        }
+        if let Err(e) = fs::set_permissions(p, fs::Permissions::from_mode(mode)) {
+            err(
+                "install",
+                format!(
+                    "cannot change permissions of {}: {}",
+                    qf(p),
+                    sys::strerror(e)
+                ),
+            );
+            return false;
+        }
+        true
+    };
+    if dirs {
+        if ops.is_empty() {
+            return usage("install", "missing file operand");
+        }
+        let mut status = 0;
+        for d in &ops {
+            match install_dirs(d, verbose) {
+                Ok(()) => {
+                    if !finish(d) {
+                        status = 1;
+                    }
+                }
+                Err((p, e)) => {
+                    err(
+                        "install",
+                        format!("cannot create directory {}: {}", qf(&p), sys::strerror(e)),
+                    );
+                    status = 1;
+                }
+            }
+        }
+        return status;
+    }
+    let target = value(b't');
+    if parents {
+        // -D: the leading directories of the destination.
+        let dir = match (&target, ops.last()) {
+            (Some(t), _) => Some(t.clone()),
+            (None, Some(d)) if ops.len() >= 2 => {
+                let t = trim_slashes(d);
+                t.iter()
+                    .rposition(|&b| b == b'/')
+                    .map(|i| t[..i.max(1)].to_vec())
+            }
+            _ => None,
+        };
+        if let Some(dir) = dir
+            && let Err((p, e)) = install_dirs(&dir, verbose)
+        {
+            err(
+                "install",
+                format!("cannot create directory {}: {}", qf(&p), sys::strerror(e)),
+            );
+            return 1;
+        }
+    }
+    let Some(list) = pairs("install", &ops, target.as_deref(), has(b'T'), true) else {
+        return 1;
+    };
+    let mut status = 0;
+    for (src, dst) in list {
+        let m = match fs::metadata(&src[..]) {
+            Ok(m) => m,
+            Err(e) => {
+                err(
+                    "install",
+                    format!("cannot stat {}: {}", qf(&src), sys::strerror(e)),
+                );
+                status = 1;
+                continue;
+            }
+        };
+        if m.is_dir() {
+            err("install", format!("omitting directory {}", qf(&src)));
+            status = 1;
+            continue;
+        }
+        if fs::metadata(&dst[..]).is_ok_and(|d| d.is_dir()) {
+            err(
+                "install",
+                format!(
+                    "cannot overwrite directory {} with non-directory {}",
+                    qf(&dst),
+                    qf(&src)
+                ),
+            );
+            status = 1;
+            continue;
+        }
+        if compare
+            && fs::metadata(&dst[..]).is_ok_and(|d| d.raw_mode() & 0o7777 == mode)
+            && same_bytes(&src, &dst)
+        {
+            continue;
+        }
+        // A new file: what was there goes first (busy executables).
+        let _ = fs::remove_file(&dst[..]);
+        if !copy_bytes("install", &src, &dst, 0o600, false) {
+            status = 1;
+            continue;
+        }
+        if has(b's') {
+            let strip = value(0x80).unwrap_or_else(|| b"strip".to_vec());
+            let env = super::environ();
+            if super::spawn("install", &[strip, dst.clone()], &env) != 0 {
+                err("install", "strip process terminated abnormally");
+                status = 1;
+                continue;
+            }
+        }
+        if has(b'p') {
+            let t = fs::FileTimes::new()
+                .accessed(m.accessed())
+                .modified(m.modified());
+            let _ = fs::set_times(&dst[..], t);
+        }
+        if verbose {
+            say(&format!("{} -> {}", qf(&src), qf(&dst)));
+        }
+        if !finish(&dst) {
+            status = 1;
+        }
+    }
+    status
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
