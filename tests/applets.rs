@@ -644,3 +644,26 @@ fn du_df_expr_od_gnu() {
         "0000000 062550 066154 005157 000400 073777 071157 062154\n0000016\n0000000   h   e   l   l   o  \\n  \\0 001 377   w   o   r   l   d\n0000016\n 68 65 6c 6c 6f 0a 00 01 ff 77 6f 72 6c 64\n0000000 68 65 6c 6c 6f 0a 00 01 ff 77 6f 72 6c 64        >hello....world<\n0000016\n0000000   h   e   l   l   o  nl nul soh del   w   o   r   l   d\n0000016\n0000000  25960  27756   2671    256  30719  29295  25708\n0000016\n000000 1819043176   16779887 1919907839      25708\n00000e\n0000000 150 145 154 154\n0000004\n0000003   l   o  \\n  \\0 001 377   w   o   r   l   d\n0000016\n0000000 000000 000000 000000 000000 000000 000000 000000 000000\n*\n0000100\n0000000 01000a6f6c6c6568 0000646c726f77ff\n0000016\n0000000   h   e   l   l   o  \\n  \\0 001 377   w   o   r   l   d\n         68  65  6c  6c  6f  0a  00  01  ff  77  6f  72  6c  64\n0000016\nod: invalid character 'q' in type string 'q'\nrc=1\n",
     );
 }
+
+/// `ls --color`: GNU's defaults (with a color `TERM` or `COLORTERM`),
+/// `LS_COLORS` (suffixes, escapes, `lc`/`rc`/`ec`/`no`, `ln=target`,
+/// `or`/`mi`, errors), the layouts and the clear to end of line
+/// (expected from GNU ls 9.11).
+#[test]
+fn ls_color() {
+    check(
+        "umask 022; mkdir d sticky ow; chmod 1777 sticky; chmod 777 ow; touch plain exe a.tar a.TAR suid \"sp ace\"; chmod +x exe; chmod u+s suid; ln -s plain lnk; ln -s nowhere dangling; touch -h -d @1000000000 * d",
+        "(export TERM=xterm; ls --color=always; ls --color -F; ls --color=always -C -w 30; ls --color=always -x -w 30; ls --color=always -m -w 20; ls --color=always -1 -w 3 -d sticky; ls --color=auto exe; ls --color=never exe; LS_COLORS=\"*.tar=01;31:*.TAR=01;32:ex=00:no=01:or=31:rs=1:lc=<:rc=>\" ls --color=always -1; LS_COLORS=\"ec=E:di=\\e[^[\\x41\\101\" ls --color=always -d d plain; LS_COLORS=\"ln=target:ex=32\" ls --color=always lnk dangling exe; LS_COLORS=\"or=31:mi=35\" ls --color=always -go lnk dangling exe; ls --color=always -go -w 40 lnk; LS_COLORS=\"xx=1\" ls --color=always -d d; LS_COLORS=\"di=1:bogus\" ls --color=always -d d; TERM=dumb ls --color=always -d d; TERM=vt220 ls --color=always -d d; TERM= COLORTERM=1 ls --color=always -d d) 2>&1",
+        "a.TAR\na.tar\n\x1b[0m\x1b[01;34md\x1b[0m\n\x1b[01;36mdangling\x1b[0m\n\x1b[01;32mexe\x1b[0m\n\x1b[01;36mlnk\x1b[0m\n\x1b[34;42mow\x1b[0m\nplain\nsp ace\n\x1b[30;42msticky\x1b[0m\n\x1b[37;41msuid\x1b[0m\na.TAR\na.tar\n\x1b[0m\x1b[01;34md\x1b[0m/\n\x1b[01;36mdangling\x1b[0m@\n\x1b[01;32mexe\x1b[0m*\n\x1b[01;36mlnk\x1b[0m@\n\x1b[34;42mow\x1b[0m/\nplain\nsp ace\n\x1b[30;42msticky\x1b[0m/\n\x1b[37;41msuid\x1b[0m\na.TAR     \x1b[0m\x1b[01;32mexe\x1b[0m    sp ace\na.tar     \x1b[01;36mlnk\x1b[0m    \x1b[30;42msticky\x1b[0m\n\x1b[01;34md\x1b[0m         \x1b[34;42mow\x1b[0m     \x1b[37;41msuid\x1b[0m\n\x1b[01;36mdangling\x1b[0m  plain\na.TAR     a.tar  \x1b[0m\x1b[01;34md\x1b[0m\n\x1b[01;36mdangling\x1b[0m  \x1b[01;32mexe\x1b[0m    \x1b[01;36mlnk\x1b[0m\n\x1b[34;42mow\x1b[0m        plain  sp ace\n\x1b[30;42msticky\x1b[0m    \x1b[37;41msuid\x1b[0m\na.TAR, a.tar, \x1b[0m\x1b[01;34md\x1b[0m,\n\x1b[01;36mdangling\x1b[0m, \x1b[01;32mexe\x1b[0m, \x1b[01;36mlnk\x1b[0m,\n\x1b[34;42mow\x1b[0m, plain, sp ace,\n\x1b[30;42msticky\x1b[0m, \x1b[37;41msuid\x1b[0m\n\x1b[0m\x1b[30;42msticky\x1b[0m\x1b[K\nexe\nexe\n<1><01><><01;32>a.TAR<1>\n<01><><01;31>a.tar<1>\n<01><><01;34>d<1>\n<01><><31>dangling<1>\n<01>exe<1>\n<01><><01;36>lnk<1>\n<01><><34;42>ow<1>\n<01>plain<1>\n<01>sp ace<1>\n<01><><30;42>sticky<1>\n<01><><37;41>suid<1>\n<>E\x1b[\x1b[\x1bAAmdE\nplain\ndangling\n\x1b[0m\x1b[32mexe\x1b[0m\nlnk\nlrwxrwxrwx 1 7 Sep  9  2001 \x1b[0m\x1b[31mdangling\x1b[0m -> \x1b[35mnowhere\x1b[0m\n-rwxr-xr-x 1 0 Sep  9  2001 \x1b[01;32mexe\x1b[0m\nlrwxrwxrwx 1 5 Sep  9  2001 \x1b[01;36mlnk\x1b[0m -> plain\nlrwxrwxrwx 1 5 Sep  9  2001 \x1b[0m\x1b[01;36mlnk\x1b[0m -> plain\nls: unrecognized prefix: 'xx'\nls: unparsable value for LS_COLORS environment variable\nd\nls: unparsable value for LS_COLORS environment variable\nd\nd\n\x1b[0m\x1b[01;34md\x1b[0m\n\x1b[0m\x1b[01;34md\x1b[0m\n",
+    );
+}
+
+/// `ls -t`: equal times sort by name, as GNU (`-r` reverses both).
+#[test]
+fn ls_time_ties() {
+    check(
+        "touch -d @1000000000 b a c B; touch -d @1000000000.5 z",
+        "ls -t; ls -tr",
+        "z\nB\na\nb\nc\nc\nb\na\nB\nz\n",
+    );
+}

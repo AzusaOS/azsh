@@ -18,6 +18,7 @@ mod find;
 mod fs;
 mod grep;
 mod ls;
+mod lscolor;
 mod od;
 mod sed;
 mod sysinfo;
