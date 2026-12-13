@@ -184,3 +184,63 @@ fn sed_follows_relative_links_only_when_requested() {
     assert_eq!(fs::read(d.path("top")).unwrap(), b"other\n");
     assert_eq!(fs::read(d.path("dir/f")).unwrap(), b"new\n");
 }
+
+#[test]
+fn cp_remove_destination_detaches_links_and_respects_no_clobber() {
+    let d = Scratch::new();
+    fs::write(d.path("src"), b"new").unwrap();
+    fs::write(d.path("out"), b"old").unwrap();
+    fs::hard_link(d.path("out"), d.path("sibling")).unwrap();
+    d.run(&["cp", "-n", "--remove-destination", "src", "out"], 0);
+    assert_eq!(fs::read(d.path("out")).unwrap(), b"old");
+    d.run(&["cp", "--remove-destination", "src", "out"], 0);
+    assert_eq!(fs::read(d.path("out")).unwrap(), b"new");
+    assert_eq!(fs::read(d.path("sibling")).unwrap(), b"old");
+    symlink("sibling", d.path("link")).unwrap();
+    d.run(&["cp", "--remove-destination", "src", "link"], 0);
+    assert!(!d.path("link").is_symlink());
+    assert_eq!(fs::read(d.path("sibling")).unwrap(), b"old");
+    d.run(&["cp", "--remove-destination", "src", "./src"], 1);
+    assert_eq!(fs::read(d.path("src")).unwrap(), b"new");
+    symlink("missing", d.path("dangling")).unwrap();
+    d.run(&["cp", "-f", "src", "dangling"], 1);
+    assert!(!d.path("missing").exists());
+}
+
+#[test]
+fn cp_preserves_requested_hard_links_across_directories_and_operands() {
+    let d = Scratch::new();
+    fs::create_dir_all(d.path("src/sub")).unwrap();
+    fs::write(d.path("src/a"), b"contents").unwrap();
+    fs::hard_link(d.path("src/a"), d.path("src/sub/b")).unwrap();
+    let ino = |name| d.path(name).metadata().unwrap().ino();
+    d.run(&["cp", "-a", "src", "archive"], 0);
+    assert_eq!(ino("archive/a"), ino("archive/sub/b"));
+    assert_ne!(ino("src/a"), ino("archive/a"));
+    d.run(&["cp", "-a", "--no-preserve=links", "src", "copies"], 0);
+    assert_ne!(ino("copies/a"), ino("copies/sub/b"));
+    fs::create_dir(d.path("flat")).unwrap();
+    d.run(&["cp", "--preserve=links", "src/a", "src/sub/b", "flat"], 0);
+    assert_eq!(ino("flat/a"), ino("flat/b"));
+}
+
+#[test]
+fn cp_one_file_system_retains_mount_point_without_its_children() {
+    let d = Scratch::new();
+    let Some(other) = d.other_device() else {
+        return;
+    };
+    fs::write(other.path("outside"), b"other device").unwrap();
+    fs::create_dir(d.path("src")).unwrap();
+    fs::write(d.path("src/inside"), b"same device").unwrap();
+    symlink(&other.0, d.path("src/mount")).unwrap();
+    d.run(&["cp", "-RLx", "src", "local"], 0);
+    assert!(d.path("local/mount").is_dir());
+    assert!(!d.path("local/mount/outside").exists());
+    assert_eq!(fs::read(d.path("local/inside")).unwrap(), b"same device");
+    d.run(&["cp", "-RL", "src", "all"], 0);
+    assert_eq!(
+        fs::read(d.path("all/mount/outside")).unwrap(),
+        b"other device"
+    );
+}

@@ -752,7 +752,13 @@ struct CpOpts {
     name: &'static str,
     /// The directory being created inside its own source (device, inode,
     /// source and destination as given), not to be copied into itself.
-    guard: std::cell::RefCell<Option<Guard>>,
+    guard: Option<Guard>,
+    ancestors: Vec<(u64, u64)>,
+    one_file_system: bool,
+    remove_destination: bool,
+    preserve_links: bool,
+    /// Destination of the first copy of each source inode.
+    links: std::collections::HashMap<(u64, u64), Vec<u8>>,
 }
 
 /// Whether `inner` is `outer` or below it (both made absolute).
@@ -871,7 +877,8 @@ fn preserve(o: &CpOpts, dst: &[u8], m: &fs::Metadata, link: bool) {
 }
 
 /// Copies `src` to `dst`. False on failure.
-fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
+fn copy_one(o: &mut CpOpts, src: &[u8], dst: &[u8]) -> bool {
+    let top = o.ancestors.is_empty();
     let name = o.name;
     let follow = o.deref == b'L' || (top && o.deref == b'H');
     let sm = if follow {
@@ -908,6 +915,7 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
             Some(*m)
         }
     });
+    let id = (sm.device(), sm.inode());
     if sm.is_dir() {
         if !o.recursive {
             err(
@@ -916,8 +924,22 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
             );
             return false;
         }
+        if dm_follow.as_ref().is_some_and(|m| same_inode(&sm, m)) {
+            err(
+                name,
+                format!("{} and {} are the same file", qf(src), qf(dst)),
+            );
+            return false;
+        }
+        if o.ancestors.contains(&id) {
+            err(
+                name,
+                format!("cannot copy cyclic symbolic link {}", qf(src)),
+            );
+            return false;
+        }
         let looping = top && inside(src, dst);
-        if let Some((dev, ino, s0, d0)) = &*o.guard.borrow()
+        if let Some((dev, ino, s0, d0)) = &o.guard
             && (sm.device(), sm.inode()) == (*dev, *ino)
         {
             err(
@@ -955,47 +977,52 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
             }
         };
         if looping && let Ok(m) = fs::metadata(dst) {
-            *o.guard.borrow_mut() = Some((m.device(), m.inode(), src.to_vec(), dst.to_vec()));
+            o.guard = Some((m.device(), m.inode(), src.to_vec(), dst.to_vec()));
         }
         if o.verbose {
             say(&format!("{} -> {}", qf(src), qf(dst)));
         }
-        let mut names = Vec::new();
-        match fs::Dir::open(src) {
-            Ok(mut d) => {
-                loop {
-                    let e = match d.next() {
-                        Ok(Some(e)) => e,
-                        Ok(None) => break,
-                        Err(e) => {
-                            err(
-                                name,
-                                format!("reading directory {}: {}", qf(src), sys::strerror(e)),
-                            );
-                            return false;
-                        }
-                    };
-                    if e.name() != b"." && e.name() != b".." {
-                        names.push((e.inode(), e.name().to_vec()));
-                    }
-                }
-                // GNU reads directories in inode order.
-                names.sort();
-            }
-            Err(e) => {
-                err(
-                    name,
-                    format!("cannot access {}: {}", qf(src), sys::strerror(e)),
-                );
-                return false;
-            }
-        }
         let mut ok = true;
-        for (_, n) in names {
-            ok &= copy_one(o, &join(src, &n), &join(dst, &n), false);
+        // -x still creates the mount point, without copying its contents.
+        if !o.one_file_system || o.ancestors.last().is_none_or(|p| p.0 == sm.device()) {
+            let mut names = Vec::new();
+            match fs::Dir::open(src) {
+                Ok(mut d) => {
+                    loop {
+                        let e = match d.next() {
+                            Ok(Some(e)) => e,
+                            Ok(None) => break,
+                            Err(e) => {
+                                err(
+                                    name,
+                                    format!("reading directory {}: {}", qf(src), sys::strerror(e)),
+                                );
+                                return false;
+                            }
+                        };
+                        if e.name() != b"." && e.name() != b".." {
+                            names.push((e.inode(), e.name().to_vec()));
+                        }
+                    }
+                    // GNU reads directories in inode order.
+                    names.sort();
+                }
+                Err(e) => {
+                    err(
+                        name,
+                        format!("cannot access {}: {}", qf(src), sys::strerror(e)),
+                    );
+                    return false;
+                }
+            }
+            o.ancestors.push(id);
+            for (_, n) in names {
+                ok &= copy_one(o, &join(src, &n), &join(dst, &n));
+            }
+            o.ancestors.pop();
         }
         if top {
-            *o.guard.borrow_mut() = None;
+            o.guard = None;
         }
         if o.mode || o.times || o.owner {
             preserve(o, dst, &sm, false);
@@ -1009,8 +1036,8 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
         if o.hard && same_inode(&sm, d) {
             return true;
         }
-        if same_entry(src, dst)
-            || dm_follow.as_ref().is_some_and(|m| same_inode(&sm, m))
+        if removes_source(src, dst, &sm, d)
+            || (!o.remove_destination && dm_follow.as_ref().is_some_and(|m| same_inode(&sm, m)))
             || (sm.is_symlink() && fs::metadata(src).is_ok_and(|m| same_inode(&m, d)))
         {
             err(
@@ -1039,7 +1066,43 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
             return true;
         }
     }
-    let replace = |what: &str, r: Result<(), sys::Error>| -> bool {
+    let fifo = sm.raw_mode() & 0o170000 == 0o010000 && o.recursive;
+    let remember =
+        o.preserve_links && !o.hard && !o.soft && (sm.links() > 1 || follow || name == "mv");
+    let previous = o.links.get(&id);
+    if let Some(first) = previous
+        && same_entry(first, dst)
+    {
+        return true;
+    }
+    if let Some(d) = &dm {
+        let unlink = o.remove_destination
+            || previous.is_some()
+            || if o.soft || o.hard {
+                o.force || o.clobber == Clobber::Ask
+            } else {
+                sm.is_symlink() || fifo || (o.preserve_links && d.links() > 1)
+            };
+        if unlink {
+            if let Err(e) = fs::remove_file(dst) {
+                err(
+                    name,
+                    format!("cannot remove {}: {}", qf(dst), sys::strerror(e)),
+                );
+                return false;
+            }
+            if o.verbose {
+                say(&format!("removed {}", qf(dst)));
+            }
+        } else if d.is_symlink() && dm_follow.is_none() && !o.hard && !o.soft {
+            err(
+                name,
+                format!("not writing through dangling symlink {}", qf(dst)),
+            );
+            return false;
+        }
+    }
+    let create = |what: &str, r: Result<(), sys::Error>| -> bool {
         match r {
             Ok(()) => true,
             Err(e) => {
@@ -1051,10 +1114,9 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
             }
         }
     };
-    let ok = if o.hard || o.soft {
-        if dm.is_some() && o.force {
-            let _ = fs::remove_file(dst);
-        }
+    let ok = if let Some(first) = previous {
+        create("hard link", fs::hard_link(&first[..], dst))
+    } else if o.hard || o.soft {
         let r = if o.soft {
             fs::symlink(src, dst)
         } else {
@@ -1066,14 +1128,19 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
                 let what = if o.soft { "symbolic link" } else { "hard link" };
                 err(
                     name,
-                    format!("cannot create {what} {}: {}", qf(dst), sys::strerror(e)),
+                    format!(
+                        "cannot create {what} {} to {}: {}",
+                        qf(dst),
+                        qf(src),
+                        sys::strerror(e)
+                    ),
                 );
                 false
             }
         }
     } else if sm.is_symlink() {
-        let t = match fs::read_link_vec(src) {
-            Ok(t) => t,
+        match fs::read_link_vec(src) {
+            Ok(t) => create("symbolic link", fs::symlink(&t[..], dst)),
             Err(e) => {
                 err(
                     name,
@@ -1083,27 +1150,19 @@ fn copy_one(o: &CpOpts, src: &[u8], dst: &[u8], top: bool) -> bool {
                         sys::strerror(e)
                     ),
                 );
-                return false;
+                false
             }
-        };
-        if dm.is_some() {
-            let _ = fs::remove_file(dst);
         }
-        let ok = replace("symbolic link", fs::symlink(&t[..], dst));
-        if ok {
-            preserve(o, dst, &sm, true);
-        }
-        ok
-    } else if sm.raw_mode() & 0o170000 == 0o010000 && o.recursive {
-        if dm.is_some() {
-            let _ = fs::remove_file(dst);
-        }
-        replace("fifo", fs::unix::mkfifo(dst, sm.raw_mode() & 0o777))
+    } else if fifo {
+        create("fifo", fs::unix::mkfifo(dst, sm.raw_mode() & 0o777))
     } else {
         copy_bytes(name, src, dst, sm.raw_mode(), o.force)
     };
-    if ok && !sm.is_symlink() && !o.hard && !o.soft {
-        preserve(o, dst, &sm, false);
+    if ok && !o.hard && !o.soft && previous.is_none() {
+        preserve(o, dst, &sm, sm.is_symlink());
+        if remember {
+            o.links.insert(id, dst.to_vec());
+        }
     }
     if ok && o.verbose {
         say(&format!("{} -> {}", qf(src), qf(dst)));
@@ -1130,7 +1189,7 @@ pub fn cp(argv: &[Vec<u8>]) -> i32 {
         ("update", b'u', Optional),
         ("verbose", b'v', No),
         ("one-file-system", b'x', No),
-        ("remove-destination", b'f', No),
+        ("remove-destination", b'3', No),
         ("help", b'h', No),
         ("version", b'V', No),
     ];
@@ -1153,7 +1212,12 @@ pub fn cp(argv: &[Vec<u8>]) -> i32 {
         hard: false,
         soft: false,
         name: "cp",
-        guard: std::cell::RefCell::new(None),
+        guard: None,
+        ancestors: Vec::new(),
+        one_file_system: false,
+        remove_destination: false,
+        preserve_links: false,
+        links: std::collections::HashMap::new(),
     };
     let mut target = None;
     let mut no_target = false;
@@ -1162,12 +1226,19 @@ pub fn cp(argv: &[Vec<u8>]) -> i32 {
         match c {
             b'a' => {
                 o.recursive = true;
+                o.preserve_links = true;
                 o.deref = b'P';
                 o.mode = true;
                 o.times = true;
                 o.owner = is_root;
             }
-            b'd' | b'P' => o.deref = b'P',
+            b'd' => {
+                o.preserve_links = true;
+                o.deref = b'P';
+            }
+            b'P' => o.deref = b'P',
+            b'x' => o.one_file_system = true,
+            b'3' => o.remove_destination = true,
             b'L' | b'H' => o.deref = *c,
             b'f' => o.force = true,
             b'i' => o.clobber = Clobber::Ask,
@@ -1189,7 +1260,9 @@ pub fn cp(argv: &[Vec<u8>]) -> i32 {
                         b"mode" => o.mode = on,
                         b"timestamps" => o.times = on,
                         b"ownership" => o.owner = on && is_root,
+                        b"links" => o.preserve_links = on,
                         b"all" => {
+                            o.preserve_links = on;
                             o.mode = on;
                             o.times = on;
                             o.owner = on && is_root;
@@ -1214,7 +1287,7 @@ pub fn cp(argv: &[Vec<u8>]) -> i32 {
     };
     let mut status = 0;
     for (s, d) in list {
-        if !copy_one(&o, &s, &d, true) {
+        if !copy_one(&mut o, &s, &d) {
             status = 1;
         }
     }
@@ -1281,6 +1354,26 @@ pub fn mv(argv: &[Vec<u8>]) -> i32 {
         return 1;
     };
     let mut status = 0;
+    let mut o = CpOpts {
+        recursive: true,
+        deref: b'P',
+        mode: true,
+        times: true,
+        owner: oscall::process::linux::effective_user_id() == 0,
+        clobber: Clobber::Yes,
+        force: true,
+        verbose: false,
+        update: false,
+        hard: false,
+        soft: false,
+        name: "mv",
+        guard: None,
+        ancestors: Vec::new(),
+        one_file_system: false,
+        remove_destination: false,
+        preserve_links: true,
+        links: std::collections::HashMap::new(),
+    };
     for (s, d) in list {
         let sm = match fs::symlink_metadata(&s[..]) {
             Ok(m) => m,
@@ -1347,21 +1440,6 @@ pub fn mv(argv: &[Vec<u8>]) -> i32 {
         match fs::rename(&s[..], &d[..]) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == EXDEV => {
-                let o = CpOpts {
-                    recursive: true,
-                    deref: b'P',
-                    mode: true,
-                    times: true,
-                    owner: oscall::process::linux::effective_user_id() == 0,
-                    clobber: Clobber::Yes,
-                    force: true,
-                    verbose: false,
-                    update: false,
-                    hard: false,
-                    soft: false,
-                    name: "mv",
-                    guard: std::cell::RefCell::new(None),
-                };
                 // Match rename's replacement semantics. A nonempty target
                 // directory must stop the move, and a file may have other
                 // links whose contents must survive the replacement.
@@ -1385,7 +1463,7 @@ pub fn mv(argv: &[Vec<u8>]) -> i32 {
                     status = 1;
                     continue;
                 }
-                if !copy_one(&o, &s, &d, true) {
+                if !copy_one(&mut o, &s, &d) {
                     status = 1;
                     continue;
                 }

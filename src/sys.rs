@@ -629,6 +629,7 @@ pub fn strerror(e: Error) -> String {
         errno::EMFILE => "Too many open files",
         errno::ENOTTY => "Inappropriate ioctl for device",
         errno::ETXTBSY => "Text file busy",
+        errno::EFBIG => "File too large",
         errno::ENOSPC => "No space left on device",
         errno::EROFS => "Read-only file system",
         errno::EPIPE => "Broken pipe",
