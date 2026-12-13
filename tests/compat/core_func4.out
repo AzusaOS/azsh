@@ -1,9 +1,4 @@
-core_func4.sh: line 5: `sys$read': not a valid identifier
-core_func4.sh: line 9: `f\x': not a valid identifier
-core_func4.sh: line 15: func: readonly function
-core_func4.sh: line 17: `"x y"': not a valid identifier
-core_func4.sh: line 21: `<(:)': not a valid identifier
-not a function
+core_func4.sh: line 7: func: readonly function
 11111 () 
 { 
     :

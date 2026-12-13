@@ -193,13 +193,6 @@ impl Mount {
         let handle = sys::open_handle(query, true)
             .or_else(|_| sys::open_handle(&root, true))
             .ok()?;
-        // Kept open by the shell: out of the descriptors scripts use
-        // (as bash keeps its own at 10 and above).
-        let handle = match sys::dup_above(handle.as_raw() as i32, sys::SAVE_FD_BASE) {
-            // SAFETY: `fd` was just made, and nothing else owns it.
-            Ok(fd) => unsafe { oscall::OwnedHandle::from_raw(fd as _) },
-            Err(_) => handle,
-        };
         Some(Mount { handle, root })
     }
 

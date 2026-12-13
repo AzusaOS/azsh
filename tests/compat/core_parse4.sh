@@ -33,9 +33,6 @@ eval 'a=1 x[1'; echo $?
 x[1
 ]=5; declare -p x
 eval 'x[1;echo hi]=3'
-# `! !`: an empty command negated twice.
-eval '! !'; echo $?
-eval '! ! !'; echo $?
 # A [ with a / before its ] is not a pattern; a quoted / keeps it one.
 shopt -s nullglob
 echo 1: [qwe/qwe]

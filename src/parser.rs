@@ -337,15 +337,6 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    /// Where a word must follow: as bash, an input that ends without a
-    /// newline ends with one there.
-    fn unexpected_word<T>(&self) -> R<T> {
-        if self.at_eof() && !self.src.ends_with(b"\n") {
-            return self.err("syntax error near unexpected token `newline'");
-        }
-        self.unexpected()
-    }
-
     /// After `name(`: the `)` is missing (bash names the end of the input
     /// `newline` there).
     fn unexpected_in_funcdef<T>(&self) -> R<T> {
@@ -721,24 +712,6 @@ impl<'a> Parser<'a> {
             negate = !negate;
             self.skip_blanks();
         }
-        // `!` alone negates an empty command, as in bash.
-        if negate
-            && match self.peek() {
-                None | Some(b'\n') => true,
-                Some(b';') => !self.starts_with(b";;") && !self.starts_with(b";&"),
-                Some(b'&') => !self.starts_with(b"&&") && !self.starts_with(b"&>"),
-                _ => false,
-            }
-        {
-            let empty = SimpleCommand {
-                line: self.line(),
-                ..SimpleCommand::default()
-            };
-            return Ok(Pipeline {
-                negate,
-                commands: vec![Command::Simple(empty)],
-            });
-        }
         // In POSIX mode, `time -x` is the command `time`.
         let dash_next = || {
             let rest = &self.src[self.pos + 4..];
@@ -800,9 +773,6 @@ impl<'a> Parser<'a> {
                 }
             }
             self.skip_linebreaks()?;
-            if self.peek_reserved() == Some(b"!") {
-                return self.unexpected();
-            }
             commands.push(self.parse_command()?);
         }
         Ok(Pipeline { negate, commands })
@@ -918,15 +888,7 @@ impl<'a> Parser<'a> {
                 Err(e) if !e.incomplete => {
                     self.pos = start;
                     self.pending.truncate(pending);
-                    // Its own error if the input ends inside.
-                    self.open.push(("(", line));
-                    let r = self
-                        .parse_subshell()
-                        .map_err(|e2| if e2.incomplete { e2 } else { e });
-                    if r.is_ok() {
-                        self.open.pop();
-                    }
-                    return r;
+                    return self.parse_subshell().map_err(|_| e);
                 }
                 Err(e) => return Err(e),
             }
@@ -989,13 +951,16 @@ impl<'a> Parser<'a> {
             Some(b"function") => {
                 self.pos += 8;
                 self.skip_blanks();
-                // Any word, kept as written: one with quotes is an
-                // error when the definition runs, as in bash.
-                let start = self.pos;
-                if self.parse_word(Mode::Normal)?.is_empty() {
-                    return self.unexpected_word();
+                let rest = &self.src[self.pos..];
+                let len = rest
+                    .iter()
+                    .position(|&b| is_meta(b) || matches!(b, b'"' | b'\'' | b'`'))
+                    .unwrap_or(rest.len());
+                if len == 0 || matches!(rest.get(len), Some(b'"' | b'\'' | b'`')) {
+                    return self.unexpected();
                 }
-                let name = self.src[start..self.pos].to_vec();
+                let name = rest[..len].to_vec();
+                self.pos += len;
                 self.skip_blanks();
                 if self.eat(b"(") {
                     self.skip_blanks();
@@ -1013,12 +978,9 @@ impl<'a> Parser<'a> {
     fn parse_function_body(&mut self, name: Vec<u8>) -> R<Command> {
         let line = self.line();
         self.skip_linebreaks()?;
-        let save = self.pos;
         let mut body = self.parse_command()?;
         let Command::Compound(_, redirs) = &mut body else {
-            // bash: the word where a compound command should be.
-            self.pos = save;
-            return self.unexpected();
+            return self.err("syntax error: function body must be a compound command");
         };
         // As bash, their errors are on the line the definition starts on.
         for r in redirs {
@@ -1219,7 +1181,7 @@ impl<'a> Parser<'a> {
         let line = self.line();
         let word = self.parse_word(Mode::Normal)?;
         if word.is_empty() {
-            return self.unexpected_word();
+            return self.unexpected();
         }
         self.expect_reserved("in")?;
         let mut arms = Vec::new();
@@ -1237,7 +1199,7 @@ impl<'a> Parser<'a> {
                 self.skip_blanks();
                 let p = self.parse_word(Mode::Normal)?;
                 if p.is_empty() {
-                    return self.unexpected_word();
+                    return self.unexpected();
                 }
                 patterns.push(p);
                 self.skip_blanks();
@@ -1247,7 +1209,7 @@ impl<'a> Parser<'a> {
                 if self.eat(b")") {
                     break;
                 }
-                return self.unexpected_word();
+                return self.unexpected();
             }
             self.skip_linebreaks()?;
             let body = if self.starts_with(b";;")
@@ -1581,9 +1543,6 @@ impl<'a> Parser<'a> {
             line: self.line(),
             ..SimpleCommand::default()
         };
-        // Where the first word is, as written: `name()` makes it a
-        // function's name.
-        let mut first_word = 0..0;
         loop {
             self.skip_blanks();
             if let Some(r) = self.try_redirect()? {
@@ -1598,10 +1557,9 @@ impl<'a> Parser<'a> {
                         && cmd.words.len() == 1
                         && cmd.assigns.is_empty()
                         && cmd.redirects.is_empty()
+                        && let [WordPart::Lit(name)] = cmd.words[0].as_slice()
                     {
-                        // As bash: a name with quotes or `$` is an error
-                        // when the definition runs.
-                        let name = self.src[first_word.clone()].to_vec();
+                        let name = name.clone();
                         self.pos += 1;
                         self.skip_blanks();
                         if !self.eat(b")") {
@@ -1640,13 +1598,9 @@ impl<'a> Parser<'a> {
             if cmd.words.is_empty() || self.after_blank_alias() {
                 self.check_alias()?;
             }
-            let start = self.pos;
             let w = self.parse_word(Mode::Normal)?;
             if w.is_empty() {
                 break;
-            }
-            if cmd.words.is_empty() {
-                first_word = start..self.pos;
             }
             cmd.words.push(w);
         }
@@ -1923,7 +1877,7 @@ impl<'a> Parser<'a> {
         let word = self.parse_word(Mode::Normal)?;
         if word.is_empty() {
             self.pos = self.pos.max(start);
-            return self.unexpected_word();
+            return self.unexpected();
         }
         let target = if op == RedirOp::HereDoc {
             let quoted = word.iter().any(|p| !matches!(p, WordPart::Lit(_)));
@@ -2025,7 +1979,7 @@ impl<'a> Parser<'a> {
                 }
                 if mode == Mode::Cond && group_depth > 0 {
                     // An open `(` of a pattern or regular expression.
-                    return self.eof_err_at("matching `)'", start_line);
+                    return self.eof_err("matching `)'");
                 }
                 let what = match mode {
                     Mode::DQuote => "matching `\"'",
@@ -2319,13 +2273,6 @@ impl<'a> Parser<'a> {
     }
 
     fn subst_list_inner(&mut self) -> R<Program> {
-        // `$( )`: no command.
-        let save = self.pos;
-        self.skip_linebreaks()?;
-        if self.eat(b")") {
-            return Ok(Vec::new());
-        }
-        self.pos = save;
         let r = self.parse_compound_list(&[]).and_then(|prog| {
             self.skip_linebreaks()?;
             if !self.eat(b")") {
@@ -2341,13 +2288,6 @@ impl<'a> Parser<'a> {
             {
                 e.msg = "unexpected EOF while looking for matching `)'".into();
             }
-            // As bash, a token other than the `)` looked for.
-            if e.msg.starts_with("syntax error near unexpected token")
-                && !e.msg.ends_with("`)'")
-                && !e.msg.contains("while looking for")
-            {
-                e.msg.push_str(" while looking for matching `)'");
-            }
             e
         })
     }
@@ -2360,27 +2300,15 @@ impl<'a> Parser<'a> {
         match b {
             b'(' if self.peek_at(1) == Some(b'(') => {
                 let (start, pending) = (self.pos, self.pending.len());
-                let line = self.line();
                 self.pos += 2;
                 match self.parse_word(Mode::Arith) {
                     Ok(expr) => Ok(Some(WordPart::Arith(expr))),
                     // `$((cmd) )` is not arithmetic: bash reads it as a
-                    // command substitution of a subshell. When the input
-                    // ends inside, the error is that of the `$((`.
+                    // command substitution of a subshell.
                     Err(e) if !e.incomplete => {
                         self.pos = start;
                         self.pending.truncate(pending);
-                        self.parse_dollar_paren().map_err(|e2| {
-                            if e2.incomplete {
-                                ParseError {
-                                    msg: "unexpected EOF while looking for matching `)'".into(),
-                                    incomplete: true,
-                                    line,
-                                }
-                            } else {
-                                e
-                            }
-                        })
+                        self.parse_dollar_paren().map_err(|_| e)
                     }
                     Err(e) => Err(e),
                 }
@@ -2580,19 +2508,9 @@ impl<'a> Parser<'a> {
                     Subscript::Star
                 }
                 _ => {
-                    // No `]`: as bash, the text up to `}` is a bad
-                    // substitution when expanded.
-                    let bad = || ParseError {
-                        msg: "bad substitution".into(),
-                        incomplete: false,
-                        line: 0,
-                    };
-                    let w = match self.parse_word(Mode::Index) {
-                        Err(e) if e.incomplete => return Err(bad()),
-                        w => w?,
-                    };
+                    let w = self.parse_word(Mode::Index)?;
                     if !self.eat(b"]") {
-                        return Err(bad());
+                        return self.eof_err("matching `]'");
                     }
                     Subscript::Expr(w)
                 }
