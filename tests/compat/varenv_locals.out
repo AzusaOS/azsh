@@ -71,15 +71,4 @@ varenv_locals.sh: line 38: unset: r: cannot unset: readonly variable
 on
 set +o ignoreeof
 unset
-declare -a BASH_ARGC=([0]="0")
-declare -a BASH_ARGV=()
-declare -a BASH_ARGC=([0]="0")
-declare -a BASH_ARGV=()
-declare -a BASH_ARGC=([0]="0")
-declare -a BASH_ARGV=()
- | 0
- | 0
-
- | 0
- | 0
 [exit 0]

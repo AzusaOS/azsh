@@ -75,10 +75,6 @@ pub struct Specials {
     /// `let` is evaluating: its subscripts were expanded with its
     /// arguments (with `assoc_expand_once`, not again).
     pub in_let: bool,
-    /// The positional parameters `BASH_ARGV` and `BASH_ARGC` hold outside
-    /// `extdebug`: taken when one of them is first read outside of a
-    /// function (bash's `init_bash_argv`).
-    pub argv_frozen: std::cell::RefCell<Option<Vec<Vec<u8>>>>,
     /// The shell's own name (its `argv[0]`): an interactive shell's
     /// messages start with it.
     pub shell_name: Vec<u8>,
@@ -149,7 +145,6 @@ impl Default for Specials {
             expanded_under: None,
             xtrace_fd: None,
             in_let: false,
-            argv_frozen: std::cell::RefCell::new(None),
             shell_name: b"azsh".to_vec(),
             interactive_shell: false,
             input_name: None,
@@ -207,8 +202,6 @@ const DYNAMIC: &[&[u8]] = &[
     b"FUNCNAME",
     b"BASH_SOURCE",
     b"BASH_LINENO",
-    b"BASH_ARGC",
-    b"BASH_ARGV",
     b"PIPESTATUS",
     b"DIRSTACK",
     b"BASH_COMMAND",
@@ -832,23 +825,6 @@ impl Shell {
                 s(on.join(":"))
             }
             b"BASH_ARGV0" => Some(Value::Str(self.arg0.clone())),
-            // What `extdebug` keeps there, else the shell's arguments.
-            b"BASH_ARGC" | b"BASH_ARGV"
-                if self.vars.var(name).is_some_and(|v| v.value.is_some()) =>
-            {
-                self.vars.var(name).and_then(|v| v.value.clone())
-            }
-            b"BASH_ARGC" | b"BASH_ARGV" => {
-                let mut frozen = sp.argv_frozen.borrow_mut();
-                if frozen.is_none() && self.func_depth == 0 {
-                    *frozen = Some(self.positional.clone());
-                }
-                match (&*frozen, name) {
-                    (None, _) => list(Vec::new()),
-                    (Some(a), b"BASH_ARGC") => list(vec![a.len().to_string().into_bytes()]),
-                    (Some(a), _) => list(a.iter().rev().cloned().collect()),
-                }
-            }
             b"FUNCNAME" | b"BASH_SOURCE" | b"BASH_LINENO" => {
                 // As bash, `FUNCNAME` exists only while a function runs.
                 if name == b"FUNCNAME" && sp.frames.iter().all(|f| f.sourced) {

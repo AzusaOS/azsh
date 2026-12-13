@@ -234,15 +234,7 @@ fn listed_as(sh: &Shell, name: &[u8], v: &Var) -> Listed {
         b"SHELLOPTS" | b"BASHOPTS" | b"PIPESTATUS" => Listed::Value,
         // Real arrays in bash, empty in `-c`.
         b"BASH_SOURCE" | b"BASH_LINENO" if sh.with_value(name, |v| v.is_some()) => Listed::Value,
-        // Shown once read (or set by `extdebug`).
-        b"BASH_ARGC" | b"BASH_ARGV"
-            if v.value.is_some() || sh.specials.argv_frozen.borrow().is_some() =>
-        {
-            Listed::Value
-        }
-        b"DIRSTACK" | b"GROUPS" | b"BASH_SOURCE" | b"BASH_LINENO" | b"BASH_ARGC" | b"BASH_ARGV" => {
-            Listed::EmptyArray
-        }
+        b"DIRSTACK" | b"GROUPS" | b"BASH_SOURCE" | b"BASH_LINENO" => Listed::EmptyArray,
         _ => Listed::NoValue,
     }
 }
@@ -514,24 +506,7 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
         }
         for (k, v) in sorted_vars(sh) {
             if listing {
-                // The computed arrays are arrays for `declare -a`.
-                let arrayish = v.dynamic
-                    && matches!(
-                        &k[..],
-                        b"BASH_ARGC"
-                            | b"BASH_ARGV"
-                            | b"BASH_LINENO"
-                            | b"BASH_SOURCE"
-                            | b"DIRSTACK"
-                            | b"FUNCNAME"
-                            | b"GROUPS"
-                            | b"PIPESTATUS"
-                    );
-                let shown = Var {
-                    value: Some(Value::Indexed(Default::default())),
-                    ..v.clone()
-                };
-                if !attrs.filter(if arrayish { &shown } else { &v }) {
+                if !attrs.filter(&v) {
                     continue;
                 }
                 match listed_as(sh, &k, &v) {
