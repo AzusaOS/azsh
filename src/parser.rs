@@ -104,6 +104,8 @@ enum Mode {
     HereDoc,
     /// Inside `$((...))` or `((...))`: ends at the `))` that closes it.
     Arith,
+    /// A substring offset or length, already delimited by the caller.
+    ArithPart,
     /// A `[[ ]]` operand: as `Normal`, but `(`, `)`, `<` and `>` end it
     /// only as whole tokens, which the caller sees first.
     Cond,
@@ -992,17 +994,12 @@ impl<'a> Parser<'a> {
     /// The `name [in words];` of `for` and `select`.
     fn parse_for_head(&mut self) -> R<(Vec<u8>, Option<Vec<Word>>)> {
         self.skip_blanks();
-        let var = self.peek_bare().to_vec();
-        if !is_name(&var) {
-            if var.is_empty() {
-                return self.unexpected();
-            }
-            return self.err(format!(
-                "`{}': not a valid identifier",
-                String::from_utf8_lossy(&var)
-            ));
+        // The name is checked when the loop runs, without expanding it.
+        let start = self.pos;
+        if self.parse_word(Mode::Normal)?.is_empty() {
+            return self.unexpected();
         }
-        self.pos += var.len();
+        let var = self.src[start..self.pos].to_vec();
         self.skip_linebreaks()?;
         let mut words = None;
         if self.eat_reserved(b"in") {
@@ -1924,7 +1921,7 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                             lit.push(b'\\');
                         }
-                        (Mode::DQuote | Mode::HereDoc | Mode::Arith, Some(c))
+                        (Mode::DQuote | Mode::HereDoc | Mode::Arith | Mode::ArithPart, Some(c))
                             if (!matches!(c, b'$' | b'`' | b'"' | b'\\' | b'\n')
                                 || (mode == Mode::HereDoc && c == b'"'))
                                 && !(mode == Mode::DQuote && self.dq_unescape) =>
@@ -1965,6 +1962,7 @@ impl<'a> Parser<'a> {
                         | Mode::BraceSlash
                         | Mode::Cond
                         | Mode::Arith
+                        | Mode::ArithPart
                         | Mode::Index
                 ) =>
                 {
@@ -2497,7 +2495,7 @@ impl<'a> Parser<'a> {
         }
         let text = &self.src[start..self.pos];
         let mut p = Parser::new(text).with_extglob(self.extglob);
-        p.parse_word(Mode::HereDoc)
+        p.parse_word(Mode::ArithPart)
     }
 
     fn parse_ansi_c(&mut self) -> R<WordPart> {
@@ -2698,7 +2696,7 @@ pub(crate) fn is_tilde_user(user: &[u8]) -> bool {
     is_name(user) || digits.iter().all(u8::is_ascii_digit)
 }
 
-/// Tilde expansion after the `:`s of an assignment value
+/// Tilde expansion at the start of an assignment value and after `:`
 /// (`PATH=~/bin:~x/bin`): splits the unquoted text into `Tilde` parts.
 pub(crate) fn colon_tildes(word: Word) -> Word {
     let n = word.len();
@@ -2712,16 +2710,17 @@ pub(crate) fn colon_tildes(word: Word) -> Word {
         let mut lit = Vec::new();
         let mut i = 0;
         while i < text.len() {
-            if text[i] == b':' && text.get(i + 1) == Some(&b'~') {
-                let start = i + 2;
+            if text[i] == b'~' && ((pi == 0 && i == 0) || (i > 0 && text[i - 1] == b':')) {
+                let start = i + 1;
                 let end = text[start..]
                     .iter()
                     .position(|&b| b == b'/' || b == b':')
                     .map_or(text.len(), |e| start + e);
                 let user = &text[start..end];
                 if (end < text.len() || last) && is_tilde_user(user) {
-                    lit.push(b':');
-                    out.push(WordPart::Lit(std::mem::take(&mut lit)));
+                    if !lit.is_empty() {
+                        out.push(WordPart::Lit(std::mem::take(&mut lit)));
+                    }
                     out.push(WordPart::Tilde(user.to_vec()));
                     i = end;
                     continue;
