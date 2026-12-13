@@ -130,6 +130,8 @@ pub struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
     pending: Vec<PendingHereDoc>,
+    /// Parse extended glob groups as part of ordinary words.
+    extglob: bool,
     /// Reading the right side of `[[ =~ ]]`: `(`, `)` and `|` are text.
     regex: bool,
     /// The last line number computed, and where: lines are counted from
@@ -178,6 +180,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             pending: Vec::new(),
+            extglob: false,
             regex: false,
             line_cache: Cell::new((0, 1)),
             aliases: None,
@@ -196,6 +199,12 @@ impl<'a> Parser<'a> {
     /// whole input.
     pub fn starting_at_line(self, line: usize) -> Self {
         self.line_cache.set((0, line.max(1)));
+        self
+    }
+
+    /// Enables or disables parsing extended glob groups outside `[[ ... ]]`.
+    pub fn with_extglob(mut self, enabled: bool) -> Self {
+        self.extglob = enabled;
         self
     }
 
@@ -454,7 +463,7 @@ impl<'a> Parser<'a> {
         } else {
             // As bash, a body that does not parse is an error when it is
             // expanded.
-            let mut p = Parser::new(&body);
+            let mut p = Parser::new(&body).with_extglob(self.extglob);
             p.heredoc = true;
             match p.parse_word(Mode::HereDoc) {
                 Ok(w) => w,
@@ -1854,7 +1863,8 @@ impl<'a> Parser<'a> {
                 let opens = b == b'('
                     && (group_depth > 0
                         || regex
-                        || matches!(lit.last(), Some(b'?' | b'*' | b'+' | b'@' | b'!')));
+                        || ((self.extglob || mode == Mode::Cond)
+                            && matches!(lit.last(), Some(b'?' | b'*' | b'+' | b'@' | b'!'))));
                 let inside = group_depth > 0 && is_meta(b);
                 if opens {
                     group_depth += 1;
@@ -2037,7 +2047,7 @@ impl<'a> Parser<'a> {
                 let mut r = Reader::new(&inner).starting_at_line(line);
                 let mut out = Vec::new();
                 loop {
-                    match r.next_command(Some(map)) {
+                    match r.next_command_with_extglob(Some(map), self.extglob) {
                         Ok(Some(mut c)) => out.append(&mut c),
                         Ok(None) => break Ok(out),
                         Err(e) => break Err(e),
@@ -2046,7 +2056,9 @@ impl<'a> Parser<'a> {
             }
             // Lines are counted as in the text around it (`$LINENO`).
             None => {
-                let mut p = Parser::new(&inner).starting_at_line(line);
+                let mut p = Parser::new(&inner)
+                    .with_extglob(self.extglob)
+                    .starting_at_line(line);
                 let mut out = Vec::new();
                 loop {
                     match p.next_command() {
@@ -2168,7 +2180,7 @@ impl<'a> Parser<'a> {
                 let mut inner = rest[..end].to_vec();
                 inner.extend_from_slice(b"))");
                 self.pos += end + 1;
-                let mut p = Parser::new(&inner);
+                let mut p = Parser::new(&inner).with_extglob(self.extglob);
                 let expr = p.parse_word(Mode::Arith)?;
                 Ok(Some(WordPart::OldArith(expr)))
             }
@@ -2262,7 +2274,9 @@ impl<'a> Parser<'a> {
             {
                 let mut src = name;
                 src.extend_from_slice(&self.src[self.pos..]);
-                let mut sub = Parser::new(&src).starting_at_line(self.line());
+                let mut sub = Parser::new(&src)
+                    .with_extglob(self.extglob)
+                    .starting_at_line(self.line());
                 (sub.in_dq_param, sub.heredoc) = (true, self.heredoc);
                 let consumed = src.len() - (self.src.len() - self.pos);
                 let r = sub.parse_braced_param();
@@ -2462,7 +2476,7 @@ impl<'a> Parser<'a> {
                 b'$' if matches!(self.peek_at(1), Some(b'{' | b'(')) => {
                     // A nested expansion: skip it whole.
                     self.pos += 1;
-                    let mut p = Parser::new(self.src);
+                    let mut p = Parser::new(self.src).with_extglob(self.extglob);
                     p.pos = self.pos;
                     p.parse_dollar(Mode::HereDoc)?;
                     self.pos = p.pos;
@@ -2471,7 +2485,7 @@ impl<'a> Parser<'a> {
                 b'`' => {
                     // `${x:`echo }`}`: skip the substitution whole.
                     self.pos += 1;
-                    let mut p = Parser::new(self.src);
+                    let mut p = Parser::new(self.src).with_extglob(self.extglob);
                     p.pos = self.pos;
                     p.parse_backquote(false)?;
                     self.pos = p.pos;
@@ -2483,7 +2497,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let text = &self.src[start..self.pos];
-        let mut p = Parser::new(text);
+        let mut p = Parser::new(text).with_extglob(self.extglob);
         p.parse_word(Mode::HereDoc)
     }
 
@@ -2777,8 +2791,17 @@ impl Reader {
 
     /// Parses the next complete command. `None` at the end of the input.
     pub fn next_command(&mut self, aliases: Option<&Aliases>) -> R<Option<Program>> {
+        self.next_command_with_extglob(aliases, false)
+    }
+
+    /// Parses one complete command using the current `shopt -s extglob` state.
+    pub fn next_command_with_extglob(
+        &mut self,
+        aliases: Option<&Aliases>,
+        extglob: bool,
+    ) -> R<Option<Program>> {
         loop {
-            let mut p = Parser::new(&self.buf);
+            let mut p = Parser::new(&self.buf).with_extglob(extglob);
             p.line_cache.set(self.line_at);
             p.pos = self.pos;
             if let Some(map) = aliases.filter(|m| !m.is_empty()) {

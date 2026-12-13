@@ -60,6 +60,8 @@ struct Printer {
     subst: bool,
     /// Function definitions met inside get the `function` keyword.
     keyword: bool,
+    /// Whether command substitutions should omit nested function keywords.
+    posix: bool,
     /// Here-documents whose bodies are not written yet.
     pending: Vec<HereDoc>,
     /// Bodies were just written: the next list separator loses its `;`.
@@ -67,14 +69,15 @@ struct Printer {
 }
 
 impl Printer {
-    fn new(layout: Layout) -> Printer {
+    fn new(layout: Layout, posix: bool) -> Printer {
         Printer {
             out: Vec::new(),
             layout,
             depth: 0,
             export: false,
             subst: false,
-            keyword: !posix(),
+            keyword: !posix,
+            posix,
             pending: Vec::new(),
             skip: false,
         }
@@ -849,7 +852,7 @@ impl Printer {
 
     /// `$(...)`, `<(...)`, `>(...)`: the commands laid out afresh.
     fn substitution(&mut self, open: &str, p: &Program) {
-        let mut sub = Printer::new(Layout::Plain);
+        let mut sub = Printer::new(Layout::Plain, self.posix);
         sub.subst = true;
         sub.list(p);
         if !sub.pending.is_empty() {
@@ -1055,7 +1058,7 @@ fn into_string(v: Vec<u8>) -> String {
 /// Prints with `f` in plain layout, as `jobs` and `$BASH_COMMAND` show
 /// commands (here-document bodies at the end).
 fn plain(f: impl FnOnce(&mut Printer)) -> String {
-    let mut p = Printer::new(Layout::Plain);
+    let mut p = Printer::new(Layout::Plain, posix());
     f(&mut p);
     p.finish()
 }
@@ -1167,8 +1170,7 @@ pub fn function(name: &[u8], body: &Command) -> String {
 /// A function as `declare -f` prints it, with a final newline; `posix`:
 /// in POSIX mode (no `function` keyword on nested definitions).
 pub fn function_in(name: &[u8], body: &Command, posix: bool) -> String {
-    let mut p = Printer::new(Layout::Func);
-    p.keyword = !posix;
+    let mut p = Printer::new(Layout::Func, posix);
     p.funcdef(name, body, false);
     p.out.push(b'\n');
     into_string(p.out)
@@ -1176,7 +1178,12 @@ pub fn function_in(name: &[u8], body: &Command, posix: bool) -> String {
 
 /// A function's value as it is exported (`BASH_FUNC_name%%`).
 pub fn function_export(body: &Command) -> String {
-    let mut p = Printer::new(Layout::Func);
+    function_export_in(body, posix())
+}
+
+/// Exports a function using the calling shell's POSIX mode.
+pub fn function_export_in(body: &Command, posix: bool) -> String {
+    let mut p = Printer::new(Layout::Func, posix);
     p.export = true;
     p.put("() ");
     p.function_body(body);
@@ -1185,7 +1192,12 @@ pub fn function_export(body: &Command) -> String {
 
 /// A top-level command as `--pretty-print` prints it.
 pub fn pretty(p: &Program) -> String {
-    let mut pr = Printer::new(Layout::Plain);
+    pretty_in(p, posix())
+}
+
+/// Pretty-prints a command using the calling shell's POSIX mode.
+pub fn pretty_in(p: &Program, posix: bool) -> String {
+    let mut pr = Printer::new(Layout::Plain, posix);
     // A function defined at top level shows no keyword (unless inside a
     // command substitution, which sets its own).
     pr.keyword = false;
