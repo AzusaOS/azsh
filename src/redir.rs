@@ -252,7 +252,7 @@ impl Shell {
                         s
                     }
                     RedirTarget::HereDoc(body, _) => {
-                        let body = body.borrow().word.clone();
+                        let body = body.borrow().clone();
                         self.expand_string(&body)?
                     }
                 };

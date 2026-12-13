@@ -1150,7 +1150,7 @@ fn type_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     Kind::Function => {
                         let mut t = format!("{n} is a function\n");
                         if let Some(b) = sh.funcs.get(name.as_slice()).cloned() {
-                            t.push_str(&crate::print::function_in(name, &b, sh.opts.posix));
+                            t.push_str(&crate::print::function(name, &b));
                         }
                         t
                     }

@@ -232,7 +232,7 @@ impl Shell {
                         f.unquoted(s);
                     }
                 }
-                WordPart::Quoted(s) | WordPart::Escaped(s) => f.quoted(s),
+                WordPart::Quoted(s) => f.quoted(s),
                 WordPart::Unparsed(_, msg, line) => {
                     let mut text = self.error_name().to_vec();
                     text.extend_from_slice(
@@ -304,7 +304,7 @@ impl Shell {
                     let text = self.decl_assign_text(a)?;
                     f.quoted(&text);
                 }
-                WordPart::CmdSub(prog) | WordPart::Backquote(prog, _) => {
+                WordPart::CmdSub(prog) => {
                     let out = self.command_substitution(prog);
                     self.emit(f, &out, ctx, in_dq);
                 }
@@ -773,7 +773,6 @@ impl Shell {
             if matches!(
                 part,
                 WordPart::Quoted(_)
-                    | WordPart::Escaped(_)
                     | WordPart::DQuote(_)
                     | WordPart::Tilde(_)
             ) {

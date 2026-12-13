@@ -322,7 +322,7 @@ mod tests {
                 let mut out = String::new();
                 for p in w {
                     match p {
-                        WordPart::Lit(s) | WordPart::Quoted(s) | WordPart::Escaped(s) => {
+                        WordPart::Lit(s) | WordPart::Quoted(s) => {
                             out.push_str(&String::from_utf8_lossy(s))
                         }
                         WordPart::Tilde(u) => {
