@@ -384,6 +384,16 @@ fn err(name: &str, msg: impl AsRef<str>) {
     let _ = sys::write_all(2, line.as_bytes());
 }
 
+/// Writes the applet's output and reports any failure to standard error.
+#[must_use]
+fn write_output(name: &str, bytes: &[u8]) -> bool {
+    if let Err(e) = sys::write_all(1, bytes) {
+        err(name, format!("write error: {}", sys::strerror(e)));
+        return false;
+    }
+    true
+}
+
 /// Reports a failed operation on `path`.
 fn fail(name: &str, path: &[u8], e: sys::Error) {
     err(
@@ -678,13 +688,13 @@ fn help(name: &str, usage: &str) -> i32 {
     let text = format!(
         "Usage: {name} {usage}\nazsh's built-in {name}; see the GNU {name} manual for its options.\n"
     );
-    i32::from(sys::write_all(1, text.as_bytes()).is_err())
+    i32::from(!write_output(name, text.as_bytes()))
 }
 
 /// `--version` output.
 fn version(name: &str) -> i32 {
     let line = format!("{name} (azsh) {}\n", env!("CARGO_PKG_VERSION"));
-    i32::from(sys::write_all(1, line.as_bytes()).is_err())
+    i32::from(!write_output(name, line.as_bytes()))
 }
 
 /// The name of user or group `id` in `/etc/passwd` or `/etc/group`.
