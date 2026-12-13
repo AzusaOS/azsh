@@ -1073,12 +1073,12 @@ impl Shell {
             value
         };
         if upper {
-            value = crate::expand::case_map(&value, crate::ast::CaseOp::Upper, true, &[]);
+            value = self.case_map(&value, crate::ast::CaseOp::Upper, true, &[]);
         } else if lower {
-            value = crate::expand::case_map(&value, crate::ast::CaseOp::Lower, true, &[]);
+            value = self.case_map(&value, crate::ast::CaseOp::Lower, true, &[]);
         } else if cap {
-            value = crate::expand::case_map(&value, crate::ast::CaseOp::Lower, true, &[]);
-            value = crate::expand::case_map(&value, crate::ast::CaseOp::Upper, false, &[]);
+            value = self.case_map(&value, crate::ast::CaseOp::Lower, true, &[]);
+            value = self.case_map(&value, crate::ast::CaseOp::Upper, false, &[]);
         }
         Ok(value)
     }

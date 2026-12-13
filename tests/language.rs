@@ -295,3 +295,23 @@ echo "${ { echo group; } }""#);
     );
     assert_eq!(run("x=${ echo hi }").2, 2);
 }
+
+#[test]
+fn locale_changes_length_slicing_and_case_mapping() {
+    let (out, err, code) = run(r#"
+v=éA
+a=("$v" ó)
+LC_ALL=C; LC_CTYPE=C.UTF-8; LANG=C.UTF-8
+echo "${#v} ${v:2:1} ${v,,} ${v^^} ${#a[1]} ${#a[@]}"
+LC_ALL=; echo "${#v} ${v:1:1} ${v,,} ${v^^} ${#a[1]} ${#a[@]}"
+LC_CTYPE=POSIX; echo "${#v}"
+unset LC_CTYPE; echo "${#v}"
+LC_ALL=C; declare -u x=éa; echo "$x"
+LC_ALL=C.UTF-8; x=éa; echo "$x"
+"#);
+    assert_eq!(
+        (out.as_str(), code),
+        ("3 A éa éA 2 2\n2 A éa ÉA 1 2\n3\n2\néA\nÉA\n", 0),
+        "{err}"
+    );
+}

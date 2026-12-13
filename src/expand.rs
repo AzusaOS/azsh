@@ -433,6 +433,31 @@ impl Shell {
         }
     }
 
+    /// Character operations follow the shell's current locale variables,
+    /// including assignments that have not been exported.
+    fn utf8_locale(&self) -> bool {
+        [&b"LC_ALL"[..], b"LC_CTYPE", b"LANG"]
+            .into_iter()
+            .find_map(|name| self.vars.get(name).filter(|value| !value.is_empty()))
+            .is_some_and(|locale| {
+                locale.windows(5).any(|s| s.eq_ignore_ascii_case(b"UTF-8"))
+                    || locale.windows(4).any(|s| s.eq_ignore_ascii_case(b"UTF8"))
+            })
+    }
+
+    fn character_count(&self, v: &[u8]) -> usize {
+        if !self.utf8_locale() || v.is_ascii() {
+            return v.len();
+        }
+        v.utf8_chunks()
+            .map(|part| part.valid().chars().count() + part.invalid().len())
+            .sum()
+    }
+
+    pub(crate) fn case_map(&self, v: &[u8], op: CaseOp, all: bool, pat: &[u8]) -> Vec<u8> {
+        map_case(v, op, all, pat, self.utf8_locale())
+    }
+
     /// The name and subscript a parameter expansion reads, after `${!x}`
     /// indirection.
     fn param_target(&mut self, p: &Param) -> Result<Target, Flow> {
@@ -660,9 +685,7 @@ impl Shell {
                     PVal::One(None) if self.opts.nounset => {
                         return Err(self.unset_error(&target_text(&t), false));
                     }
-                    PVal::One(v) => v
-                        .as_ref()
-                        .map_or(0, |v| String::from_utf8_lossy(v).chars().count()),
+                    PVal::One(v) => v.as_ref().map_or(0, |v| self.character_count(v)),
                     PVal::List(items, _) => items.len(),
                 };
                 self.emit(f, n.to_string().as_bytes(), ctx, in_dq);
@@ -756,7 +779,7 @@ impl Shell {
                     return Err(self.unset_error(&target_text(&t), false));
                 }
                 let pat = self.expand_pattern(w)?;
-                map_pval(val, |v| case_map(v, *op, *all, &pat))
+                map_pval(val, |v| self.case_map(v, *op, *all, &pat))
             }
             ParamOp::Transform(c) => match self.transform(&t, val, *c)? {
                 Some(v) => v,
@@ -935,7 +958,7 @@ impl Shell {
                 }
             }
             Source::Scalar(v) => {
-                let bounds = char_bounds(&v);
+                let bounds = char_bounds(&v, self.utf8_locale());
                 let n = bounds.len() as i64 - 1;
                 let start = if off < 0 { n + off } else { off };
                 if start < 0 || start > n {
@@ -975,9 +998,9 @@ impl Shell {
                     items.1,
                 )
             }
-            b'U' => map_pval(val, |v| case_map(v, CaseOp::Upper, true, b"")),
-            b'L' => map_pval(val, |v| case_map(v, CaseOp::Lower, true, b"")),
-            b'u' => map_pval(val, |v| case_map(v, CaseOp::Upper, false, b"")),
+            b'U' => map_pval(val, |v| self.case_map(v, CaseOp::Upper, true, b"")),
+            b'L' => map_pval(val, |v| self.case_map(v, CaseOp::Lower, true, b"")),
+            b'u' => map_pval(val, |v| self.case_map(v, CaseOp::Upper, false, b"")),
             b'a' => {
                 let resolved = self.vars.resolve(name).to_vec();
                 let flags = self
@@ -1503,7 +1526,10 @@ fn replace(
                         pos += s;
                         break;
                     }
-                    let step = char_bounds(&v[pos + s..]).get(1).copied().unwrap_or(1);
+                    let step = char_bounds(&v[pos + s..], true)
+                        .get(1)
+                        .copied()
+                        .unwrap_or(1);
                     let end = (pos + s + step).min(v.len());
                     out.extend_from_slice(&v[pos + s..end]);
                     pos = end;
@@ -1517,19 +1543,17 @@ fn replace(
 
 /// The byte offsets of the characters of `v` (UTF-8; a byte that is not
 /// valid UTF-8 is one character), and its length at the end.
-fn char_bounds(v: &[u8]) -> Vec<usize> {
+fn char_bounds(v: &[u8], utf8: bool) -> Vec<usize> {
+    if !utf8 {
+        return (0..=v.len()).collect();
+    }
     let mut b = Vec::with_capacity(v.len() + 1);
     let mut i = 0;
-    while i < v.len() {
-        b.push(i);
-        let len = match v[i] {
-            0xc0..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf7 => 4,
-            _ => 1,
-        };
-        let ok = i + len <= v.len() && v[i + 1..i + len].iter().all(|&c| c & 0xc0 == 0x80);
-        i += if ok { len } else { 1 };
+    for chunk in v.utf8_chunks() {
+        b.extend(chunk.valid().char_indices().map(|(offset, _)| i + offset));
+        i += chunk.valid().len();
+        b.extend(i..i + chunk.invalid().len());
+        i += chunk.invalid().len();
     }
     b.push(v.len());
     b
@@ -1538,8 +1562,8 @@ fn char_bounds(v: &[u8]) -> Vec<usize> {
 /// `${v^pat}`, `${v^^pat}`, `${v,pat}`, `${v~pat}`... on one value: the
 /// characters matching `pat` (any, when empty) change case; only the
 /// first character unless `all`.
-pub(crate) fn case_map(v: &[u8], op: CaseOp, all: bool, pat: &[u8]) -> Vec<u8> {
-    let bounds = char_bounds(v);
+fn map_case(v: &[u8], op: CaseOp, all: bool, pat: &[u8], utf8: bool) -> Vec<u8> {
+    let bounds = char_bounds(v, utf8);
     // As bash, the pattern is always extglob here.
     let o = glob::MatchOpts {
         extglob: true,
