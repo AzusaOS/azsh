@@ -202,6 +202,9 @@ pub struct Shell {
     pub rematch: Vec<Vec<u8>>,
     /// Process substitutions in use: the shell's descriptor and the pid.
     pub procsubs: Vec<(i32, u32)>,
+    /// A child of a pipeline that reads the pipe: its asynchronous
+    /// commands keep that standard input (bash's `stdin_redir`).
+    pub stdin_piped: bool,
     /// History, line editing and completion.
     pub edit: crate::edit::EditState,
     /// State of the special variables (`$RANDOM`, `$LINENO`...).
@@ -329,6 +332,7 @@ impl Shell {
             shopt: crate::shopt::ShoptOptions::default(),
             rematch: Vec::new(),
             procsubs: Vec::new(),
+            stdin_piped: false,
             edit: crate::edit::EditState::default(),
             specials: Default::default(),
             substs_run: 0,
@@ -992,12 +996,16 @@ impl Shell {
             Ok(None) => {
                 if !jc {
                     // Without job control, a background command does not
-                    // get the terminal's signals nor its input.
+                    // get the terminal's signals nor its input (but a
+                    // pipe the shell reads, as in bash).
                     self.ignore_in_background();
-                    if let Ok(fd) = sys::open(b"/dev/null", sys::OpenMode::Read) {
-                        let _ = sys::dup2(fd, 0);
-                        sys::close(fd);
-                    }
+                }
+                if !jc
+                    && !self.stdin_piped
+                    && let Ok(fd) = sys::open(b"/dev/null", sys::OpenMode::Read)
+                {
+                    let _ = sys::dup2(fd, 0);
+                    sys::close(fd);
                 }
                 // An asynchronous command has no jobs of the parent's.
                 self.forget_inherited_jobs();
@@ -1233,6 +1241,7 @@ impl Shell {
                     if let Some(r) = prev_read {
                         let _ = sys::dup2(r, 0);
                         sys::close(r);
+                        self.stdin_piped = true;
                     }
                     if let Some((r, w)) = pipe {
                         sys::close(r);
@@ -2332,17 +2341,22 @@ impl Shell {
             self.error("exec: restricted");
             return Ok(1);
         }
-        if let Err(f) = self.apply_redirects(&cmd.redirects, false) {
-            // A special builtin: POSIX mode ends the shell.
-            if let Flow::Error(n) = f
-                && self.opts.posix
-                && !self.specials.interactive_shell
-            {
-                return Err(Flow::Exit(n));
+        // With a command, the redirections are undone if it cannot be
+        // run (and the shell goes on), as in bash.
+        let saved = match self.apply_redirects(&cmd.redirects, !args.is_empty()) {
+            Ok(saved) => saved,
+            Err(f) => {
+                // A special builtin: POSIX mode ends the shell.
+                if let Flow::Error(n) = f
+                    && self.opts.posix
+                    && !self.specials.interactive_shell
+                {
+                    return Err(Flow::Exit(n));
+                }
+                return flow_status(f);
             }
-            return flow_status(f);
-        }
-        let Some(name) = args.first() else {
+        };
+        if args.is_empty() {
             // Assignments stay, in POSIX mode only.
             if self.opts.posix {
                 for (k, v) in assigns {
@@ -2350,7 +2364,23 @@ impl Shell {
                 }
             }
             return Ok(0);
-        };
+        }
+        let r = self.exec_command(assigns, args, clear_env, login, arg0);
+        self.restore_redirects(saved);
+        r
+    }
+
+    /// `exec command args...`: replaces the shell with the command.
+    /// Returns only when that fails.
+    fn exec_command(
+        &mut self,
+        assigns: &[(Vec<u8>, Vec<u8>)],
+        args: &[Vec<u8>],
+        clear_env: bool,
+        login: bool,
+        arg0: Option<Vec<u8>>,
+    ) -> Exec {
+        let name = &args[0];
         let path = if name.contains(&b'/') {
             Some(name.clone())
         } else {
@@ -2364,6 +2394,14 @@ impl Shell {
                     self.environ_with(assigns)
                 };
                 return Err(Flow::Exit(applets::run_with_env(applet, args, env)));
+            }
+            if std::fs::metadata(std::ffi::OsStr::from_bytes_compat(name)).is_ok_and(|m| m.is_dir())
+            {
+                self.error(format!(
+                    "exec: {}: cannot execute: Is a directory",
+                    lossy(name)
+                ));
+                return self.exec_failed(126);
             }
             self.error(format!("exec: {}: not found", lossy(name)));
             return self.exec_failed(127);
@@ -2391,7 +2429,7 @@ impl Shell {
         };
         self.reset_signals_for_exec();
         let status = self.exec_external(&path, &argv, &env, &shown)?;
-        self.sync_signals();
+        self.restore_signals_after_exec();
         self.exec_failed(status)
     }
 
@@ -2528,7 +2566,41 @@ impl Shell {
                 return 126;
             }
         };
+        // A fresh shell, as bash makes one: its options, no aliases, and
+        // only the variables and functions of the environment.
+        self.shopt = crate::shopt::ShoptOptions::default();
+        self.opts = Options {
+            hashall: true,
+            braceexpand: true,
+            interactive_comments: true,
+            ..Options::default()
+        };
+        self.misc.aliases.clear();
+        self.reset_traps_for_script();
+        self.pid = sys::getpid();
+        let env = self.environ_with(&[]).into_iter().filter_map(|mut e| {
+            if e.last() == Some(&0) {
+                e.pop();
+            }
+            let eq = e.iter().position(|&b| b == b'=')?;
+            Some((e[..eq].to_vec(), e[eq + 1..].to_vec()))
+        });
+        self.vars = Vars::from_env(env);
+        for (k, v) in [
+            (&b"IFS"[..], &b" \t\n"[..]),
+            (b"PS4", b"+ "),
+            (b"OPTIND", b"1"),
+        ] {
+            if self.vars.get(k).is_none() {
+                let _ = self.vars.set(k, v);
+            }
+        }
+        let _ = self
+            .vars
+            .set(b"PPID", oscall::process::parent_id().to_string());
+        self.init_vars();
         self.funcs.clear();
+        self.import_functions();
         // As rbash: a script runs unrestricted.
         self.opts.restricted = false;
         self.arg0 = path.to_vec();

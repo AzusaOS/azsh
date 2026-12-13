@@ -1,0 +1,11 @@
+exec_fail.sh: line 6: exec: .: cannot execute: Is a directory
+exec .: 126
+exec ./notthere: 127
+exec_fail.sh: line 8: 4: Bad file descriptor
+exec_fail.sh: line 9: exec: notthere: not found
+stdin back: 1
+got USR1
+piped: x1
+piped: x2
+devnull:  1
+[exit 0]

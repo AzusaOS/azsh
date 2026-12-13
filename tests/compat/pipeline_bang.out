@@ -1,0 +1,29 @@
+!: 1
+! !: 0
+! ! ! true: 1
+timed
+time time: 0
+timed
+time ! time: 1
+time time -p: 
+real 0.00
+user 0.00
+sys 0.00
+time -p time: 
+real 0.00
+user 0.00
+sys 0.00
+time --: 
+real 0.00
+user 0.00
+sys 0.00
+set -o emacs
+set +o vi
+set +o emacs
+set -o vi
+set +o emacs
+set +o vi
+went on: hB
+after: ehB
+posix: ehB
+[exit 0]

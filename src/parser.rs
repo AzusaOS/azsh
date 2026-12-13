@@ -676,16 +676,18 @@ impl<'a> Parser<'a> {
     fn parse_pipeline(&mut self) -> R<Pipeline> {
         self.skip_blanks();
         let mut negate = false;
+        let mut banged = false;
         loop {
             self.check_alias()?;
             if !self.eat_reserved(b"!") {
                 break;
             }
             negate = !negate;
+            banged = true;
             self.skip_blanks();
         }
-        // `!` alone negates an empty command, as in bash.
-        if negate
+        // `!` alone negates an empty command (`! !` twice), as in bash.
+        if banged
             && match self.peek() {
                 None | Some(b'\n') => true,
                 Some(b';') => !self.starts_with(b";;") && !self.starts_with(b";&"),
@@ -719,16 +721,44 @@ impl<'a> Parser<'a> {
                 let w = self.peek_bare();
                 if w == b"-p" {
                     posix = true;
-                } else if w != b"--" {
+                } else if w == b"--" {
+                    // `time --` reports as `time -p` does, as in bash.
+                    posix = true;
+                    self.pos += 2;
+                    break;
+                } else if self.peek_reserved() == Some(b"time") {
+                    // `time time`: timed once, as in bash.
+                    self.pos += 4;
+                    continue;
+                } else {
                     break;
                 }
                 self.pos += w.len();
             }
-            let pipeline = if self.at_command_end() {
+            let mut pipeline = if self.at_command_end() {
                 None
             } else {
                 Some(Box::new(self.parse_pipeline()?))
             };
+            // `time ! time cmd`: timed once, as in bash.
+            if let Some(p) = &mut pipeline
+                && let [Command::Compound(c, r)] = &mut p.commands[..]
+                && r.is_empty()
+                && let Compound::Time {
+                    posix: inner_posix,
+                    pipeline: Some(inner),
+                } = &mut **c
+            {
+                posix |= *inner_posix;
+                let negate = p.negate ^ inner.negate;
+                let empty = Pipeline {
+                    negate: false,
+                    commands: Vec::new(),
+                };
+                let mut inner = std::mem::replace(&mut **inner, empty);
+                inner.negate = negate;
+                **p = inner;
+            }
             let time = Command::Compound(Box::new(Compound::Time { posix, pipeline }), Vec::new());
             return Ok(Pipeline {
                 negate,

@@ -431,6 +431,16 @@ impl Shell {
         }
     }
 
+    /// A script without `#!` that the shell runs in place, as a fresh
+    /// shell: only the traps that ignore their signal stay.
+    pub fn reset_traps_for_script(&mut self) {
+        self.reset_traps_in_child();
+        self.traps.inherited = None;
+        self.traps.err = None;
+        self.traps.debug = None;
+        self.traps.ret = None;
+    }
+
     /// Before `exec`: every signal the shell catches or ignores for itself
     /// goes back to what a program should start with. Signals ignored by
     /// a trap, or since the shell started, stay ignored.
@@ -444,6 +454,14 @@ impl Shell {
                 sys::default_signal(s);
                 self.traps.set[s as usize] = Disposition::Default;
             }
+        }
+    }
+
+    /// After an `exec` that failed (with `execfail`, or interactive): every
+    /// signal gets back what its trap (or the shell) wants.
+    pub fn restore_signals_after_exec(&mut self) {
+        for s in 1..=sig::NSIG {
+            self.sync_signal(s);
         }
     }
 

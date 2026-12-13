@@ -640,10 +640,13 @@ const LONG_OPTIONS: &[ShellOption] = &[
         "emacs",
         0,
         |s| s.edit.editing && !s.opts.vi,
+        // Off only turns editing off in emacs mode, as in bash.
         |s, on| {
-            s.edit.editing = on;
             if on {
+                s.edit.editing = true;
                 s.opts.vi = false;
+            } else if !s.opts.vi {
+                s.edit.editing = false;
             }
         },
     ),
@@ -775,9 +778,14 @@ const LONG_OPTIONS: &[ShellOption] = &[
         "vi",
         0,
         |s| s.edit.editing && s.opts.vi,
+        // Off only turns editing off in vi mode, as in bash.
         |s, on| {
-            s.opts.vi = on;
-            s.edit.editing = on;
+            if on {
+                s.edit.editing = true;
+                s.opts.vi = true;
+            } else if s.opts.vi {
+                s.edit.editing = false;
+            }
         },
     ),
     (
