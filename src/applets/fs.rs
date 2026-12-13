@@ -640,6 +640,84 @@ fn parent_dir(path: &[u8]) -> &[u8] {
     }
 }
 
+/// A new file beside its eventual destination. `sed -i` and `install`
+/// only publish it after writing and closing the file successfully.
+pub(super) struct PendingFile(pub(super) Vec<u8>);
+
+impl PendingFile {
+    pub(super) fn create(dst: &[u8], backup: Option<&[u8]>) -> Result<(Self, i32), sys::Error> {
+        let opts = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600);
+        let dir = parent_dir(dst);
+        for n in 0..128 {
+            let path = join(dir, format!(".azsh-{}-{n}", sys::getpid()).as_bytes());
+            if base(&path) == base(dst) || backup.is_some_and(|b| same_entry(&path, b)) {
+                continue;
+            }
+            match fs::open(&path[..], &opts) {
+                Ok(h) => return Ok((Self(path), sys::into_raw(h))),
+                Err(e) if e.raw_os_error() == EEXIST => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(errno(EEXIST))
+    }
+
+    pub(super) fn replace(mut self, name: &str, dst: &[u8], backup: Option<&[u8]>) -> bool {
+        if let Some(b) = backup
+            && let Err(e) = fs::rename(dst, b)
+        {
+            err(
+                name,
+                format!(
+                    "cannot backup {} as {}: {}",
+                    qf(dst),
+                    qf(b),
+                    sys::strerror(e)
+                ),
+            );
+            return false;
+        }
+        if let Err(e) = fs::rename(&self.0[..], dst) {
+            err(
+                name,
+                format!(
+                    "cannot rename {} to {}: {}",
+                    qf(&self.0),
+                    qf(dst),
+                    sys::strerror(e)
+                ),
+            );
+            if let Some(b) = backup
+                && let Err(e) = fs::rename(b, dst)
+            {
+                err(
+                    name,
+                    format!(
+                        "cannot restore {} from {}: {}",
+                        qf(dst),
+                        qf(b),
+                        sys::strerror(e)
+                    ),
+                );
+            }
+            return false;
+        }
+        self.0.clear();
+        true
+    }
+}
+
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let _ = fs::remove_file(&self.0[..]);
+        }
+    }
+}
+
 /// Distinguish two hard links from two spellings of the same directory
 /// entry. Unlinking the latter would remove the source as well.
 fn same_entry(a: &[u8], b: &[u8]) -> bool {
@@ -757,7 +835,13 @@ fn copy_bytes(name: &str, src: &[u8], dst: &[u8], mode: u32, force: bool) -> boo
         }
     }
     sys::close(input);
-    sys::close(out);
+    if let Err(e) = sys::close_checked(out) {
+        err(
+            name,
+            format!("error closing {}: {}", qf(dst), sys::strerror(e)),
+        );
+        return false;
+    }
     ok
 }
 

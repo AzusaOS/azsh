@@ -119,3 +119,68 @@ fn cross_device_move_refuses_nonempty_directory_and_detaches_old_links() {
     assert_eq!(fs::read(dst.path("f")).unwrap(), b"new");
     assert_eq!(fs::read(dst.path("sibling")).unwrap(), b"old");
 }
+
+/// Force a partial write followed by EFBIG, without changing the limits or
+/// signal disposition of the test runner.
+fn limited_output(d: &Scratch, args: &[&str]) -> Output {
+    Command::new("/bin/sh")
+        .args(["-c", r#"trap '' XFSZ && ulimit -f 1 && exec "$@""#, "sh"])
+        .args([env!("CARGO_BIN_EXE_azsh"), "--applet"])
+        .args(args)
+        .current_dir(&d.0)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn sed_failed_edits_keep_input_backup_and_directory_intact() {
+    let d = Scratch::new();
+    let original = "abc\n".repeat(100);
+    fs::write(d.path("f"), &original).unwrap();
+    fs::write(d.path("f.bak"), b"prior").unwrap();
+    let inode = d.path("f").metadata().unwrap().ino();
+    let check_files = || {
+        assert_eq!(d.path("f").metadata().unwrap().ino(), inode);
+        assert_eq!(fs::read(d.path("f")).unwrap(), original.as_bytes());
+        assert_eq!(fs::read(d.path("f.bak")).unwrap(), b"prior");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+    };
+    d.run(&["sed", "-i.bak", "2s//x/", "f"], 1);
+    check_files();
+    let out = limited_output(&d, &["sed", "-i.bak", "s/abc/much longer text/", "f"]);
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    assert!(!out.stderr.is_empty());
+    check_files();
+    d.run(&["sed", "-imissing/*.orig", "s/a/A/", "f"], 4);
+    check_files();
+    if Path::new("/dev/full").exists() {
+        d.run(&["sed", "-i.bak", "w /dev/full", "f"], 4);
+        check_files();
+    }
+    let out = d.command(&["sed", "-i.bak", "1q42", "f"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(42));
+    assert_eq!(fs::read(d.path("f")).unwrap(), b"abc\n");
+    assert_eq!(fs::read(d.path("f.bak")).unwrap(), original.as_bytes());
+}
+
+#[test]
+fn sed_follows_relative_links_only_when_requested() {
+    let d = Scratch::new();
+    fs::create_dir(d.path("dir")).unwrap();
+    fs::write(d.path("dir/f"), b"abc\n").unwrap();
+    symlink("f", d.path("dir/link")).unwrap();
+    symlink("dir/link", d.path("top")).unwrap();
+    d.run(
+        &["sed", "--follow-symlinks", "-i.bak", "s/abc/new/", "top"],
+        0,
+    );
+    assert!(d.path("top").is_symlink() && d.path("dir/link").is_symlink());
+    assert_eq!(fs::read(d.path("dir/f.bak")).unwrap(), b"abc\n");
+    assert_eq!(fs::read(d.path("dir/f")).unwrap(), b"new\n");
+    d.run(&["sed", "-i", "s/new/other/", "top"], 0);
+    assert!(!d.path("top").is_symlink());
+    assert_eq!(fs::read(d.path("top")).unwrap(), b"other\n");
+    assert_eq!(fs::read(d.path("dir/f")).unwrap(), b"new\n");
+}

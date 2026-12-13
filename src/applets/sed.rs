@@ -9,6 +9,8 @@
 use super::{err, getenv, quote};
 use crate::regex::Regex;
 use crate::sys;
+use oscall::fs;
+use oscall::fs::unix::MetadataExt as _;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -860,22 +862,30 @@ struct Source {
     eof: bool,
 }
 
+impl Drop for Source {
+    fn drop(&mut self) {
+        if self.fd != 0 {
+            sys::close(self.fd);
+        }
+    }
+}
+
 impl Source {
     /// The next record and whether it ended with `eol`.
-    fn record(&mut self, eol: u8) -> Option<(Vec<u8>, bool)> {
+    fn record(&mut self, eol: u8) -> Result<Option<(Vec<u8>, bool)>, sys::Error> {
         loop {
             if let Some(i) = self.buf[self.start..].iter().position(|&b| b == eol) {
                 let r = self.buf[self.start..self.start + i].to_vec();
                 self.start += i + 1;
-                return Some((r, true));
+                return Ok(Some((r, true)));
             }
             if self.eof {
                 if self.start < self.buf.len() {
                     let r = self.buf[self.start..].to_vec();
                     self.start = self.buf.len();
-                    return Some((r, false));
+                    return Ok(Some((r, false)));
                 }
-                return None;
+                return Ok(None);
             }
             if self.start > 0 {
                 self.buf.drain(..self.start);
@@ -892,15 +902,8 @@ impl Source {
                 }
                 Err(e) => {
                     self.buf.truncate(old);
-                    err(
-                        "sed",
-                        format!(
-                            "read error on {}: {}",
-                            String::from_utf8_lossy(&self.name),
-                            sys::strerror(e)
-                        ),
-                    );
                     self.eof = true;
+                    return Err(e);
                 }
             }
         }
@@ -969,7 +972,7 @@ impl Input {
                                     sys::strerror(e)
                                 ),
                             );
-                            self.status = 2;
+                            self.status = self.status.max(2);
                             continue;
                         }
                     }
@@ -984,11 +987,18 @@ impl Input {
             }
             let src = self.cur.as_mut().expect("a source");
             match src.record(self.eol) {
-                Some((r, had_eol)) => self.ahead = Some((r, had_eol, src.name.clone())),
-                None => {
-                    if src.fd != 0 {
-                        sys::close(src.fd);
-                    }
+                Ok(Some((r, had_eol))) => self.ahead = Some((r, had_eol, src.name.clone())),
+                Ok(None) => self.cur = None,
+                Err(e) => {
+                    err(
+                        "sed",
+                        format!(
+                            "read error on {}: {}",
+                            String::from_utf8_lossy(&src.name),
+                            sys::strerror(e)
+                        ),
+                    );
+                    self.status = 4;
                     self.cur = None;
                 }
             }
@@ -1230,9 +1240,20 @@ fn emit(st: &mut State, out: &mut Vec<u8>, l: &[u8], no_eol: bool) {
 }
 
 /// Writes `out` to where the output goes.
-fn flush(st: &State, out: &mut Vec<u8>) {
+fn flush(st: &mut State, out: &mut Vec<u8>) {
     if !out.is_empty() {
-        let _ = sys::write_all(st.out_fd, out);
+        if let Err(e) = sys::write_all(st.out_fd, out) {
+            let dest = if st.out_fd == 1 {
+                "stdout"
+            } else {
+                "temporary file"
+            };
+            err(
+                "sed",
+                format!("couldn't flush {dest}: {}", sys::strerror(e)),
+            );
+            st.fatal = Some(4);
+        }
         out.clear();
     }
 }
@@ -1245,7 +1266,17 @@ fn write_to(st: &mut State, out: &mut Vec<u8>, dest: Dest, data: &[u8]) {
             let fd = st.wfiles[k].1;
             let mut v = data.to_vec();
             v.push(st.eol);
-            let _ = sys::write_all(fd, &v);
+            if let Err(e) = sys::write_all(fd, &v) {
+                err(
+                    "sed",
+                    format!(
+                        "couldn't write {}: {}",
+                        String::from_utf8_lossy(&st.wfiles[k].0),
+                        sys::strerror(e)
+                    ),
+                );
+                st.fatal = Some(4);
+            }
         }
     }
 }
@@ -1471,7 +1502,7 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
                     };
                     let eol = st.eol;
                     if let Some(src) = st.rfiles[k].1.as_mut()
-                        && let Some((mut l, _)) = src.record(eol)
+                        && let Ok(Some((mut l, _))) = src.record(eol)
                     {
                         l.push(b'\n');
                         st.append.push(l);
@@ -1507,6 +1538,9 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
                     }
                 }
             }
+            if let Some(code) = st.fatal {
+                return End::Quit(code);
+            }
         }
         if autoprint {
             emit(st, out, &ps, no_eol);
@@ -1515,7 +1549,7 @@ fn run(cmds: &[Cmd], st: &mut State, input: &mut Input, out: &mut Vec<u8>) -> En
         if st.unbuffered || out.len() > 1 << 16 {
             flush(st, out);
         }
-        if let Some(code) = quit {
+        if let Some(code) = st.fatal.or(quit) {
             return End::Quit(code);
         }
     }
@@ -1673,6 +1707,7 @@ pub fn sed(argv: &[Vec<u8>]) -> i32 {
     let (mut quiet, mut ere, mut separate, mut zero, mut posix, mut sandbox, mut unbuffered) =
         (false, false, false, false, false, false, false);
     let mut in_place: Option<Vec<u8>> = None;
+    let mut follow_symlinks = false;
     let mut line_len = getenv(b"COLS")
         .and_then(|c| super::number::<usize>(&c))
         .map_or(70, |c| c.saturating_sub(1).max(1));
@@ -1685,6 +1720,7 @@ pub fn sed(argv: &[Vec<u8>]) -> i32 {
             b's' => separate = true,
             b'z' => zero = true,
             b'u' => unbuffered = true,
+            0x81 => follow_symlinks = true,
             0x82 => posix = true,
             0x83 => sandbox = true,
             b'i' => {
@@ -1797,13 +1833,46 @@ pub fn sed(argv: &[Vec<u8>]) -> i32 {
         fatal: None,
         pending_eol: false,
     };
-    let status = sed_files(&cmds, &mut st, files, separate, in_place.as_deref());
-    for (_, fd) in &st.wfiles {
-        if *fd > 2 {
-            sys::close(*fd);
+    let mut status = sed_files(
+        &cmds,
+        &mut st,
+        files,
+        separate,
+        in_place.as_deref(),
+        follow_symlinks,
+    );
+    for (path, fd) in &st.wfiles {
+        if *fd > 2
+            && let Err(e) = sys::close_checked(*fd)
+        {
+            err(
+                "sed",
+                format!(
+                    "couldn't close {}: {}",
+                    String::from_utf8_lossy(path),
+                    sys::strerror(e)
+                ),
+            );
+            status = 4;
         }
     }
     status
+}
+
+/// Resolve the final symlink one component at a time. Relative link targets
+/// are interpreted from the link's own directory. Keep relative names for F
+/// and the backup template.
+fn follow_links(mut path: Vec<u8>) -> Result<Vec<u8>, sys::Error> {
+    for _ in 0..=40 {
+        if !fs::symlink_metadata(&path[..])?.is_symlink() {
+            return Ok(path);
+        }
+        let target = fs::read_link_vec(&path[..])?;
+        let dir_end = path.iter().rposition(|&c| c == b'/').map_or(0, |i| i + 1);
+        path.truncate(if target.starts_with(b"/") { 0 } else { dir_end });
+        path.extend_from_slice(&target);
+    }
+    Err(sys::Error::from_raw_os_error(40)) // ELOOP
 }
 
 /// Runs the script over the files: as one stream, or one at a time
@@ -1815,6 +1884,7 @@ fn sed_files(
     mut files: Vec<Vec<u8>>,
     separate: bool,
     in_place: Option<&[u8]>,
+    follow_symlinks: bool,
 ) -> i32 {
     if files.is_empty() {
         if in_place.is_some() {
@@ -1828,24 +1898,40 @@ fn sed_files(
         let mut input = Input::new(files, st.eol);
         let end = run(cmds, st, &mut input, &mut out);
         flush(st, &mut out);
-        return match end {
+        return st.fatal.unwrap_or(match end {
             End::Quit(code) => code,
             End::Done => input.status,
-        };
+        });
     }
     let mut status = 0;
-    for f in files {
+    for mut f in files {
         st.line = 0;
         st.ranges.fill((false, 0));
         st.hold.clear();
-        let mut tmp: Option<(Vec<u8>, i32)> = None;
-        if in_place.is_some() {
+        let mut tmp = None;
+        if let Some(suffix) = in_place {
             if f == b"-" {
                 err("sed", "couldn't edit -: not a regular file");
                 status = 4;
                 continue;
             }
-            let meta = match oscall::fs::metadata(&f[..]) {
+            if follow_symlinks {
+                f = match follow_links(f.clone()) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        err(
+                            "sed",
+                            format!(
+                                "couldn't readlink {}: {}",
+                                String::from_utf8_lossy(&f),
+                                sys::strerror(e)
+                            ),
+                        );
+                        return 4;
+                    }
+                };
+            }
+            let meta = match fs::metadata(&f[..]) {
                 Ok(m) => m,
                 Err(e) => {
                     err(
@@ -1856,7 +1942,7 @@ fn sed_files(
                             sys::strerror(e)
                         ),
                     );
-                    status = 2;
+                    status = status.max(2);
                     continue;
                 }
             };
@@ -1871,76 +1957,58 @@ fn sed_files(
                 status = 4;
                 continue;
             }
-            let dir_end = f.iter().rposition(|&c| c == b'/').map_or(0, |i| i + 1);
-            let mut t = f[..dir_end].to_vec();
-            t.extend_from_slice(format!("sed{}", sys::getpid()).as_bytes());
-            use oscall::fs::unix::MetadataExt as _;
-            let o = oscall::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(meta.raw_mode() & 0o7777);
-            match oscall::fs::open(&t[..], &o) {
-                Ok(h) => {
-                    let fd = sys::into_raw(h);
-                    let _ = oscall::fs::set_permissions(
-                        &t[..],
-                        oscall::fs::Permissions::from_mode(meta.raw_mode() & 0o7777),
-                    );
-                    tmp = Some((t, fd));
+            let backup = (!suffix.is_empty() && suffix != b"*").then(|| backup_name(&f, suffix));
+            match super::fs::PendingFile::create(&f, backup.as_deref()) {
+                Ok((t, fd)) => {
+                    st.out_fd = fd;
+                    st.pending_eol = false;
+                    tmp = Some((t, meta, backup));
                 }
                 Err(e) => {
                     err(
                         "sed",
                         format!(
-                            "couldn't open temporary file {}: {}",
-                            String::from_utf8_lossy(&t),
-                            sys::strerror(e)
-                        ),
-                    );
-                    return 4;
-                }
-            }
-        }
-        st.out_fd = tmp.as_ref().map_or(1, |t| t.1);
-        let mut input = Input::new(vec![f.clone()], st.eol);
-        let end = run(cmds, st, &mut input, &mut out);
-        if matches!(end, End::Done) || in_place.is_some() {
-            // `q` stops reading; with -i the rest of the file is lost, as GNU.
-        }
-        flush(st, &mut out);
-        status = status.max(input.status);
-        if let Some((t, fd)) = tmp {
-            sys::close(fd);
-            st.out_fd = 1;
-            if let Some(suffix) = in_place
-                && !suffix.is_empty()
-            {
-                let b = backup_name(&f, suffix);
-                if let Err(e) = oscall::fs::rename(&f[..], &b[..]) {
-                    err(
-                        "sed",
-                        format!(
-                            "cannot rename {}: {}",
+                            "couldn't open temporary file for {}: {}",
                             String::from_utf8_lossy(&f),
                             sys::strerror(e)
                         ),
                     );
-                    let _ = oscall::fs::remove_file(&t[..]);
                     return 4;
                 }
             }
-            if let Err(e) = oscall::fs::rename(&t[..], &f[..]) {
+        }
+        let mut input = Input::new(vec![f.clone()], st.eol);
+        let end = run(cmds, st, &mut input, &mut out);
+        flush(st, &mut out);
+        status = status.max(input.status);
+        if let Some((t, meta, backup)) = tmp {
+            let fd = std::mem::replace(&mut st.out_fd, 1);
+            if let Err(e) = sys::close_checked(fd) {
                 err(
                     "sed",
-                    format!(
-                        "cannot rename {}: {}",
-                        String::from_utf8_lossy(&t),
-                        sys::strerror(e)
-                    ),
+                    format!("couldn't close temporary file: {}", sys::strerror(e)),
                 );
                 return 4;
             }
+            // A deliberate q, even with a nonzero status, saves the edited
+            // prefix. A failed command, read, or write must discard it.
+            if st.fatal.is_none() && input.status == 0 {
+                let _ = fs::unix::chown(&t.0[..], Some(meta.uid()), Some(meta.gid()));
+                let perms = fs::Permissions::from_mode(meta.raw_mode() & 0o7777);
+                if let Err(e) = fs::set_permissions(&t.0[..], perms) {
+                    err(
+                        "sed",
+                        format!("couldn't set permissions: {}", sys::strerror(e)),
+                    );
+                    return 4;
+                }
+                if !t.replace("sed", &f, backup.as_deref()) {
+                    return 4;
+                }
+            }
+        }
+        if let Some(code) = st.fatal {
+            return code;
         }
         if let End::Quit(code) = end {
             return code;
