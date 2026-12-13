@@ -352,7 +352,7 @@ impl JobTable {
     }
 
     /// Remembers the status of a background process that is forgotten.
-    pub(crate) fn save_status(&mut self, pid: u32, status: i32) {
+    fn save_status(&mut self, pid: u32, status: i32) {
         self.saved.push_back((pid, status));
         if self.saved.len() > SAVED_MAX {
             self.saved.pop_front();
@@ -919,9 +919,6 @@ impl Shell {
             .and_then(|id| self.jobs.get(id))
             .is_some_and(|j| j.state() == JobState::Done);
         if !self.jobs.update(pid, st) {
-            if !matches!(st, WaitStatus::Stopped(_) | WaitStatus::Continued) {
-                self.procsub_ended(pid, st);
-            }
             return false;
         }
         if !matches!(st, WaitStatus::Stopped(_) | WaitStatus::Continued) {
@@ -1012,38 +1009,12 @@ impl Shell {
         };
         let c = self.coprocs.remove(i);
         for fd in c.fds {
-            if fd >= 0 {
-                sys::close(fd);
-            }
+            sys::close(fd);
         }
         let mut pid_var = c.name.clone();
         pid_var.extend_from_slice(b"_PID");
         let _ = self.vars.unset(&c.name);
         let _ = self.vars.unset(&pid_var);
-    }
-
-    /// A redirection closed descriptor `fd`: a coprocess end it was is
-    /// lost, and shows as -1 in `NAME`, as in bash.
-    pub(crate) fn coproc_fd_closed(&mut self, fd: i32) {
-        let mut changed = Vec::new();
-        for c in &mut self.coprocs {
-            let mut hit = false;
-            for f in &mut c.fds {
-                if *f >= 0 && *f == fd {
-                    *f = -1;
-                    hit = true;
-                }
-            }
-            if hit {
-                changed.push((c.name.clone(), c.fds));
-            }
-        }
-        for (name, fds) in changed {
-            let _ = self.set_array_var(
-                &name,
-                fds.iter().map(|f| f.to_string().into_bytes()).collect(),
-            );
-        }
     }
 
     /// The logical current directory, as `cd` keeps it in `$PWD`.

@@ -285,7 +285,6 @@ impl Shell {
                 if target == b"-" {
                     self.save_fd(fd, save, saved);
                     sys::close(fd);
-                    self.coproc_fd_closed(fd);
                     return Ok(());
                 }
                 let (num, close_after) = match target.strip_suffix(b"-") {
@@ -321,7 +320,6 @@ impl Shell {
                 if close_after && src != fd {
                     self.save_fd(src, save, saved);
                     sys::close(src);
-                    self.coproc_fd_closed(src);
                 }
                 Ok(())
             }

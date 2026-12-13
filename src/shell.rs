@@ -962,21 +962,6 @@ impl Shell {
         if debug_done && !self.debug_before_fork(&ao.first.commands[0])? {
             return Ok(());
         }
-        // `%job &` is `bg %job`, run by the shell itself.
-        if lone
-            && let Command::Simple(sc) = &ao.first.commands[0]
-            && let Some(crate::ast::WordPart::Lit(w)) = sc.words.first().and_then(|w| w.first())
-            && w.first() == Some(&b'%')
-        {
-            let argv = match self.expand_words(&sc.words) {
-                Ok(a) => a,
-                Err(f) => return flow_status(f).map(drop),
-            };
-            if !argv.is_empty() {
-                self.resume_job_command(argv, true)?;
-                return Ok(());
-            }
-        }
         let mut pgid = 0;
         let jc = self.job_control();
         match self.fork_job(&mut pgid, false) {
@@ -1026,19 +1011,6 @@ impl Shell {
                 };
                 self.exit_child(status)
             }
-        }
-    }
-
-    /// `%job` as a command: `fg %job`, or `bg %job` with `&`, as in
-    /// bash, which gives `fg`/`bg` the whole command line as job specs.
-    fn resume_job_command(&mut self, argv: Vec<Vec<u8>>, background: bool) -> Exec {
-        let name: &[u8] = if background { b"bg" } else { b"fg" };
-        let mut a = vec![name.to_vec()];
-        a.extend(argv);
-        if background {
-            crate::builtins_jobs::bg(self, &a)
-        } else {
-            crate::builtins_jobs::fg(self, &a)
         }
     }
 
@@ -1929,11 +1901,6 @@ impl Shell {
             // No words: `$_` is empty, as in bash.
             let _ = self.vars.set(b"_", Vec::new());
             return r;
-        }
-        // `%job` (not forked for it) is `fg %job`, as in bash: before any
-        // lookup, without its redirections.
-        if argv[0].first() == Some(&b'%') && !self.subshell_counted {
-            return self.resume_job_command(argv, false);
         }
         // `$_`: the last argument of the previous command.
         let underscore = argv.last().cloned();

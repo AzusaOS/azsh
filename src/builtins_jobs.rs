@@ -189,109 +189,36 @@ fn jobs_execute(sh: &mut Shell, words: &[Vec<u8>]) -> Exec {
     sh.run_command(&cmd)
 }
 
-/// The job a `fg`/`bg`/`disown` argument names, as bash's
-/// `get_job_spec`: one without a leading `%` is taken as if it had one,
-/// with a warning. Prints the error when none matches.
-fn job_spec(sh: &mut Shell, who: &str, spec: &[u8]) -> Option<usize> {
-    if spec.first() == Some(&b'%') {
-        return sh.find_job(who, spec);
-    }
-    sh.error(format!(
-        "{who}: warning: {}: job specification requires leading `%'",
-        lossy(spec)
-    ));
-    let mut s = b"%".to_vec();
-    s.extend_from_slice(spec);
-    if sh.find_job_ambiguous(&s) {
-        return sh.find_job(who, &s);
-    }
-    let id = sh.find_job_quiet(&s);
-    if id.is_none() {
-        sh.error(format!("{who}: {}: no such job", lossy(spec)));
-    }
-    id
-}
-
-/// The job of `fg`/`bg`'s argument `spec`, or the current job.
-fn current_or(sh: &mut Shell, who: &str, spec: Option<&Vec<u8>>) -> Option<usize> {
-    match spec {
-        Some(spec) => job_spec(sh, who, spec),
-        None => {
-            if sh.jobs.current == 0 {
-                sh.error(format!("{who}: current: no such job"));
-                None
-            } else {
-                Some(sh.jobs.current)
+fn current_or(sh: &mut Shell, who: &str, a: &[Vec<u8>]) -> Option<usize> {
+    match a.get(1) {
+        Some(spec) if spec != b"--" => sh.find_job(who, spec),
+        _ => match a.get(2) {
+            Some(spec) => sh.find_job(who, spec),
+            None => {
+                if sh.jobs.current == 0 {
+                    sh.error(format!("{who}: current: no such job"));
+                    None
+                } else {
+                    Some(sh.jobs.current)
+                }
             }
-        }
+        },
     }
-}
-
-/// What `fg` and `bg` check first: job control is on (still, in a
-/// command substitution, where they find no job of their own), no
-/// options. The operands, or the status to return.
-fn fg_bg_args<'a>(sh: &mut Shell, who: &str, a: &'a [Vec<u8>]) -> Result<&'a [Vec<u8>], i32> {
-    if !sh.job_control() && !(sh.in_comsub && sh.opts.monitor) {
-        sh.error(format!("{who}: no job control"));
-        return Err(1);
-    }
-    let mut i = 1;
-    if let Some(arg) = a.get(1)
-        && arg.len() > 1
-        && arg[0] == b'-'
-    {
-        if arg != b"--" {
-            sh.error(format!(
-                "{who}: {}: invalid option",
-                lossy(&arg[..2.min(arg.len())])
-            ));
-            let text = if who == "fg" {
-                "fg: usage: fg [job_spec]"
-            } else {
-                "bg: usage: bg [job_spec ...]"
-            };
-            usage(text);
-            return Err(2);
-        }
-        i = 2;
-    }
-    Ok(&a[i..])
-}
-
-/// Whether `fg`/`bg` may act on job `id` (bash's `fg_bg` and
-/// `start_job`): it was started with job control, the shell is not a
-/// command substitution, it has not ended.
-fn fg_bg_ok(sh: &mut Shell, who: &str, id: usize) -> bool {
-    let Some(job) = sh.jobs.get(id) else {
-        return false;
-    };
-    if job.pgid == 0 {
-        sh.error(format!("{who}: job {id} started without job control"));
-        return false;
-    }
-    if sh.is_child {
-        sh.error(format!("{who}: no current jobs"));
-        return false;
-    }
-    if job.state() == JobState::Done {
-        sh.error(format!("{who}: job has terminated"));
-        sh.jobs.remove(id);
-        return false;
-    }
-    true
 }
 
 /// `fg [jobspec]`
 pub fn fg(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let args = match fg_bg_args(sh, "fg", a) {
-        Ok(args) => args,
-        Err(st) => return Ok(st),
-    };
+    if !sh.job_control() {
+        sh.error("fg: no job control");
+        return Ok(1);
+    }
     sh.update_jobs();
-    let Some(id) = current_or(sh, "fg", args.first()) else {
+    let Some(id) = current_or(sh, "fg", a) else {
         return Ok(1);
     };
-    if !fg_bg_ok(sh, "fg", id) {
+    if sh.jobs.get(id).is_some_and(|j| j.state() == JobState::Done) {
+        sh.error("fg: job has terminated");
+        sh.jobs.remove(id);
         return Ok(1);
     }
     Ok(sh.foreground_job(id))
@@ -299,29 +226,32 @@ pub fn fg(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 /// `bg [jobspec...]`
 pub fn bg(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let args = match fg_bg_args(sh, "bg", a) {
-        Ok(args) => args,
-        Err(st) => return Ok(st),
-    };
+    if !sh.job_control() {
+        sh.error("bg: no job control");
+        return Ok(1);
+    }
     sh.update_jobs();
-    if args.is_empty() {
-        let Some(id) = current_or(sh, "bg", None) else {
+    let specs: Vec<Vec<u8>> = a[1..].iter().filter(|s| *s != b"--").cloned().collect();
+    if specs.is_empty() {
+        let Some(id) = current_or(sh, "bg", a) else {
             return Ok(1);
         };
-        if !fg_bg_ok(sh, "bg", id) {
-            return Ok(1);
-        }
         return Ok(sh.background_job(id));
     }
     let mut status = 0;
-    for spec in args {
-        match current_or(sh, "bg", Some(spec)) {
-            Some(id) if fg_bg_ok(sh, "bg", id) => {
+    for spec in specs {
+        match sh.find_job("bg", &spec) {
+            Some(id) => {
+                if sh.jobs.get(id).is_some_and(|j| j.state() == JobState::Done) {
+                    sh.error("bg: job has terminated");
+                    status = 1;
+                    continue;
+                }
                 if sh.background_job(id) != 0 {
                     status = 1;
                 }
             }
-            _ => status = 1,
+            None => status = 1,
         }
     }
     Ok(status)
@@ -345,13 +275,7 @@ pub fn disown(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let ids: Vec<usize> = if i < a.len() {
         let mut v = Vec::new();
         for spec in &a[i..] {
-            let pid = !spec.is_empty() && spec.iter().all(u8::is_ascii_digit);
-            let found = if spec.first() == Some(&b'%') || pid {
-                sh.find_job_strict("disown", spec)
-            } else {
-                job_spec(sh, "disown", spec)
-            };
-            match found {
+            match sh.find_job_strict("disown", spec) {
                 Some(id) => v.push(id),
                 None => status = 1,
             }
@@ -440,8 +364,7 @@ impl Shell {
     }
 
     /// Waits until `done` holds, collecting what the children do as it
-    /// happens (with `others`, also until every process substitution
-    /// ended). A
+    /// happens (with `others`, also children that are not jobs). A
     /// trapped signal (or a Ctrl-C that ends the shell) interrupts the
     /// wait: `Err(128 + signal)`. Signals are blocked between the checks
     /// and the sleep, which they end, so none is missed.
@@ -457,8 +380,21 @@ impl Shell {
                 break Err(128 + s);
             }
             self.update_jobs();
-            self.reap_procsubs();
-            let children_left = others && self.procsubs_running();
+            let mut children_left = false;
+            if others {
+                loop {
+                    match sys::wait(-1, true) {
+                        Ok(Some((pid, st))) => {
+                            self.record_status(pid, st);
+                        }
+                        Ok(None) => {
+                            children_left = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
             if done(self) && !children_left {
                 break Ok(());
             }
@@ -549,13 +485,7 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             sh.error(format!("wait: `{}': not a valid identifier", lossy(v)));
             return Ok(1);
         }
-        if sh.vars.unset(v).is_err() {
-            sh.error(format!(
-                "wait: {}: cannot unset: readonly variable",
-                lossy(v)
-            ));
-            return Ok(1);
-        }
+        let _ = sh.vars.unset(v);
     }
     if let Some(st) = wait_inherited(sh, any, &a[i..], pvar.as_deref()) {
         return st;
@@ -619,11 +549,6 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             match sh.jobs.find_pid(pid) {
                 Some(id) => (id, Some(pid)),
                 None => {
-                    if sh.is_procsub(pid)
-                        && let Err(n) = sh.wait_until(false, |sh| !sh.is_procsub(pid))
-                    {
-                        return Ok(n);
-                    }
                     if let Some(&(_, st)) = sh.jobs.saved.iter().rev().find(|(p, _)| *p == pid) {
                         status = st;
                     } else {
