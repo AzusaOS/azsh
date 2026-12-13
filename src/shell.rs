@@ -129,6 +129,8 @@ pub(crate) struct Coproc {
 
 /// A running shell.
 pub struct Shell {
+    /// Whether fresh scripts should retain the system PATH.
+    keep_path: bool,
     /// Variables.
     pub vars: Vars,
     /// Functions.
@@ -249,6 +251,10 @@ impl Shell {
     pub fn new(arg0: Vec<u8>, keep_path: bool) -> Shell {
         use std::os::unix::ffi::OsStringExt;
         let env = std::env::vars_os().map(|(k, v)| (k.into_vec(), v.into_vec()));
+        Self::from_env(arg0, keep_path, env)
+    }
+
+    fn from_env(arg0: Vec<u8>, keep_path: bool, env: impl Iterator<Item = NameValue>) -> Shell {
         let mut vars = Vars::from_env(env);
         let system = vars
             .get(b"PATH")
@@ -280,6 +286,7 @@ impl Shell {
         let mut resolver = Resolver::new(vars.get(b"HOME").map(<[u8]>::to_vec));
         resolver.system = system;
         let mut sh = Shell {
+            keep_path,
             vars,
             funcs: HashMap::new(),
             positional: Vec::new(),
@@ -2317,7 +2324,7 @@ impl Shell {
             }
             // A script without `#!`: run it with this shell, in this
             // (already forked) process, as bash does.
-            return Ok(self.run_script_in_place(path, argv));
+            return Ok(self.run_script_in_place(path, argv, env));
         }
         if std::fs::metadata(os).is_ok_and(|m| m.is_dir()) {
             self.error(format!("{}: Is a directory", lossy(shown)));
@@ -2358,7 +2365,7 @@ impl Shell {
         })
     }
 
-    fn run_script_in_place(&mut self, path: &[u8], argv: &[Vec<u8>]) -> i32 {
+    fn run_script_in_place(&self, path: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> i32 {
         let src = match std::fs::read(std::ffi::OsStr::from_bytes_compat(path)) {
             Ok(s) => s,
             Err(_) => {
@@ -2366,21 +2373,33 @@ impl Shell {
                 return 126;
             }
         };
-        self.funcs.clear();
-        // As rbash: a script runs unrestricted.
-        self.opts.restricted = false;
-        self.arg0 = path.to_vec();
-        self.positional = argv[1..].to_vec();
-        self.opts.interactive = false;
-        self.specials.interactive_shell = false;
-        self.specials.source = path.to_vec();
-        self.specials.input_name = None;
-        self.misc.command_string = false;
-        match self.run_text(&src, TextKind::Script, 1) {
-            Ok(s) => self.finish(s),
-            Err(Flow::Exit(n) | Flow::Return(n) | Flow::Error(n)) => self.finish(n),
-            Err(_) => self.finish(self.status),
+        // Start over with precisely the environment prepared for execve.
+        // In particular, aliases, unexported variables and shell options
+        // from the caller must not survive a successful script launch.
+        let entries = env.iter().filter_map(|entry| {
+            let entry = entry.strip_suffix(b"\0").unwrap_or(entry);
+            let eq = entry.iter().position(|&c| c == b'=')?;
+            Some((entry[..eq].to_vec(), entry[eq + 1..].to_vec()))
+        });
+        let mut script = Self::from_env(path.to_vec(), self.keep_path, entries);
+        script.positional = argv[1..].to_vec();
+        script.specials.source = path.to_vec();
+        // Ignored signal traps survive exec and are visible to `trap`.
+        for (dst, src) in script.traps.sig.iter_mut().zip(&self.traps.sig).skip(1) {
+            if src.as_ref().is_some_and(Vec::is_empty) {
+                *dst = Some(Vec::new());
+            }
         }
+        script.sync_signals();
+        script.import_functions();
+        let status = match script.run_text(&src, TextKind::Script, 1) {
+            Ok(s) | Err(Flow::Exit(s) | Flow::Return(s) | Flow::Error(s)) => s,
+            Err(Flow::Discard(_)) => 1,
+            Err(_) => script.status,
+        };
+        // A successful exec never returns to the caller, even with
+        // execfail or an EXIT trap in the old shell.
+        sys::exit(script.finish(status))
     }
 
     /// The environment of a command: exported variables plus `assigns`.

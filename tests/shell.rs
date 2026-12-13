@@ -490,3 +490,23 @@ fn functions_override_special_builtins_outside_posix_mode() {
         "func\nbuiltin\n"
     );
 }
+
+#[test]
+fn script_fallback_uses_exec_environment() {
+    let script = r#"d=$(/bin/mktemp -d) || exit 1
+trap '/bin/rm -rf "$d"' EXIT
+printf '%s\n' 'echo "$hidden:$shown:$tmp:$1"; g' > "$d/script"
+/bin/chmod +x "$d/script" || exit 1
+hidden=secret; export shown=public; g(){ echo exported; }; export -f g
+tmp=prefix "$d/script" first
+(trap 'echo stale' EXIT; shopt -s execfail; tmp=exec exec "$d/script" last; echo stale)"#;
+    let (o, e, s) = run(script);
+    assert_eq!(
+        (o.as_str(), e.as_str(), s),
+        (
+            ":public:prefix:first\nexported\n:public:exec:last\nexported\n",
+            "",
+            0
+        )
+    );
+}
