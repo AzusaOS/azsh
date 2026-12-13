@@ -351,6 +351,25 @@ impl Shell {
         for part in w {
             match part {
                 WordPart::Lit(s) => self.emit(f, s, ctx, false),
+                // `$@`, as bash: with an `IFS` set, the parameters stay
+                // whole when it holds a space after its first character,
+                // else they are joined with spaces, then split.
+                WordPart::Param(p)
+                    if p.name == b"@"
+                        && p.op == ParamOp::Plain
+                        && p.index.is_none()
+                        && !p.indirect
+                        && self.vars.get(b"IFS").is_some_and(|v| !v.is_empty()) =>
+                {
+                    let ifs = self.ifs();
+                    if ifs[0] != b' ' && ifs.contains(&b' ') {
+                        let quoted = WordPart::DQuote(vec![part.clone()]);
+                        self.expand_parts(std::slice::from_ref(&quoted), f, ctx, false)?;
+                    } else {
+                        let joined = self.positional.join(&b' ');
+                        self.emit(f, &joined, ctx, false);
+                    }
+                }
                 p => self.expand_parts(std::slice::from_ref(p), f, ctx, false)?,
             }
         }
@@ -643,7 +662,9 @@ impl Shell {
                         }
                         _ => {
                             let msg = self.expand_string(w)?;
-                            let msg = if msg.is_empty() {
+                            let msg = if msg.is_empty() && !*colon {
+                                "parameter not set".to_string()
+                            } else if msg.is_empty() {
                                 "parameter null or not set".to_string()
                             } else {
                                 lossy(&msg).into_owned()

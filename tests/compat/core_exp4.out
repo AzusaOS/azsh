@@ -1,0 +1,119 @@
+-- 1
+argv[1] = < abc def ghi jkl >
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+argv[1] = <x abc def ghi jkl y>
+argv[1] = < abc def ghi jkl >
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+-- 2
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = <x>
+argv[2] = <abc>
+argv[3] = <def>
+argv[4] = <ghi>
+argv[5] = <jkl>
+argv[6] = <y>
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+-- 3
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = <x>
+argv[2] = <abc>
+argv[3] = <def>
+argv[4] = <ghi>
+argv[5] = <jkl>
+argv[6] = <y>
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+-- 4
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = <x abc>
+argv[2] = <def ghi>
+argv[3] = <jkl y>
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+-- 5
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = <x>
+argv[2] = <abc>
+argv[3] = <def>
+argv[4] = <ghi>
+argv[5] = <jkl>
+argv[6] = <y>
+argv[1] = <abc>
+argv[2] = <def>
+argv[3] = <ghi>
+argv[4] = <jkl>
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+-- 6
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+argv[1] = <x abc>
+argv[2] = <def ghi>
+argv[3] = <jkl y>
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+argv[1] = < abc>
+argv[2] = <def ghi>
+argv[3] = <jkl >
+core_exp4.sh: line 14: x: parameter not set
+core_exp4.sh: line 16: !: parameter not set
+7: OK
+8: OKa	'	b
+tOK
+tOK
+not
+core_exp4.sh: line 29: ${'x1'%'t'}: bad substitution
+core_exp4.sh: line 30: ${'x1'}: bad substitution
+[exit 1]

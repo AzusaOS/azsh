@@ -2523,7 +2523,10 @@ impl<'a> Parser<'a> {
                 let expr = p.parse_word(Mode::Arith)?;
                 Ok(Some(WordPart::OldArith(expr)))
             }
-            b'\'' if !matches!(mode, Mode::DQuote | Mode::HereDoc) && !self.heredoc => {
+            b'\''
+                if !matches!(mode, Mode::DQuote | Mode::HereDoc)
+                    && !(self.heredoc && self.dq_default) =>
+            {
                 self.pos += 1;
                 self.parse_ansi_c().map(Some)
             }
@@ -2573,7 +2576,7 @@ impl<'a> Parser<'a> {
         if !self.eat(b"}") {
             return Err(e);
         }
-        let text = self.src[start..self.pos].to_vec();
+        let text = ansi_c_as_single(&self.src[start..self.pos]);
         Ok(Some(WordPart::Param(Box::new(Param::new(
             Vec::new(),
             ParamOp::Bad(text),
@@ -2588,6 +2591,8 @@ impl<'a> Parser<'a> {
             (Some(b'#' | b'!'), Some(b'}')) => {}
             (Some(b'#'), Some(b':' | b'-' | b'=' | b'+' | b'?' | b'%' | b'/'))
                 if self.peek_at(2) != Some(b'}') => {}
+            // POSIX mode: `${!?}` is `$!` with `?`, not `${!x}` of `$?`.
+            (Some(b'!'), Some(b'?')) if self.posix => {}
             // `${!-word}`: `$!` with a default (`${!-}` is `${!x}` of `$-`).
             (Some(b'!'), Some(b':' | b'-' | b'=' | b'+' | b'?'))
                 if self.peek_at(2) != Some(b'}') => {}
@@ -2600,6 +2605,29 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             _ => {}
+        }
+        // In double quotes, `${$'x1'}` is `${x1}`, as bash reads it.
+        if self.in_dq_param && self.starts_with(b"$'") {
+            let start = self.pos;
+            self.pos += 2;
+            if let WordPart::Quoted(name) = self.parse_ansi_c()?
+                && is_name(&name)
+            {
+                let mut src = name;
+                src.extend_from_slice(&self.src[self.pos..]);
+                let mut sub = Parser::new(&src).starting_at_line(self.line());
+                (sub.in_dq_param, sub.heredoc, sub.extglob, sub.posix) =
+                    (true, self.heredoc, self.extglob, self.posix);
+                let consumed = src.len() - (self.src.len() - self.pos);
+                let r = sub.parse_braced_param();
+                // Map the position back to this input.
+                if sub.pos >= consumed {
+                    self.pos += sub.pos - consumed;
+                    return r;
+                }
+            }
+            self.pos = start;
+            return self.err("bad substitution");
         }
         let rest = &self.src[self.pos..];
         let name_len = match rest.first() {
@@ -2939,6 +2967,53 @@ fn close_bracket(s: &[u8], open: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// `text` with each `$'...'` (outside other quotes) written as the
+/// single-quoted string it stands for, as bash shows a bad `${...}`.
+fn ansi_c_as_single(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut dq = false;
+    while i < text.len() {
+        match text[i] {
+            b'\\' => {
+                out.extend_from_slice(&text[i..(i + 2).min(text.len())]);
+                i += 2;
+                continue;
+            }
+            b'"' => dq = !dq,
+            b'\'' if !dq => {
+                let end = text[i + 1..]
+                    .iter()
+                    .position(|&b| b == b'\'')
+                    .map_or(text.len(), |e| i + 1 + e + 1);
+                out.extend_from_slice(&text[i..end]);
+                i = end;
+                continue;
+            }
+            b'$' if !dq && text.get(i + 1) == Some(&b'\'') => {
+                let mut p = Parser::new(&text[i + 2..]);
+                if let Ok(WordPart::Quoted(s)) = p.parse_ansi_c() {
+                    out.push(b'\'');
+                    for &b in &s {
+                        if b == b'\'' {
+                            out.extend_from_slice(b"'\\''");
+                        } else {
+                            out.push(b);
+                        }
+                    }
+                    out.push(b'\'');
+                    i += 2 + p.pos;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(text[i]);
+        i += 1;
+    }
+    out
 }
 
 /// A word written as an assignment (`name=value`, `name+=value`): the
