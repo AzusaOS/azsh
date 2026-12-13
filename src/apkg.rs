@@ -239,22 +239,7 @@ impl Mount {
     /// `<root>/<package>/<path>` of the best provider, asking the host
     /// platform, then `linux.any`, then `any.any`.
     pub fn which(&self, path: &[u8]) -> Option<Vec<u8>> {
-        for platform in HOST_PLATFORMS {
-            // An architecture-independent database that cannot be loaded
-            // (ENXIO, EIO) is skipped, as apkg-ctl does.
-            let Ok(entries) = self.provides(path, platform) else {
-                continue;
-            };
-            if let Some(e) = entries.first() {
-                let mut full = self.root.clone();
-                full.push(b'/');
-                full.extend_from_slice(&e.s2);
-                full.push(b'/');
-                full.extend_from_slice(&e.s1);
-                return Some(full);
-            }
-        }
-        None
+        provider(&self.root, |platform| self.provides(path, platform))
     }
 
     /// Every path below `prefix` with its best provider (host platform
@@ -266,19 +251,7 @@ impl Mount {
     /// Every path below `prefix` on `platform` (empty: the host's), with
     /// its best provider, following `APKG_REPLY_MORE`.
     pub fn list_on(&self, prefix: &[u8], flags: u32, platform: &[u8]) -> sys::Result<Vec<Entry>> {
-        let mut out = Vec::new();
-        let mut after = Vec::new();
-        loop {
-            let r = self.call(IOC_LIST, flags, prefix, &after, platform)?;
-            let Some(last) = r.entries.last() else { break };
-            after = last.s1.clone();
-            let more = r.more;
-            out.extend(r.entries);
-            if !more {
-                break;
-            }
-        }
-        Ok(out)
+        pages(|after| self.call(IOC_LIST, flags, prefix, after, platform))
     }
 
     /// Every path below `prefix` that something provides on this machine:
@@ -304,6 +277,50 @@ impl Mount {
         prefix.extend_from_slice(start);
         children(&self.list_host(&prefix, LIST_COLLAPSE), dir_len)
     }
+}
+
+fn provider(
+    root: &[u8],
+    mut provides: impl FnMut(&[u8]) -> sys::Result<Vec<Entry>>,
+) -> Option<Vec<u8>> {
+    for platform in HOST_PLATFORMS {
+        // An architecture-independent database that cannot be loaded
+        // (ENXIO, EIO) is skipped, as apkg-ctl does.
+        let Ok(entries) = provides(platform) else {
+            continue;
+        };
+        if let Some(e) = entries.first() {
+            let mut full = root.to_vec();
+            full.push(b'/');
+            full.extend_from_slice(&e.s2);
+            full.push(b'/');
+            full.extend_from_slice(&e.s1);
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn pages(mut fetch: impl FnMut(&[u8]) -> sys::Result<Reply>) -> sys::Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    let mut after = Vec::new();
+    loop {
+        let r = fetch(&after)?;
+        if r.more {
+            let Some(last) = r.entries.last().filter(|e| e.s1 > after) else {
+                return Err(sys::Error::from_raw_os_error(
+                    oscall::raw::linux::errno::EIO,
+                ));
+            };
+            after = last.s1.clone();
+        }
+        let more = r.more;
+        out.extend(r.entries);
+        if !more {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Merges listings, the first one that has a path winning, sorted.
@@ -410,6 +427,45 @@ mod tests {
             size: 0,
             flags: 0,
         }
+    }
+
+    #[test]
+    fn platform_fallback_and_pagination() {
+        let mut asked = Vec::new();
+        let path = provider(b"/test", |platform| {
+            asked.push(platform.to_vec());
+            match platform {
+                b"" => Ok(vec![]),
+                b"linux.any" => Err(sys::Error::from_raw_os_error(
+                    oscall::raw::linux::errno::EIO,
+                )),
+                _ => Ok(vec![e("bin/tool", "pkg", 0o100755)]),
+            }
+        });
+        assert_eq!(asked, HOST_PLATFORMS);
+        assert_eq!(path.unwrap(), b"/test/pkg/bin/tool");
+        assert!(provider(b"/test", |_| Ok(vec![])).is_none());
+
+        let listing = pages(|after| {
+            let (file, more) = match after {
+                b"" => ("bin/basename", true),
+                b"bin/basename" => ("bin/bash", false),
+                _ => panic!("unexpected cursor {after:?}"),
+            };
+            Ok(Reply {
+                entries: vec![e(file, "pkg", 0o100755)],
+                more,
+            })
+        })
+        .unwrap();
+        assert_eq!(children(&listing, 4), [b"basename".as_slice(), b"bash"]);
+        assert!(
+            pages(|_| Ok(Reply {
+                entries: vec![e("bin/x", "pkg", 0)],
+                more: true
+            }))
+            .is_err()
+        );
     }
 
     #[test]

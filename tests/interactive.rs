@@ -246,15 +246,15 @@ fn prompt_expansion() {
 #[test]
 fn apkg_command_completion() {
     // Needs the apkg daemon; CI has none.
-    if !std::path::Path::new("/pkg/main").exists() {
+    if azsh::apkg::Mount::open_default(None)
+        .and_then(|m| m.which(b"bin/bash"))
+        .is_none()
+    {
         return;
     }
     let d = scratch("apkg");
     let (o, _, _) = run_in(&d, &["-c", "compgen -c bas"], "");
-    if !o.lines().any(|l| l == "bash") {
-        // A mount without bash, or a daemon that is down: nothing to check.
-        return;
-    }
+    assert!(o.lines().any(|l| l == "bash"), "{o}");
     assert!(
         o.lines().all(|l| l.starts_with("bas") && !l.contains('/')),
         "{o}"
