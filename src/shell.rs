@@ -1985,49 +1985,6 @@ impl Shell {
                     assigns.push((a.name.clone(), v));
                     Ok(())
                 })
-            } else if let Some(idx) = &a.index {
-                // `a[0]=1 cmd`: an error; the command still runs (bash).
-                self.error(format!(
-                    "`{}[{}]': not a valid identifier",
-                    lossy(&a.name),
-                    crate::print::word(idx)
-                ));
-                if self.opts.posix {
-                    Err(self.discard_posix_fatal())
-                } else {
-                    Ok(())
-                }
-            } else if let AssignValue::Array(items) = &a.value {
-                // `a=(x y) cmd`: a temporary string `(x y)`.
-                self.expand_array_items(items).map(|items| {
-                    let mut v = b"(".to_vec();
-                    for (i, (k, val, _)) in items.iter().enumerate() {
-                        if i > 0 {
-                            v.push(b' ');
-                        }
-                        if let Some(k) = k {
-                            v.push(b'[');
-                            v.extend_from_slice(k);
-                            v.extend_from_slice(b"]=");
-                        }
-                        v.extend_from_slice(val);
-                    }
-                    v.push(b')');
-                    if a.append {
-                        let mut cur = self.var_scalar(&a.name).unwrap_or_default();
-                        cur.extend_from_slice(&v);
-                        v = cur;
-                    }
-                    if !self
-                        .vars
-                        .var(&a.name)
-                        .is_some_and(|v| v.readonly || v.dynamic || v.nameref)
-                    {
-                        visible.push((a.name.clone(), self.vars.var(&a.name).cloned()));
-                        let _ = self.vars.set(&a.name, v.clone());
-                    }
-                    assigns.push((a.name.clone(), v));
-                })
             } else {
                 self.run_assignment(a).map(drop)
             };
@@ -2074,10 +2031,8 @@ impl Shell {
                     r
                 });
             }
-            // They stay exported (bash).
             for (k, v) in &assigns {
                 self.set_var(k, v.clone())?;
-                self.vars.export(k, true);
             }
             if !self.specials.interactive_shell {
                 return self.run_special_posix(b, cmd, &argv);
@@ -2739,9 +2694,6 @@ impl Shell {
             saved.push((k.clone(), self.vars.var(k).cloned()));
             if self.set_var(k, v.clone()).is_ok() {
                 self.vars.export(k, true);
-                if let Some(var) = self.vars.var_mut(k) {
-                    var.tempenv = true;
-                }
             }
         }
         saved
@@ -2749,12 +2701,6 @@ impl Shell {
 
     fn pop_temp_assigns(&mut self, saved: Vec<(Vec<u8>, Option<crate::vars::Var>)>) {
         for (k, old) in saved.into_iter().rev() {
-            // `x=1 local x`: the local stays.
-            if self.vars.var(&k).is_some_and(|v| !v.tempenv)
-                && self.vars.restore_under_local(&k, &old)
-            {
-                continue;
-            }
             match old {
                 Some(var) => *self.vars.entry(&k) = var,
                 None => {

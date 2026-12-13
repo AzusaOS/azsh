@@ -48,8 +48,6 @@ use std::collections::{BTreeMap, HashMap};
 pub struct Assoc {
     map: HashMap<Vec<u8>, (u64, Vec<u8>)>,
     seq: u64,
-    /// The size of bash's hash table for it; 0 for the usual one.
-    buckets: u32,
 }
 
 /// bash's string hash (FNV-1, 32 bits), and its table size for
@@ -65,23 +63,6 @@ fn bash_hash(s: &[u8]) -> u32 {
 const ASSOC_BUCKETS: u32 = 1024;
 
 impl Assoc {
-    /// An empty array in a table of bash's default size, as bash makes
-    /// when it converts a variable (`declare -A` on a string).
-    pub fn converted() -> Assoc {
-        Assoc {
-            buckets: 128,
-            ..Assoc::default()
-        }
-    }
-
-    /// An empty array with the same table (bash flushes it).
-    pub fn emptied(&self) -> Assoc {
-        Assoc {
-            buckets: self.buckets,
-            ..Assoc::default()
-        }
-    }
-
     /// The value of `key`.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         self.map.get(key).map(|(_, v)| v.as_slice())
@@ -114,15 +95,10 @@ impl Assoc {
 
     /// The elements, in bash's order.
     pub fn iter(&self) -> Vec<(&[u8], &[u8])> {
-        let buckets = if self.buckets == 0 {
-            ASSOC_BUCKETS
-        } else {
-            self.buckets
-        };
         let mut v: Vec<_> = self
             .map
             .iter()
-            .map(|(k, (seq, val))| (bash_hash(k) & (buckets - 1), *seq, k, val))
+            .map(|(k, (seq, val))| (bash_hash(k) & (ASSOC_BUCKETS - 1), *seq, k, val))
             .collect();
         // By bucket; in a bucket, the newest first.
         v.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
@@ -216,9 +192,6 @@ pub struct Var {
     /// An array declared without a value (`declare -a e`) and not
     /// assigned since: `declare -p` shows it without `=()`.
     pub empty_decl: bool,
-    /// Set by an assignment before a function or builtin (bash's
-    /// temporary environment): a `local` of it starts with its value.
-    pub tempenv: bool,
 }
 
 impl Var {
@@ -285,8 +258,6 @@ pub struct Vars {
     map: HashMap<Vec<u8>, Var>,
     /// One per function call that used `local`: what each local hid.
     scopes: Vec<HashMap<Vec<u8>, Option<Var>>>,
-    /// [`Vars::swap_global`] is in effect (`declare -g` under a local).
-    pub global_swapped: bool,
 }
 
 /// How deep namerefs are followed.
@@ -670,22 +641,8 @@ impl Vars {
         let mut out: Vec<Vec<u8>> = self
             .map
             .iter()
+            .filter(|(_, v)| v.exported)
             .filter_map(|(k, v)| {
-                // A local with no value does not hide what it hides (bash
-                // skips invisible variables).
-                let v = if v.value.is_none() {
-                    self.scopes
-                        .iter()
-                        .rev()
-                        .filter_map(|s| s.get(k))
-                        .flatten()
-                        .find(|h| h.value.is_some())?
-                } else {
-                    v
-                };
-                if !v.exported {
-                    return None;
-                }
                 let Some(Value::Str(val)) = &v.value else {
                     return None;
                 };
@@ -758,13 +715,6 @@ impl Vars {
         let old = self.map.get(name).cloned();
         scope.insert(name.to_vec(), old.clone());
         let new = match old {
-            // A variable of the temporary environment: its value is
-            // inherited, exported (bash).
-            Some(v) if v.tempenv => Var {
-                value: v.scalar().map(|s| Value::Str(s.to_vec())),
-                exported: true,
-                ..Var::default()
-            },
             Some(v) if inherit => Var {
                 readonly: false,
                 nameref: false,
@@ -778,21 +728,6 @@ impl Vars {
             },
         };
         self.map.insert(name.to_vec(), new);
-        true
-    }
-
-    /// The temporary environment of a builtin ends while a local made
-    /// by it hides the temporary variable `name`: what that local
-    /// restores when its function returns becomes `old` (what the
-    /// temporary variable hid). Returns `false` if no local hides it.
-    pub fn restore_under_local(&mut self, name: &[u8], old: &Option<Var>) -> bool {
-        let Some(slot) = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name)) else {
-            return false;
-        };
-        if !slot.as_ref().is_some_and(|v| v.tempenv) {
-            return false;
-        }
-        slot.clone_from(old);
         true
     }
 
@@ -814,37 +749,11 @@ impl Vars {
                     None => self.map.remove(name),
                 };
             }
-            // A local stays, unset and without attributes (but exported
-            // when it hides a variable of the temporary environment).
-            Some(i) => {
-                let tempenv = self.scopes[i]
-                    .get(name)
-                    .is_some_and(|h| h.as_ref().is_some_and(|h| h.tempenv));
-                self.map.insert(
-                    name.to_vec(),
-                    Var {
-                        exported: tempenv,
-                        ..Var::default()
-                    },
-                );
-            }
-            None => {
+            _ => {
                 self.map.remove(name);
             }
         }
         Ok(())
-    }
-
-    /// Swaps the visible `name` and the global one hidden under locals;
-    /// a second call swaps them back.
-    pub fn swap_global(&mut self, name: &[u8]) {
-        let Some(slot) = self.scopes.iter_mut().find_map(|s| s.get_mut(name)) else {
-            return;
-        };
-        let cur = self.map.remove(name);
-        if let Some(g) = std::mem::replace(slot, cur) {
-            self.map.insert(name.to_vec(), g);
-        }
     }
 
     /// Runs `f` on the global `name` (`declare -g`): the value outside

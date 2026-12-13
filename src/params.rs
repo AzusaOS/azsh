@@ -1327,11 +1327,7 @@ impl Shell {
         }
         if self.is_assoc(name) {
             if !append {
-                let empty = match self.vars.value(name) {
-                    Some(Value::Assoc(a)) => a.emptied(),
-                    _ => Assoc::default(),
-                };
-                let _ = self.vars.set_value(name, Value::Assoc(empty));
+                let _ = self.vars.set_value(name, Value::Assoc(Assoc::default()));
             }
             let has_keys = items.iter().any(|i| i.0.is_some());
             let mut pending_key: Option<Vec<u8>> = None;
@@ -1399,10 +1395,7 @@ impl Shell {
     }
 
     /// Expands the elements of `name=(...)`.
-    pub(crate) fn expand_array_items(
-        &mut self,
-        items: &[ArrayItem],
-    ) -> Result<Vec<ArrayElem>, Flow> {
+    fn expand_array_items(&mut self, items: &[ArrayItem]) -> Result<Vec<ArrayElem>, Flow> {
         let mut out = Vec::new();
         for it in items {
             match &it.key {
@@ -1552,7 +1545,7 @@ impl Shell {
             if sub == b"@" || sub == b"*" {
                 // The elements go; the (now empty) array stays.
                 let empty = match self.vars.value(base) {
-                    Some(Value::Assoc(a)) => Value::Assoc(a.emptied()),
+                    Some(Value::Assoc(_)) => Value::Assoc(Assoc::default()),
                     Some(Value::Indexed(_)) => Value::Indexed(BTreeMap::new()),
                     _ => {
                         return self
@@ -1818,18 +1811,14 @@ pub fn quote_dq(v: &[u8]) -> Vec<u8> {
 
 /// An associative array key as `declare -p` shows it.
 pub fn quote_key(k: &[u8]) -> Vec<u8> {
-    // bash's `sh_contains_shell_metas`, and a lone `@` or `*`.
-    let metas = k.iter().enumerate().any(|(i, &c)| match c {
-        b' ' | b'\t' | b'\n' | b'\'' | b'"' | b'\\' | b'|' | b'&' | b';' | b'(' | b')' | b'<'
-        | b'>' | b'!' | b'{' | b'}' | b'*' | b'[' | b'?' | b']' | b'^' | b'$' | b'`' => true,
-        b'~' => i == 0 || matches!(k[i - 1], b'=' | b':'),
-        b'#' => i == 0,
-        _ => false,
-    });
-    if k.is_empty() || needs_ansi_c(k) || metas || k == b"@" {
-        quote_dq(k)
-    } else {
+    if !k.is_empty()
+        && !needs_ansi_c(k)
+        && k.iter()
+            .all(|&c| c >= 0x80 || c.is_ascii_alphanumeric() || b"_-.,:+@%/^!".contains(&c))
+    {
         k.to_vec()
+    } else {
+        quote_dq(k)
     }
 }
 

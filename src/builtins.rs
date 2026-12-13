@@ -689,16 +689,8 @@ const LONG_OPTIONS: &[ShellOption] = &[
     (
         "ignoreeof",
         0,
-        // As bash: the option is whether `IGNOREEOF` is set.
-        |s| s.vars.get(b"IGNOREEOF").is_some(),
-        |s, on| {
-            s.opts.ignoreeof = on;
-            if on {
-                let _ = s.vars.set(b"IGNOREEOF", b"10".to_vec());
-            } else {
-                let _ = s.vars.unset(b"IGNOREEOF");
-            }
-        },
+        |s| s.opts.ignoreeof,
+        |s, on| s.opts.ignoreeof = on,
     ),
     (
         "interactive-comments",
