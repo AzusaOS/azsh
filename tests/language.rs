@@ -248,3 +248,50 @@ fn invalid_array_operators_discard_only_the_offending_input_line() {
     assert_eq!(run("set -e\na=(one ; two)\necho skipped").2, 2);
     assert_eq!(run("set -o posix\na=(one ; two)\necho skipped").2, 127);
 }
+
+#[test]
+fn double_quoted_parameter_operands_keep_literal_apostrophes() {
+    let (out, err, code) = run(r#"unset v
+x=expanded
+echo "${v:-'abc $x'}"
+echo "${v:='a b'}"
+echo "$v" "${v:+'$x'}"
+echo "${missing:-'}'}" "${missing:-\q}"
+echo ${missing:-'a b'}
+set -o posix
+echo "${v:+'abc}""#);
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "'abc expanded'\n'a b'\n'a b' 'expanded'\n'}' \\q\na b\n'abc\n",
+            0
+        ),
+        "{err}"
+    );
+    assert_eq!(run(r#"echo "${v:-'abc}""#).2, 2);
+}
+
+#[test]
+fn standalone_negation_uses_empty_command_status() {
+    let (out, err, code) =
+        run("!\necho \"$? ${PIPESTATUS[*]}\"\n! !; echo $?\n! # comment\necho $?");
+    assert_eq!((out.as_str(), code), ("1 0\n0\n1\n", 0), "{err}");
+    assert_eq!(run("!").2, 1);
+    assert_eq!(run("! && true").2, 2);
+    assert_eq!(run("case a in a) !;; esac").2, 2);
+}
+
+#[test]
+fn compound_commands_can_end_brace_substitutions_without_semicolons() {
+    let (out, err, code) = run(r#"set -- one two
+: "${ ( shift ) }"
+echo "$@"
+echo "${ if true; then echo yes; fi }${ ( echo x ) }tail"
+echo "${ { echo group; } }""#);
+    assert_eq!(
+        (out.as_str(), code),
+        ("one two\nyesxtail\ngroup\n", 0),
+        "{err}"
+    );
+    assert_eq!(run("x=${ echo hi }").2, 2);
+}

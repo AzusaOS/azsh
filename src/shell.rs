@@ -485,6 +485,7 @@ impl Shell {
     pub fn run_text(&mut self, src: &[u8], kind: TextKind, first_line: usize) -> Exec {
         let mut parser = Reader::new(src).starting_at_line(first_line);
         loop {
+            parser.set_posix(self.opts.posix);
             match parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob) {
                 Ok(Some(prog)) => {
                     if self.opts.verbose {
@@ -651,6 +652,7 @@ impl Shell {
             let mut need_more = false;
             let consumed = loop {
                 let start = parser.offset();
+                parser.set_posix(self.opts.posix);
                 match parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob) {
                     Ok(Some(prog)) => {
                         if self.opts.verbose {

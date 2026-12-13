@@ -517,6 +517,7 @@ fn print_commands(
         if pretty && blank_line(&src[start.min(src.len())..]) {
             out.push('\n');
         }
+        reader.set_posix(sh.opts.posix);
         let cmd = match reader.next_command_with_extglob(None, sh.shopt.extglob) {
             Ok(Some(c)) => c,
             Ok(None) => break,

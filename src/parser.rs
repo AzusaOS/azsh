@@ -134,6 +134,8 @@ pub struct Parser<'a> {
     pending: Vec<PendingHereDoc>,
     /// Parse extended glob groups as part of ordinary words.
     extglob: bool,
+    /// POSIX quoting rules inside double-quoted parameter expansions.
+    posix: bool,
     /// A syntax error occurred within a current-shell substitution.
     substitution_error: bool,
     /// An operator where an array element should have been.
@@ -187,6 +189,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             pending: Vec::new(),
             extglob: false,
+            posix: false,
             substitution_error: false,
             invalid_array_item: false,
             regex: false,
@@ -214,6 +217,12 @@ impl<'a> Parser<'a> {
     pub fn with_extglob(mut self, enabled: bool) -> Self {
         self.extglob = enabled;
         self
+    }
+
+    fn nested<'b>(&self, src: &'b [u8]) -> Parser<'b> {
+        let mut parser = Parser::new(src).with_extglob(self.extglob);
+        parser.posix = self.posix;
+        parser
     }
 
     /// A parser for `src` that expands the aliases of `aliases`. An alias
@@ -471,7 +480,7 @@ impl<'a> Parser<'a> {
         } else {
             // As bash, a body that does not parse is an error when it is
             // expanded.
-            let mut p = Parser::new(&body).with_extglob(self.extglob);
+            let mut p = self.nested(&body);
             p.heredoc = true;
             match p.parse_word(Mode::HereDoc) {
                 Ok(w) => w,
@@ -619,6 +628,7 @@ impl<'a> Parser<'a> {
                 newline = true;
             } else if !(self.at_eof()
                 || self.peek() == Some(b')')
+                || (brace_sub && self.peek() == Some(b'}'))
                 || self.starts_with(b";;")
                 || self.starts_with(b";&")
                 || self.peek_reserved().is_some_and(|w| ends.contains(&w)))
@@ -665,6 +675,21 @@ impl<'a> Parser<'a> {
             }
             negate = !negate;
             self.skip_blanks();
+            // A bare `!` negates the status of an empty simple command.
+            if matches!(self.peek(), None | Some(b'\n'))
+                || (self.peek() == Some(b';') && !matches!(self.peek_at(1), Some(b';' | b'&')))
+                || (self.peek() == Some(b'&')
+                    && !self.starts_with(b"&&")
+                    && !self.starts_with(b"&>"))
+            {
+                return Ok(Pipeline {
+                    negate,
+                    commands: vec![Command::Simple(SimpleCommand {
+                        line: self.line(),
+                        ..SimpleCommand::default()
+                    })],
+                });
+            }
         }
         if self.eat_reserved(b"time") {
             let mut posix = false;
@@ -1823,6 +1848,10 @@ impl<'a> Parser<'a> {
         let regex = std::mem::take(&mut self.regex);
         // The word of `"${x-word}"` follows double-quote rules.
         let dq_word = mode == Mode::Brace && self.dq_default;
+        // Single quotes in such a word are literal, including any
+        // expansions between them. Outside POSIX mode they still have
+        // to match and protect a literal closing brace.
+        let mut single_in_default = false;
 
         fn flush(parts: &mut Word, lit: &mut Vec<u8>, quoted: bool) {
             if !lit.is_empty() {
@@ -1867,6 +1896,7 @@ impl<'a> Parser<'a> {
             let Some(b) = self.peek() else {
                 let what = match mode {
                     Mode::DQuote => "matching `\"'",
+                    Mode::Brace if single_in_default => "matching `''",
                     Mode::Brace | Mode::BraceSlash => "matching `}'",
                     Mode::Index => "matching `]'",
                     Mode::Arith => "matching `)'",
@@ -1906,7 +1936,7 @@ impl<'a> Parser<'a> {
             match mode {
                 Mode::Normal | Mode::Cond if is_meta(b) => break,
                 Mode::DQuote if b == b'"' => break,
-                Mode::Brace if b == b'}' => break,
+                Mode::Brace if b == b'}' && !single_in_default => break,
                 Mode::BraceSlash if b == b'}' || b == b'/' => break,
                 Mode::Index => {
                     if b == b'[' {
@@ -1943,6 +1973,16 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                             lit.push(b'\\');
                         }
+                        (_, Some(c))
+                            if dq_word && !matches!(c, b'$' | b'`' | b'"' | b'\\' | b'}') =>
+                        {
+                            lit.push(b'\\');
+                            self.pos += 1;
+                            if c != b'\'' || !single_in_default {
+                                lit.push(c);
+                                self.pos += 1;
+                            }
+                        }
                         (Mode::DQuote | Mode::HereDoc | Mode::Arith | Mode::ArithPart, Some(c))
                             if (!matches!(c, b'$' | b'`' | b'"' | b'\\' | b'\n')
                                 || (mode == Mode::HereDoc && c == b'"'))
@@ -1957,6 +1997,16 @@ impl<'a> Parser<'a> {
                             self.pos += 2;
                         }
                     }
+                }
+                b'\'' if dq_word => {
+                    if !self.posix {
+                        if !single_in_default && !self.src[self.pos + 1..].contains(&b'\'') {
+                            return self.eof_err("matching `''");
+                        }
+                        single_in_default = !single_in_default;
+                    }
+                    lit.push(b);
+                    self.pos += 1;
                 }
                 b'\''
                     if matches!(
@@ -2064,6 +2114,7 @@ impl<'a> Parser<'a> {
         let prog = match self.aliases {
             Some(map) => {
                 let mut r = Reader::new(&inner).starting_at_line(line);
+                r.set_posix(self.posix);
                 let mut out = Vec::new();
                 loop {
                     match r.next_command_with_extglob(Some(map), self.extglob) {
@@ -2075,9 +2126,7 @@ impl<'a> Parser<'a> {
             }
             // Lines are counted as in the text around it (`$LINENO`).
             None => {
-                let mut p = Parser::new(&inner)
-                    .with_extglob(self.extglob)
-                    .starting_at_line(line);
+                let mut p = self.nested(&inner).starting_at_line(line);
                 let mut out = Vec::new();
                 loop {
                     match p.next_command() {
@@ -2228,13 +2277,13 @@ impl<'a> Parser<'a> {
                 let mut inner = rest[..end].to_vec();
                 inner.extend_from_slice(b"))");
                 self.pos += end + 1;
-                let mut p = Parser::new(&inner).with_extglob(self.extglob);
+                let mut p = self.nested(&inner);
                 let expr = p.parse_word(Mode::Arith)?;
                 Ok(Some(WordPart::OldArith(expr)))
             }
             b'\''
                 if !matches!(mode, Mode::DQuote | Mode::HereDoc)
-                    && !(self.heredoc && self.dq_default) =>
+                    && !((self.heredoc || self.posix) && self.dq_default) =>
             {
                 self.pos += 1;
                 self.parse_ansi_c().map(Some)
@@ -2322,9 +2371,7 @@ impl<'a> Parser<'a> {
             {
                 let mut src = name;
                 src.extend_from_slice(&self.src[self.pos..]);
-                let mut sub = Parser::new(&src)
-                    .with_extglob(self.extglob)
-                    .starting_at_line(self.line());
+                let mut sub = self.nested(&src).starting_at_line(self.line());
                 (sub.in_dq_param, sub.heredoc) = (true, self.heredoc);
                 let consumed = src.len() - (self.src.len() - self.pos);
                 let r = sub.parse_braced_param();
@@ -2524,7 +2571,7 @@ impl<'a> Parser<'a> {
                 b'$' if matches!(self.peek_at(1), Some(b'{' | b'(')) => {
                     // A nested expansion: skip it whole.
                     self.pos += 1;
-                    let mut p = Parser::new(self.src).with_extglob(self.extglob);
+                    let mut p = self.nested(self.src);
                     p.pos = self.pos;
                     p.parse_dollar(Mode::HereDoc)?;
                     self.pos = p.pos;
@@ -2533,7 +2580,7 @@ impl<'a> Parser<'a> {
                 b'`' => {
                     // `${x:`echo }`}`: skip the substitution whole.
                     self.pos += 1;
-                    let mut p = Parser::new(self.src).with_extglob(self.extglob);
+                    let mut p = self.nested(self.src);
                     p.pos = self.pos;
                     p.parse_backquote(false)?;
                     self.pos = p.pos;
@@ -2545,7 +2592,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let text = &self.src[start..self.pos];
-        let mut p = Parser::new(text).with_extglob(self.extglob);
+        let mut p = self.nested(text);
         p.parse_word(Mode::ArithPart)
     }
 
@@ -2795,6 +2842,7 @@ pub(crate) fn colon_tildes(word: Word) -> Word {
 /// call, so that aliases defined by one command apply from the next one.
 pub struct Reader {
     buf: Vec<u8>,
+    posix: bool,
     pos: usize,
     /// How much longer the buffer is than the input before `pos`.
     delta: isize,
@@ -2815,6 +2863,7 @@ impl Reader {
     pub fn new(src: &[u8]) -> Self {
         Reader {
             buf: src.to_vec(),
+            posix: false,
             pos: 0,
             delta: 0,
             spans: Vec::new(),
@@ -2843,6 +2892,11 @@ impl Reader {
     /// The text of the last command read (aliases expanded).
     pub fn last_text(&self) -> &[u8] {
         &self.buf[self.last.min(self.pos)..self.pos]
+    }
+
+    /// Sets the quoting rules to use for the next complete command.
+    pub fn set_posix(&mut self, posix: bool) {
+        self.posix = posix;
     }
 
     /// Whether the last syntax error was inside `${ list; }` or `${| list; }`.
@@ -2884,6 +2938,7 @@ impl Reader {
     ) -> R<Option<Program>> {
         loop {
             let mut p = Parser::new(&self.buf).with_extglob(extglob);
+            p.posix = self.posix;
             p.line_cache.set(self.line_at);
             p.pos = self.pos;
             if let Some(map) = aliases.filter(|m| !m.is_empty()) {
