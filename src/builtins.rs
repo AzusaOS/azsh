@@ -1256,7 +1256,7 @@ fn type_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     }
                     Kind::Builtin => format!("{n} is a shell builtin\n"),
                     Kind::File(f) => {
-                        if !all && sh.resolver.entries().any(|(k, v)| k == name && *v == f) {
+                        if !all && sh.resolver.get(name).as_ref() == Some(&f) {
                             format!("{n} is hashed ({})\n", lossy(&f))
                         } else {
                             format!("{n} is {}\n", lossy(&f))
@@ -1396,32 +1396,27 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         if forget {
             return Ok(0);
         }
-        let mut list_v: Vec<_> = sh
-            .resolver
-            .entries()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        if list_v.is_empty() {
+        let mut entries = sh.resolver.entries().peekable();
+        if entries.peek().is_none() {
             return Ok(if list {
                 0
             } else {
                 out(b"hash: hash table empty\n")
             });
         }
-        list_v.sort();
         let mut buf = Vec::new();
         if !list {
             buf.extend_from_slice(b"hits\tcommand\n");
         }
-        for (k, v) in list_v {
+        for (k, v) in entries {
             if list {
                 buf.extend_from_slice(b"builtin hash -p ");
-                buf.extend_from_slice(&v);
+                buf.extend_from_slice(v);
                 buf.push(b' ');
-                buf.extend_from_slice(&k);
+                buf.extend_from_slice(k);
             } else {
-                buf.extend_from_slice(format!("{:4}\t", sh.resolver.hits(&k)).as_bytes());
-                buf.extend_from_slice(&v);
+                buf.extend_from_slice(format!("{:4}\t", sh.resolver.hits(k)).as_bytes());
+                buf.extend_from_slice(v);
             }
             buf.push(b'\n');
         }

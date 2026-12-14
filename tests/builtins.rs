@@ -1269,3 +1269,12 @@ fn posix_reserved_words_precede_aliases() {
         0,
     );
 }
+
+#[test]
+fn command_hash_listing_follows_bucket_order() {
+    check(
+        "hash -p /first sh; hash -p /second bash; hash -p /third foo; hash -l",
+        "builtin hash -p /third foo\nbuiltin hash -p /first sh\nbuiltin hash -p /second bash\n",
+        0,
+    );
+}

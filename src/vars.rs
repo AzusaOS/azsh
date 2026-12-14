@@ -105,16 +105,22 @@ impl Assoc {
 
     /// The elements, in bash's order.
     pub fn iter(&self) -> Vec<(&[u8], &[u8])> {
+        self.ordered(ASSOC_BUCKETS)
+            .map(|(k, val)| (k.as_slice(), val.as_slice()))
+            .collect()
+    }
+
+    /// The command hash table uses the same ordering but fewer buckets.
+    pub(crate) fn ordered(&self, buckets: u32) -> impl Iterator<Item = (&Vec<u8>, &Vec<u8>)> {
+        debug_assert!(buckets.is_power_of_two());
         let mut v: Vec<_> = self
             .map
             .iter()
-            .map(|(k, (seq, val))| (bash_hash(k) & (ASSOC_BUCKETS - 1), *seq, k, val))
+            .map(|(k, (seq, val))| (bash_hash(k) & (buckets - 1), *seq, k, val))
             .collect();
         // By bucket; in a bucket, the newest first.
         v.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-        v.into_iter()
-            .map(|(_, _, k, val)| (k.as_slice(), val.as_slice()))
-            .collect()
+        v.into_iter().map(|(_, _, k, val)| (k, val))
     }
 }
 

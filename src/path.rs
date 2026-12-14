@@ -164,7 +164,7 @@ pub(crate) fn expand_env(env: &mut [Vec<u8>], system: &[Vec<u8>]) {
 /// `hash` does.
 #[derive(Debug, Default)]
 pub struct Resolver {
-    hash: HashMap<Vec<u8>, Vec<u8>>,
+    hash: crate::vars::Assoc,
     /// How many times each remembered location was used (`hash`).
     hits: HashMap<Vec<u8>, u32>,
     /// Entries found after a current-directory component. That component
@@ -190,7 +190,7 @@ impl Resolver {
 
     /// Forgets every remembered location (`hash -r`, or `PATH` changed).
     pub fn clear(&mut self) {
-        self.hash.clear();
+        self.hash = Default::default();
         self.check_dot.clear();
         self.hits.clear();
     }
@@ -209,7 +209,7 @@ impl Resolver {
 
     /// Sets the use count of `name` (`hash name` starts it at 0).
     pub fn set_hits(&mut self, name: &[u8], n: u32) {
-        if self.hash.contains_key(name) {
+        if self.hash.get(name).is_some() {
             self.hits.insert(name.to_vec(), n);
         }
     }
@@ -218,17 +218,17 @@ impl Resolver {
     pub fn remove(&mut self, name: &[u8]) -> bool {
         self.check_dot.remove(name);
         self.hits.remove(name);
-        self.hash.remove(name).is_some()
+        self.hash.remove(name)
     }
 
     /// The remembered location of `name`.
     pub fn get(&self, name: &[u8]) -> Option<Vec<u8>> {
-        self.hash.get(name).cloned()
+        self.hash.get(name).map(<[u8]>::to_vec)
     }
 
-    /// The remembered locations.
+    /// The remembered locations in the order printed by `hash`.
     pub fn entries(&self) -> impl Iterator<Item = (&Vec<u8>, &Vec<u8>)> {
-        self.hash.iter()
+        self.hash.ordered(256)
     }
 
     /// The apkg mount, if there is one.
@@ -274,7 +274,7 @@ impl Resolver {
             // Relative entries refer to a different file after cd.
             if (!check_hash && p.starts_with(b"/")) || sys::is_executable(p) {
                 *self.hits.entry(name.to_vec()).or_default() += 1;
-                return Some(p.clone());
+                return Some(p.to_vec());
             }
             self.remove(name);
         }
