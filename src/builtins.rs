@@ -521,8 +521,16 @@ const LONG_OPTIONS: &[ShellOption] = &[
     (
         "ignoreeof",
         0,
-        |s| s.opts.ignoreeof,
-        |s, on| s.opts.ignoreeof = on,
+        |s| s.vars.get(b"IGNOREEOF").is_some(),
+        |s, on| {
+            // Setting the option resets even an existing numeric limit.
+            if on {
+                let _ = s.set_var(b"IGNOREEOF", b"10");
+            } else {
+                s.vars.remove_transient(b"IGNOREEOF");
+                s.opts.ignoreeof = false;
+            }
+        },
     ),
     (
         "interactive-comments",

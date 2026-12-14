@@ -372,6 +372,7 @@ impl Shell {
             subshell_counted: false,
         };
         sh.specials.shell_name = sh.arg0.clone();
+        sh.opts.ignoreeof = sh.vars.get(b"IGNOREEOF").is_some();
         sh.init_vars();
         if let Some(value) = sh.vars.get(b"BASH_XTRACEFD").map(<[u8]>::to_vec) {
             sh.set_xtrace_fd(Some(&value));
@@ -2769,6 +2770,9 @@ impl Shell {
             .iter()
             .any(|(name, _)| name == b"POSIXLY_CORRECT");
         for (k, old) in saved.vars.into_iter().rev() {
+            if k == b"IGNOREEOF" {
+                self.opts.ignoreeof = old.as_ref().is_some_and(|v| v.value.is_some());
+            }
             match old {
                 Some(var) => *self.vars.entry(&k) = var,
                 None => {
@@ -2906,6 +2910,7 @@ impl Shell {
         }
         let restore_posix = self.vars.is_local(b"POSIXLY_CORRECT");
         self.vars.pop_scope();
+        self.opts.ignoreeof = self.vars.get(b"IGNOREEOF").is_some();
         if restore_posix {
             self.sync_posix_variable();
         }

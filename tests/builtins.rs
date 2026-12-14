@@ -81,6 +81,25 @@ fn check_interactive(script: &str, stdout: &str) {
 }
 
 #[test]
+fn ignoreeof_tracks_assignments_and_local_option_restoration() {
+    check(
+        r#"
+IGNOREEOF=0
+[[ -o ignoreeof ]] && echo enabled
+f() { local -; set +o ignoreeof; echo "${IGNOREEOF-unset}"; }
+f
+echo "$IGNOREEOF"
+unset IGNOREEOF
+[[ ! -o ignoreeof ]] && echo disabled
+set -o ignoreeof
+echo "$IGNOREEOF"
+"#,
+        "enabled\nunset\n10\ndisabled\n10\n",
+        0,
+    );
+}
+
+#[test]
 fn exit_trap_observes_terminating_function_once() {
     check(
         r#"

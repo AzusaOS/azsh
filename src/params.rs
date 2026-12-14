@@ -1397,6 +1397,8 @@ impl Shell {
         self.vars.set(name, value)?;
         if resolved == b"POSIXLY_CORRECT" {
             crate::builtins::set_posix(self, true);
+        } else if resolved == b"IGNOREEOF" {
+            self.opts.ignoreeof = true;
         } else if resolved == b"BASH_XTRACEFD" {
             let value = self.vars.get(resolved).map(<[u8]>::to_vec);
             self.set_xtrace_fd(value.as_deref());
@@ -1963,6 +1965,8 @@ impl Shell {
         }
         if resolved == b"POSIXLY_CORRECT" {
             crate::builtins::set_posix(self, false);
+        } else if resolved == b"IGNOREEOF" {
+            self.opts.ignoreeof = false;
         } else if resolved == b"BASH_XTRACEFD" {
             self.set_xtrace_fd(None);
         }
