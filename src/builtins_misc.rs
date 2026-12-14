@@ -1130,8 +1130,9 @@ pub fn coproc(sh: &mut Shell, name: &[u8], body: &Command) -> Exec {
                 .var(sh.vars.resolve(name))
                 .is_some_and(|v| v.readonly)
             {
-                sh.error(format!("{}: readonly variable", lossy(name)));
-                return Ok(0);
+                return sh
+                    .report_error(format!("{}: readonly variable", lossy(name)))
+                    .map_or(Ok(0), Err);
             }
             let bound = sh
                 .set_array_var(

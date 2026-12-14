@@ -585,6 +585,10 @@ declare -p stream_PID || echo removed"#);
         "{err}"
     );
     assert!(!err.contains("worker_PID: readonly variable"), "{err}");
+
+    let (out, err, status) = run("readonly worker; set -e; coproc worker { :; }; echo skipped");
+    assert_eq!((out.as_str(), status), ("", 1), "{err}");
+    assert!(err.contains("worker: readonly variable"), "{err}");
 }
 
 #[test]
