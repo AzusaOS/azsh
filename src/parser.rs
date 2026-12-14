@@ -135,6 +135,8 @@ pub struct Parser<'a> {
     pending: Vec<PendingHereDoc>,
     /// At a true EOF, an unterminated here-document still supplies input.
     final_input: bool,
+    /// While reading incrementally, the next line is here-document text.
+    waiting_for_heredoc: bool,
     /// A closing parenthesis may follow a here-document delimiter.
     in_substitution: bool,
     warnings: Vec<(usize, String)>,
@@ -196,6 +198,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             pending: Vec::new(),
             final_input: false,
+            waiting_for_heredoc: false,
             in_substitution: false,
             warnings: Vec::new(),
             extglob: false,
@@ -473,6 +476,7 @@ impl<'a> Parser<'a> {
                     self.warnings.push(warn(end_line));
                     break;
                 }
+                self.waiting_for_heredoc = true;
                 return self.eof_err(&format!(
                     "here-document delimiter `{}'",
                     String::from_utf8_lossy(&hd.delim)
@@ -3100,6 +3104,7 @@ pub(crate) fn colon_tildes(word: Word) -> Word {
 pub struct Reader {
     buf: Vec<u8>,
     final_input: bool,
+    pub(crate) waiting_for_heredoc: bool,
     warnings: Vec<(usize, String)>,
     /// Saved only when aliases change the input named in diagnostics.
     original: Option<Vec<u8>>,
@@ -3126,6 +3131,7 @@ impl Reader {
         Reader {
             buf: src.to_vec(),
             final_input: true,
+            waiting_for_heredoc: false,
             warnings: Vec::new(),
             original: None,
             posix: false,
@@ -3153,6 +3159,21 @@ impl Reader {
     /// How far the reader has read, in bytes of the input it was given.
     pub fn offset(&self) -> usize {
         (self.pos as isize - self.delta).max(0) as usize
+    }
+
+    /// The next source line and the unparsed input starting there.
+    pub(crate) fn remaining_input(&self) -> (usize, &[u8]) {
+        (self.line_at.1, &self.buf[self.pos..])
+    }
+
+    /// Advance over input read separately for history expansion.
+    pub(crate) fn advance_input(&mut self, bytes: usize, expanded: &[u8]) {
+        let end = self.pos + bytes;
+        // A discarded expansion (including :p) consumes input, but
+        // does not advance the script line number.
+        let lines = expanded.iter().filter(|&&b| b == b'\n').count();
+        self.line_at = (end, self.line_at.1 + lines);
+        self.pos = end;
     }
 
     /// The text of the last command read (aliases expanded).
@@ -3246,6 +3267,7 @@ impl Reader {
             let Some(sp) = p.splice.take() else {
                 self.splices = 0;
                 self.warnings = std::mem::take(&mut p.warnings);
+                self.waiting_for_heredoc = p.waiting_for_heredoc;
                 if r.is_ok() {
                     self.last = self.pos;
                     self.pos = p.pos;

@@ -134,6 +134,17 @@ fn complete_specs() {
 }
 
 #[test]
+fn history_print_uses_custom_event_characters() {
+    let d = scratch("history-print");
+    let (out, err, status) = c(
+        &d,
+        "history -s echo hi; histchars='@^#'; history -p '@@' '!!' '@@:$'",
+    );
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out, "echo hi\n!!\nhi\n");
+}
+
+#[test]
 fn history_insert_respects_filters_and_size() {
     let d = scratch("history-insert");
     let (o, e, status) = c(
@@ -405,5 +416,48 @@ fn fc_and_history_operands() {
             "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]",
             "exit",
         ]
+    );
+}
+
+#[test]
+fn script_history_loads_expands_and_saves_complete_commands() {
+    let d = scratch("script-history");
+    let script = "HISTFILE=hist\nHISTIGNORE='history*:#*'\nset -o history\nset -H\n\
+                  echo one\nfor i in x y; do\n\techo !!\ndone\nhistory\n";
+    std::fs::write(d.join("script"), script).unwrap();
+    for (args, input) in [
+        (&["script"][..], ""),
+        (&["-c", script][..], ""),
+        (&[][..], script),
+    ] {
+        std::fs::write(d.join("hist"), "echo old\n").unwrap();
+        let (out, err, status) = run_in(&d, args, input);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(err, "\techo echo one\n");
+        assert_eq!(
+            out,
+            "one\necho one\necho one\n    1  echo old\n    2  set -H\n    3  echo one\n    4  for i in x y; do \techo echo one; done\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("hist")).unwrap(),
+            "echo old\nset -H\necho one\nfor i in x y; do \techo echo one; done\n"
+        );
+    }
+}
+
+#[test]
+fn script_history_skips_heredoc_bodies_and_nested_input() {
+    let d = scratch("script-history-literal");
+    let script = "HISTFILE=hist\nset -o history\nset -H\necho start\n\
+                  cat <<EOF\n!!\nEOF\neval 'echo !!'\nset +H\necho !!\nset +o history\n";
+    std::fs::write(d.join("hist"), "echo old\n").unwrap();
+    let (out, err, code) = run_in(&d, &[], script);
+    assert_eq!(
+        (out.as_str(), err.as_str(), code),
+        ("start\n!!\n!!\n!!\n", "", 0)
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("hist")).unwrap(),
+        "echo old\n"
     );
 }

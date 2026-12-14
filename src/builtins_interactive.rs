@@ -96,8 +96,20 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if flags.contains(&b'p') {
         let mut st = sh.edit.hist_exp.clone();
         let mut status = 0;
+        // Outside history expansion, '#' is ordinary text for -p.
+        let chars = sh
+            .vars
+            .get(b"histchars")
+            .or_else(|| (!sh.edit.hist_expand).then_some(&b"!^"[..]));
         for arg in rest {
-            match history::expand(arg, &sh.edit.history.entries, sh.edit.history.base, &mut st) {
+            match history::expand_with_options(
+                arg,
+                &sh.edit.history.entries,
+                sh.edit.history.base,
+                &mut st,
+                sh.opts.posix,
+                chars,
+            ) {
                 Ok(Expanded::Unchanged) => {
                     out(arg);
                     out(b"\n");

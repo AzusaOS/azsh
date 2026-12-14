@@ -515,12 +515,35 @@ impl Shell {
     /// Runs all of `src`, one complete command at a time; `kind` says
     /// what its errors end.
     pub fn run_text(&mut self, src: &[u8], kind: TextKind, first_line: usize) -> Exec {
-        let mut parser = Reader::new(src).starting_at_line(first_line);
+        let mut source = Reader::new(src).starting_at_line(first_line);
         loop {
+            // Only top-level input is eligible. The text of an eval,
+            // trap or sourced file must never be history-expanded again.
+            let history = self.edit.history_on
+                && (kind == TextKind::Script
+                    || kind == TextKind::CommandString && self.edit.history_enabled_by_command);
+            let mut expanded;
+            let parser = if history {
+                let (line, rest) = source.remaining_input();
+                let mut lines = rest.split_inclusive(|&b| b == b'\n');
+                let (n, text) = crate::edit::script_input(self, line, |buf| {
+                    if let Some(next) = lines.next() {
+                        buf.extend_from_slice(next);
+                    }
+                });
+                if n == 0 {
+                    return Ok(self.status);
+                }
+                source.advance_input(n, &text);
+                expanded = Reader::new(&text).starting_at_line(line);
+                &mut expanded
+            } else {
+                &mut source
+            };
             parser.set_posix(self.opts.posix);
             parser.encoding = self.encoding();
             let command = parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob);
-            self.parser_warnings(&parser);
+            self.parser_warnings(parser);
             match command {
                 Ok(Some(prog)) => {
                     if self.opts.verbose {
@@ -529,13 +552,14 @@ impl Shell {
                     if self.opts.noexec {
                         continue;
                     }
+                    let last_line = parser.last_line();
                     // The last command of `-c` may replace the shell.
                     let ending = kind == TextKind::CommandString
                         && !self.is_child
-                        && src[parser.offset().min(src.len())..]
+                        && src[source.offset().min(src.len())..]
                             .iter()
                             .all(u8::is_ascii_whitespace);
-                    let previous = std::mem::replace(&mut self.compound_line, parser.last_line());
+                    let previous = std::mem::replace(&mut self.compound_line, last_line);
                     let r = if ending {
                         self.run_program_ending(&prog, false)
                     } else {
@@ -565,9 +589,10 @@ impl Shell {
                         return Err(Flow::Exit(self.status));
                     }
                 }
+                Ok(None) if history => continue,
                 Ok(None) => return Ok(self.status),
                 Err(e) => {
-                    self.syntax_error_in(&e, &parser);
+                    self.syntax_error_in(&e, parser);
                     if !self.opts.errexit && parser.recover_compound_assignment() {
                         if self.opts.posix {
                             return Err(self.fatal());
@@ -683,6 +708,15 @@ impl Shell {
                     }
                     crate::edit::Read::Exit(n) => return self.finish(n),
                 }
+            } else if self.edit.history_on && buf.is_empty() {
+                let (n, text) = crate::edit::script_input(self, first_line, |line| {
+                    read_line(fd, line);
+                });
+                if n > 0 && text.is_empty() {
+                    continue;
+                }
+                buf = text;
+                eof = n == 0 || !buf.ends_with(b"\n");
             } else if !read_line(fd, &mut buf) {
                 eof = true;
             }
@@ -792,6 +826,9 @@ impl Shell {
             Err(Flow::Exit(n)) => n,
             _ => status,
         };
+        if !self.is_child && !self.specials.interactive_shell {
+            crate::edit::save(self);
+        }
         // A new EXIT trap installed during the action must not run
         // again as the stack unwinds to finish().
         self.traps.sig[0] = None;

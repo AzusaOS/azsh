@@ -127,7 +127,7 @@ impl History {
 
     /// Adds a line as `filter` says. Returns whether it was added.
     pub fn add(&mut self, line: &[u8], filter: &Filter) -> bool {
-        if line.iter().all(u8::is_ascii_whitespace) {
+        if line.is_empty() {
             return false;
         }
         if filter.ignore_space && line[0] == b' ' {
@@ -216,7 +216,10 @@ impl History {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.times.clear();
+        self.base = 1;
         self.saved = 0;
+        self.stifled = false;
+        self.last_added = false;
     }
 
     /// Adds the entries of a history file's contents: `#` and digits is
@@ -329,56 +332,95 @@ pub fn truncate_lines(data: &[u8], max: usize) -> &[u8] {
     data
 }
 
-/// Splits a command line into the words history expansion counts:
-/// blank-separated, quotes kept together, and runs of `;&|<>()` on their
-/// own.
+/// History word designators count shell operators separately but keep
+/// quotes, substitutions and extended patterns in their original words.
 pub fn split_words(line: &[u8]) -> Vec<Vec<u8>> {
+    word_ranges(line, None)
+        .into_iter()
+        .map(|r| line[r].to_vec())
+        .collect()
+}
+
+fn word_ranges(line: &[u8], comment: Option<u8>) -> Vec<std::ops::Range<usize>> {
     let mut words = Vec::new();
-    let mut cur = Vec::new();
     let mut i = 0;
-    let meta = |c: u8| b";&|<>()".contains(&c);
     while i < line.len() {
-        let c = line[i];
-        if c.is_ascii_whitespace() {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            i += 1;
-        } else if meta(c) {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            let s = i;
-            while i < line.len() && meta(line[i]) {
-                i += 1;
-            }
-            words.push(line[s..i].to_vec());
-        } else if c == b'\\' {
-            cur.push(c);
-            if let Some(&n) = line.get(i + 1) {
-                cur.push(n);
-            }
-            i += 2;
-        } else if c == b'\'' || c == b'"' || c == b'`' {
-            let s = i;
-            i += 1;
-            while i < line.len() && line[i] != c {
-                if line[i] == b'\\' && c != b'\'' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i = (i + 1).min(line.len());
-            cur.extend_from_slice(&line[s..i]);
-        } else {
-            cur.push(c);
-            i += 1;
+        if comment == Some(line[i]) {
+            break;
         }
-    }
-    if !cur.is_empty() {
-        words.push(cur);
+        if line[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < line.len() {
+            let c = line[i];
+            if c.is_ascii_whitespace() {
+                break;
+            }
+            if c == b'\\' {
+                i = (i + 2).min(line.len());
+            } else if matches!(c, b'\'' | b'"' | b'`') {
+                i = group_end(line, i + 1, c);
+            } else if b"$<>?*+@!".contains(&c) && line.get(i + 1) == Some(&b'(') {
+                i = group_end(line, i + 2, b')');
+            } else if b";&|<>()".contains(&c) {
+                // A descriptor number is part of a redirection: `2>`,
+                // `2>&1`, `3<&-`. The filename is a separate word.
+                if i > start
+                    && !(matches!(c, b'<' | b'>') && line[start..i].iter().all(u8::is_ascii_digit))
+                {
+                    break;
+                }
+                i += operator_len(&line[i..]);
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        words.push(start..i);
     }
     words
+}
+
+fn operator_len(text: &[u8]) -> usize {
+    match text {
+        [b'>' | b'<', b'&', b'-', ..] => 3,
+        [b'>' | b'<', b'&', rest @ ..] => {
+            2 + rest.iter().take_while(|c| c.is_ascii_digit()).count()
+        }
+        [b'<', b'<', b'<' | b'-', ..] => 3,
+        [b'>', b'>' | b'|', ..]
+        | [b'<', b'<', ..]
+        | [b'&', b'&' | b'>', ..]
+        | [b';', b';', ..]
+        | [b'|', b'|', ..] => 2,
+        _ => 1,
+    }
+}
+
+/// Scan a quoted or parenthesized part without evaluating it. Keep an
+/// explicit stack so nested substitutions cannot exhaust the call stack.
+fn group_end(line: &[u8], mut i: usize, end: u8) -> usize {
+    let mut ends = vec![end];
+    while let (Some(&c), Some(&end)) = (line.get(i), ends.last()) {
+        i += 1;
+        if c == end {
+            ends.pop();
+        } else if end != b'\'' {
+            if c == b'\\' {
+                i = (i + 1).min(line.len());
+            } else if c == b'$' && line.get(i) == Some(&b'(') {
+                i += 1;
+                ends.push(b')');
+            } else if end == b')' && c == b'(' {
+                ends.push(b')');
+            } else if (end == b')' && matches!(c, b'\'' | b'"')) || c == b'`' {
+                ends.push(c);
+            }
+        }
+    }
+    i
 }
 
 /// What history expansion remembers between lines: the last `:s`
@@ -389,6 +431,8 @@ pub struct ExpandState {
     pub subst: Option<(Vec<u8>, Vec<u8>)>,
     /// Last `!?string?` searched for.
     pub search: Vec<u8>,
+    /// Last word found by `!?text?`, for `!%` on a later line.
+    pub search_word: Vec<u8>,
 }
 
 /// The result of history expansion of a line.
@@ -409,6 +453,8 @@ struct Exp<'a> {
     base: usize,
     st: &'a mut ExpandState,
     print: bool,
+    event_char: u8,
+    comment: Option<u8>,
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -421,14 +467,14 @@ impl Exp<'_> {
     }
 
     /// An event: returns the line it designates.
-    fn event(&mut self, sofar: &[u8]) -> Result<Vec<u8>, String> {
+    fn event(&mut self, sofar: &[u8], dquote: bool) -> Result<Vec<u8>, String> {
         let start = self.i - 1;
         let last = || self.hist.last().cloned();
         let not_found = |s: &[u8]| format!("{}: event not found", lossy(s));
         match self.peek() {
-            Some(b'!') => {
+            Some(c) if c == self.event_char => {
                 self.i += 1;
-                last().ok_or_else(|| not_found(b"!!"))
+                last().ok_or_else(|| not_found(&self.line[start..self.i]))
             }
             Some(b'#') => {
                 self.i += 1;
@@ -471,13 +517,25 @@ impl Exp<'_> {
                 if q.is_empty() {
                     q = self.st.search.clone();
                 }
-                self.st.search = q.clone();
-                self.hist
+                let (entry, pos) = self
+                    .hist
                     .iter()
                     .rev()
-                    .find(|e| contains(e, &q))
-                    .cloned()
-                    .ok_or_else(|| not_found(&self.line[start..self.i]))
+                    .find_map(|entry| {
+                        if q.is_empty() {
+                            return None;
+                        }
+                        let pos = entry.windows(q.len()).rposition(|word| word == q)?;
+                        Some((entry, pos))
+                    })
+                    .ok_or_else(|| not_found(&self.line[start..self.i]))?;
+                self.st.search = q;
+                self.st.search_word = word_ranges(entry, self.comment)
+                    .into_iter()
+                    .find(|r| r.contains(&pos))
+                    .map(|r| entry[r].to_vec())
+                    .unwrap_or_default();
+                Ok(entry.clone())
             }
             // `!$`, `!^`, `!*`, `!:...`: words of the previous command.
             Some(b'$' | b'^' | b'*' | b':' | b'%') => {
@@ -485,10 +543,11 @@ impl Exp<'_> {
             }
             _ => {
                 let s = self.i;
-                while self
-                    .peek()
-                    .is_some_and(|c| !c.is_ascii_whitespace() && !b":;&|<>()\"'`".contains(&c))
-                {
+                while self.peek().is_some_and(|c| {
+                    !c.is_ascii_whitespace()
+                        && !b":;&|<>()^$*-%".contains(&c)
+                        && !(dquote && c == b'"')
+                }) {
                     self.i += 1;
                 }
                 let q = &self.line[s..self.i];
@@ -530,7 +589,7 @@ impl Exp<'_> {
         if colon {
             self.i += 1;
         }
-        let words = split_words(ev);
+        let words = word_ranges(ev, self.comment);
         let last = words.len().saturating_sub(1);
         let bad = |s: &Self| format!("{}: bad word specifier", lossy(&s.line[save..s.i]));
         let (from, to): (usize, Option<usize>) = match c {
@@ -543,13 +602,11 @@ impl Exp<'_> {
             }
             b'%' => {
                 self.i += 1;
-                let w = self.st.search.clone();
-                return Ok(Some(
-                    words
-                        .into_iter()
-                        .find(|x| contains(x, &w))
-                        .unwrap_or_default(),
-                ));
+                return Ok(Some(self.st.search_word.clone()));
+            }
+            b'$' => {
+                self.i += 1;
+                (last, Some(last))
             }
             _ => {
                 let from = match c {
@@ -557,18 +614,11 @@ impl Exp<'_> {
                         self.i += 1;
                         1
                     }
-                    b'$' => {
-                        self.i += 1;
-                        last
-                    }
                     b'-' => 0,
-                    _ => self.number().unwrap_or(0),
+                    _ => self.number().ok_or_else(|| bad(self))?,
                 };
                 if self.peek() == Some(b'*') {
                     self.i += 1;
-                    if from > last {
-                        return Ok(Some(Vec::new()));
-                    }
                     (from, Some(last))
                 } else if self.peek() == Some(b'-') {
                     self.i += 1;
@@ -577,17 +627,19 @@ impl Exp<'_> {
                             self.i += 1;
                             Some(last)
                         }
-                        Some(d) if d.is_ascii_digit() => self.number(),
+                        Some(d) if d.is_ascii_digit() => {
+                            Some(self.number().ok_or_else(|| bad(self))?)
+                        }
                         Some(b'^') => {
                             self.i += 1;
                             Some(1)
                         }
                         // `x-`: up to the word before the last.
                         _ => {
-                            if last == 0 {
-                                return Err(bad(self));
+                            if from == last {
+                                return Ok(Some(Vec::new()));
                             }
-                            Some(last - 1)
+                            last.checked_sub(1)
                         }
                     };
                     (from, to)
@@ -600,38 +652,38 @@ impl Exp<'_> {
         if from > to || to >= words.len() {
             return Err(bad(self));
         }
-        Ok(Some(words[from..=to].join(&b' ')))
+        Ok(Some(
+            words[from..=to]
+                .iter()
+                .map(|r| &ev[r.clone()])
+                .collect::<Vec<_>>()
+                .join(&b' '),
+        ))
     }
 
-    /// Modifiers (`:h`, `:s/a/b/`...) applied to `text`.
+    /// Modifiers (`:h`, `:s/a/b/`...). Quoting is performed once, after
+    /// the other modifiers have selected the final text.
     fn modifiers(&mut self, mut text: Vec<u8>) -> Result<Vec<u8>, String> {
+        let mut quoting = None;
         while self.peek() == Some(b':') {
             let start = self.i;
-            let failed = |x: &Self| {
-                let end = x.i.min(x.line.len());
-                let t = x.line[start..end]
-                    .strip_suffix(b"\n")
-                    .unwrap_or(&x.line[start..end]);
-                format!("{}: substitution failed", lossy(t))
+            self.i += 1;
+            let scope = match self.peek() {
+                Some(c @ (b'a' | b'g' | b'G')) => {
+                    self.i += 1;
+                    Some(c)
+                }
+                _ => None,
             };
-            let Some(&m) = self.line.get(self.i + 1) else {
-                break;
-            };
-            let mut global = false;
-            let mut m = m;
-            let mut skip = 2;
-            if m == b'g' || m == b'a' {
-                global = true;
-                m = match self.line.get(self.i + 2) {
-                    Some(&x) => x,
-                    None => break,
-                };
-                skip = 3;
-            }
+            let m = self
+                .peek()
+                .filter(|&c| c != b'\n')
+                .ok_or(": unrecognized history modifier")?;
+            self.i += 1;
             match m {
                 b'h' => {
                     if let Some(p) = text.iter().rposition(|&c| c == b'/') {
-                        text.truncate(if p == 0 { 1 } else { p });
+                        text.truncate(p);
                     }
                 }
                 b't' => {
@@ -639,77 +691,79 @@ impl Exp<'_> {
                         text.drain(..=p);
                     }
                 }
-                b'r' => {
-                    if let Some(p) = text.iter().rposition(|&c| c == b'.' || c == b'/')
-                        && text[p] == b'.'
-                    {
-                        text.truncate(p);
+                b'r' | b'e' => {
+                    if let Some(p) = text.iter().rposition(|&c| c == b'.') {
+                        if m == b'r' {
+                            text.truncate(p);
+                        } else {
+                            text.drain(..p);
+                        }
                     }
                 }
-                b'e' => match text.iter().rposition(|&c| c == b'.' || c == b'/') {
-                    Some(p) if text[p] == b'.' => {
-                        text.drain(..p);
-                    }
-                    _ => text.clear(),
-                },
                 b'p' => self.print = true,
-                b'q' => text = quote(&text),
-                b'x' => {
-                    text = split_words(&text)
-                        .iter()
-                        .map(|w| quote(w))
-                        .collect::<Vec<_>>()
-                        .join(&b' ')
-                }
+                b'q' | b'x' => quoting = Some(m),
                 b's' | b'&' => {
-                    self.i += skip;
-                    let (old, new) = if m == b's' {
-                        let Some(d) = self.peek() else {
-                            return Err(failed(self));
+                    if m == b's' {
+                        let Some(d) = self.peek().filter(|&c| c != b'\n') else {
+                            break;
                         };
                         self.i += 1;
                         let mut old = self.delimited(d);
-                        let new_raw = self.delimited(d);
+                        let replacement = self.delimited(d);
                         if old.is_empty() {
-                            old = match &self.st.subst {
-                                Some((o, _)) => o.clone(),
-                                None => self.st.search.clone(),
-                            };
+                            old = self
+                                .st
+                                .subst
+                                .as_ref()
+                                .map_or(&self.st.search, |s| &s.0)
+                                .clone();
                         }
-                        // `&` in the replacement is the old text.
-                        let mut new = Vec::new();
-                        let mut k = 0;
-                        while k < new_raw.len() {
-                            if new_raw[k] == b'\\' && new_raw.get(k + 1) == Some(&b'&') {
-                                new.push(b'&');
-                                k += 2;
-                            } else if new_raw[k] == b'&' {
-                                new.extend_from_slice(&old);
-                                k += 1;
-                            } else {
-                                new.push(new_raw[k]);
-                                k += 1;
-                            }
-                        }
-                        (old, new)
-                    } else {
-                        match &self.st.subst {
-                            Some(s) => s.clone(),
-                            None => return Err(failed(self)),
-                        }
-                    };
-                    self.st.subst = Some((old.clone(), new.clone()));
-                    if old.is_empty() || !contains(&text, &old) {
-                        return Err(failed(self));
+                        let new = replacement_text(&old, &replacement);
+                        self.st.subst = Some((old, new));
                     }
-                    text = replace(&text, &old, &new, global);
-                    continue;
+                    let failed =
+                        || format!("{}: substitution failed", lossy(&self.line[start..self.i]));
+                    let (old, new) = self.st.subst.as_ref().ok_or_else(failed)?;
+                    if old.is_empty() || !contains(&text, old) {
+                        return Err(failed());
+                    }
+                    text = if scope == Some(b'G') {
+                        let mut out = Vec::new();
+                        let mut pos = 0;
+                        // Substitution works on the full event, including
+                        // any comment retained in the original text.
+                        for r in word_ranges(&text, None) {
+                            out.extend_from_slice(&text[pos..r.start]);
+                            pos = r.end;
+                            out.extend(replace(&text[r], old, new, false));
+                        }
+                        out.extend_from_slice(&text[pos..]);
+                        out
+                    } else {
+                        replace(&text, old, new, scope.is_some())
+                    };
                 }
-                _ => break,
+                _ => return Err(format!("{}: unrecognized history modifier", m as char)),
             }
-            self.i += skip;
         }
-        Ok(text)
+        Ok(match quoting {
+            Some(b'q') => quote(&text),
+            Some(b'x') => {
+                // `:x` quotes at every blank, even within existing quotes.
+                let mut out = Vec::new();
+                let mut start = 0;
+                for (i, &c) in text.iter().enumerate() {
+                    if matches!(c, b' ' | b'\t' | b'\n') {
+                        out.extend(quote(&text[start..i]));
+                        out.push(c);
+                        start = i + 1;
+                    }
+                }
+                out.extend(quote(&text[start..]));
+                out
+            }
+            _ => text,
+        })
     }
 
     /// Text up to the delimiter `d` (consumed) or the end of the line;
@@ -737,6 +791,22 @@ impl Exp<'_> {
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// In a substitution replacement `&` stands for the matched text.
+fn replacement_text(old: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut new = Vec::new();
+    let mut bytes = replacement.iter().copied().peekable();
+    while let Some(c) = bytes.next() {
+        if c == b'\\' && bytes.next_if_eq(&b'&').is_some() {
+            new.push(b'&');
+        } else if c == b'&' {
+            new.extend_from_slice(old);
+        } else {
+            new.push(c);
+        }
+    }
+    new
 }
 
 fn replace(text: &[u8], old: &[u8], new: &[u8], global: bool) -> Vec<u8> {
@@ -777,6 +847,36 @@ pub fn expand(
     base: usize,
     st: &mut ExpandState,
 ) -> Result<Expanded, String> {
+    expand_with_options(line, hist, base, st, false, None)
+}
+
+/// History expansion with the shell's quoting mode and `histchars`.
+/// The first character selects events, the second quick substitution,
+/// and the third introduces a comment at the start of a word.
+pub fn expand_with_options(
+    line: &[u8],
+    hist: &[Vec<u8>],
+    base: usize,
+    st: &mut ExpandState,
+    posix: bool,
+    histchars: Option<&[u8]>,
+) -> Result<Expanded, String> {
+    let chars = histchars.unwrap_or(b"!^#");
+    let Some(&event_char) = chars.first() else {
+        return Ok(Expanded::Unchanged);
+    };
+    let comment = chars.get(2).copied();
+    // Quick substitution has the same delimiter and replacement rules
+    // as a substitution on the previous command.
+    let quick;
+    let line = if !line.is_empty() && line.first() == chars.get(1) {
+        quick = [[event_char, event_char, b':', b's'].as_slice(), line].concat();
+        quick.as_slice()
+    } else if line.contains(&event_char) {
+        line
+    } else {
+        return Ok(Expanded::Unchanged);
+    };
     let mut x = Exp {
         line,
         i: 0,
@@ -784,35 +884,15 @@ pub fn expand(
         base,
         st,
         print: false,
+        event_char,
+        comment,
     };
     let mut out = Vec::new();
     let mut changed = false;
-    // `^old^new^`: `!!:s^old^new^`.
-    if line.first() == Some(&b'^') {
-        let prev = hist
-            .last()
-            .cloned()
-            .ok_or_else(|| "!!: event not found".to_string())?;
-        x.i = 1;
-        let old = x.delimited(b'^');
-        let new = x.delimited(b'^');
-        let old = if old.is_empty() {
-            x.st.subst.as_ref().map(|s| s.0.clone()).unwrap_or_default()
-        } else {
-            old
-        };
-        if old.is_empty() || !contains(&prev, &old) {
-            let t = line[..x.i].strip_suffix(b"\n").unwrap_or(&line[..x.i]);
-            return Err(format!(":s{}: substitution failed", lossy(t)));
-        }
-        x.st.subst = Some((old.clone(), new.clone()));
-        let mut text = replace(&prev, &old, &new, false);
-        text = x.modifiers(text)?;
-        out.extend_from_slice(&text);
-        changed = true;
-    }
     let mut squote = false;
     let mut dquote = false;
+    // A command substitution in double quotes has its own quote state.
+    let mut outer = Vec::new();
     while x.i < line.len() {
         let c = line[x.i];
         if squote {
@@ -822,6 +902,14 @@ pub fn expand(
                 squote = false;
             }
             continue;
+        }
+        let prev = x.i.checked_sub(1).map(|i| line[i]);
+        if Some(c) == comment
+            && !dquote
+            && prev.is_none_or(|b| b.is_ascii_whitespace() || b";|&()<>".contains(&b))
+        {
+            out.extend_from_slice(&line[x.i..]);
+            break;
         }
         match c {
             b'\\' => {
@@ -834,26 +922,32 @@ pub fn expand(
             }
             b'\'' if !dquote => squote = true,
             b'"' => dquote = !dquote,
-            b'!' => {
+            b'(' if !dquote || prev == Some(b'$') => {
+                outer.push(dquote);
+                dquote = false;
+            }
+            b')' if !dquote => dquote = outer.pop().unwrap_or(false),
+            _ if c == event_char => {
                 let n = line.get(x.i + 1).copied();
-                // `$!` and `${!name}` are parameters, as bash sees them.
-                let after_dollar =
-                    x.i > 0 && line[x.i - 1] == b'$' || x.i > 1 && &line[x.i - 2..x.i] == b"${";
-                let literal = after_dollar
+                let parameter = x.i > 1 && (prev == Some(b'$') || line[..x.i].ends_with(b"${"));
+                let bracket =
+                    prev == Some(b'[') && n != Some(event_char) && line[x.i + 1..].contains(&b']');
+                let literal = parameter
+                    || bracket
+                    || (posix && (dquote || outer.contains(&true)))
                     || match n {
                         None => true,
-                        Some(b' ' | b'\t' | b'\n' | b'=' | b'(') => true,
+                        Some(
+                            b' ' | b'\t' | b'\n' | b'=' | b'(' | b')' | b';' | b'&' | b'|' | b'<'
+                            | b'>',
+                        ) => true,
                         Some(b'"') => dquote,
                         _ => false,
                     };
                 if !literal {
                     x.i += 1;
-                    let sofar = out.clone();
-                    let ev = x.event(&sofar)?;
-                    let text = match x.designator(&ev)? {
-                        Some(w) => w,
-                        None => ev,
-                    };
+                    let ev = x.event(&out, dquote)?;
+                    let text = x.designator(&ev)?.unwrap_or(ev);
                     let text = x.modifiers(text)?;
                     out.extend_from_slice(&text);
                     changed = true;
@@ -922,6 +1016,11 @@ pub fn join_lines(text: &[u8]) -> Vec<u8> {
             continue;
         }
         scan_line(line, &mut quote, &mut heredocs);
+        if out.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
+            out.pop();
+            out.extend_from_slice(line);
+            continue;
+        }
         let t = out.trim_ascii_end();
         let last_word = t.rsplit(|c| c.is_ascii_whitespace()).next().unwrap_or(t);
         let no_sep = t.is_empty()
@@ -940,14 +1039,14 @@ pub fn join_lines(text: &[u8]) -> Vec<u8> {
         } else {
             out.extend_from_slice(b"; ");
         }
-        out.extend_from_slice(line.trim_ascii_start());
+        out.extend_from_slice(line);
     }
     out
 }
 
 /// Follows the quotes of `line` (starting in `quote`), and notes the
 /// here-documents it starts (`<<WORD`, `<<-WORD`).
-fn scan_line(
+pub(super) fn scan_line(
     line: &[u8],
     quote: &mut Option<u8>,
     heredocs: &mut std::collections::VecDeque<(Vec<u8>, bool)>,
@@ -1112,6 +1211,86 @@ mod tests {
         assert_eq!(
             split_words(b"echo 'a b' \"c d\" e\\ f>out|wc"),
             h(&["echo", "'a b'", "\"c d\"", "e\\ f", ">", "out", "|", "wc"])
+        );
+    }
+
+    #[test]
+    fn history_word_boundaries() {
+        let commands = ["echo $(echo a b)/x <(cat a b) /+(a|b)/y $((1+2)) 2>out 3>&1 # tail"];
+        assert_eq!(exp("!ec-1", &commands).unwrap(), "echo $(echo a b)/x");
+        assert_eq!(
+            exp("!ec*", &commands).unwrap(),
+            "$(echo a b)/x <(cat a b) /+(a|b)/y $((1+2)) 2> out 3>&1"
+        );
+        assert_eq!(exp("!$", &commands).unwrap(), "3>&1");
+        assert_eq!(exp("!!:7-", &commands).unwrap(), "");
+        assert_eq!(
+            exp("!!:8*", &commands).unwrap_err(),
+            ":8*: bad word specifier"
+        );
+        assert_eq!(
+            exp("!!:1", &["echo $(printf '%s' \"$(echo hi)\")/dir"]).unwrap(),
+            "$(printf '%s' \"$(echo hi)\")/dir"
+        );
+    }
+
+    #[test]
+    fn history_search_and_modifiers() {
+        let entries = h(&["echo one.txt two.txt", "cat end"]);
+        let mut st = ExpandState::default();
+        for (line, expected) in [
+            ("!?.txt?:%:r", "two"),
+            ("!%", "two.txt"),
+            ("!??:1", "one.txt"),
+            ("!1:Gs/t/T/", "echo one.Txt Two.txt"),
+            ("!1:g&", "echo one.TxT Two.TxT"),
+        ] {
+            assert_eq!(
+                expand(line.as_bytes(), &entries, 1, &mut st),
+                Ok(Expanded::Changed(expected.as_bytes().to_vec())),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            exp("!!:z", H).unwrap_err(),
+            "z: unrecognized history modifier"
+        );
+        assert_eq!(exp("!!:0:e", H).unwrap(), "cat");
+        assert_eq!(
+            exp("!!:Gs/o/O/", &["echo foo # too"]).unwrap(),
+            "echO fOo # tOo"
+        );
+        assert_eq!(exp("$!!", H).unwrap(), "$cat a.txt");
+        assert_eq!(exp("^cat^&alog^", H).unwrap(), "catalog a.txt");
+        assert_eq!(
+            exp("!!:x", &["echo \"a b\"  c"]).unwrap(),
+            "'echo' '\"a' 'b\"' '' 'c'"
+        );
+        assert_eq!(exp("!:1:p ; !$", H).unwrap(), "p:a.txt ; a.txt");
+    }
+
+    #[test]
+    fn history_quoting_and_custom_characters() {
+        assert_eq!(
+            exp("echo !; !& (!) !> !< [!A-Z] # !999", H).unwrap(),
+            "echo !; !& (!) !> !< [!A-Z] # !999"
+        );
+        assert_eq!(
+            exp(r#""$(echo '!!')" "$(echo "!!")""#, H).unwrap(),
+            r#""$(echo '!!')" "$(echo "cat a.txt")""#
+        );
+        assert_eq!(exp(r#"echo "'!'""#, H).unwrap_err(), "!': event not found");
+        let entries = h(H);
+        let mut st = ExpandState::default();
+        let mut expand_custom =
+            |line: &[u8]| expand_with_options(line, &entries, 1, &mut st, true, Some(b"@~;"));
+        assert_eq!(
+            expand_custom(b"\"@@\" !! @@ ; @9").unwrap(),
+            Expanded::Changed(b"\"@@\" !! cat a.txt ; @9".to_vec())
+        );
+        assert_eq!(
+            expand_custom(b"~cat~read~").unwrap(),
+            Expanded::Changed(b"read a.txt".to_vec())
         );
     }
 

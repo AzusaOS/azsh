@@ -39,8 +39,11 @@ pub struct EditState {
     pub editor: Editor,
     /// Completion specs and caches.
     pub comp: complete::CompState,
-    /// Lines are recorded in the history (interactive shells).
+    /// Lines are recorded in the history (`set -o history`).
     pub history_on: bool,
+    /// History explicitly enabled by a command in the current shell.
+    /// A `-c` string ignores the invocation's history option until then.
+    pub(crate) history_enabled_by_command: bool,
     /// `!` history expansion (`set -H`; on in interactive shells).
     pub hist_expand: bool,
     /// The line editor is used when input is a terminal (`set -o
@@ -75,6 +78,7 @@ impl Default for EditState {
             editor: Editor::default(),
             comp: complete::CompState::default(),
             history_on: false,
+            history_enabled_by_command: false,
             hist_expand: false,
             editing: false,
             command_number: 1,
@@ -158,6 +162,31 @@ pub fn start(sh: &mut Shell, read_history: bool) {
     if !sh.edit.history_on || !read_history {
         return;
     }
+    load_history(sh);
+}
+
+/// Enabling history during a script reads an explicit HISTFILE if the
+/// shell has no entries yet. Noninteractive shells have no default path.
+pub(crate) fn set_history(sh: &mut Shell, on: bool) {
+    sh.edit.history_on = on;
+    sh.edit.history_enabled_by_command = on && sh.command_count != 0;
+    if !on {
+        sh.edit.history.last_added = false;
+        return;
+    }
+    if sh.vars.get(b"HISTSIZE").is_none() {
+        let _ = sh.vars.set(b"HISTSIZE", b"500".to_vec());
+    }
+    if sh.vars.get(b"HISTFILESIZE").is_none() {
+        let size = sh.vars.get(b"HISTSIZE").unwrap_or(b"500").to_vec();
+        let _ = sh.vars.set(b"HISTFILESIZE", size);
+    }
+    if sh.edit.history_enabled_by_command && sh.edit.history.entries.is_empty() {
+        load_history(sh);
+    }
+}
+
+fn load_history(sh: &mut Shell) {
     if let Some(f) = hist_file(sh)
         && let Ok(data) = std::fs::read(os(&f))
     {
@@ -257,6 +286,78 @@ pub fn record(sh: &mut Shell, text: &[u8]) {
     sh.edit.history.last_added = sh.edit.history.add(&line, &f);
 }
 
+/// Read a script command one physical line at a time. Each line has
+/// access to the previous complete history entry. Here-document bodies
+/// bypass history expansion entirely, even in nested substitutions.
+pub(crate) fn script_input(
+    sh: &mut Shell,
+    first_line: usize,
+    mut read: impl FnMut(&mut Vec<u8>),
+) -> (usize, Vec<u8>) {
+    let mut text = Vec::new();
+    let mut consumed = 0;
+    let mut lineno = first_line;
+    let mut literal = false;
+    let mut quote = None;
+    loop {
+        let mut raw = Vec::new();
+        read(&mut raw);
+        if raw.is_empty() {
+            break;
+        }
+        consumed += raw.len();
+        let newline = raw.ends_with(b"\n");
+        let line = if literal || !sh.edit.hist_expand {
+            raw
+        } else {
+            // A single quote opened on an earlier physical line still
+            // protects text up to its closing quote.
+            let prefix = if quote == Some(b'\'') {
+                raw.iter()
+                    .position(|&b| b == b'\'')
+                    .map_or(raw.len(), |i| i + 1)
+            } else {
+                0
+            };
+            let saved = std::mem::replace(&mut sh.specials.lineno, lineno);
+            let expanded = expand_after(sh, &raw, false, prefix);
+            sh.specials.lineno = saved;
+            let Some(line) = expanded else {
+                if text.is_empty() {
+                    return (consumed, text);
+                }
+                continue;
+            };
+            history::scan_line(&line, &mut quote, &mut Default::default());
+            line
+        };
+        if !sh.shopt.cmdhist {
+            record(sh, &line);
+        }
+        text.extend_from_slice(&line);
+        lineno += 1;
+        if !newline {
+            break;
+        }
+        let mut reader = crate::parser::Reader::new(&text).starting_at_line(first_line);
+        reader.set_input_complete(false);
+        reader.set_posix(sh.opts.posix);
+        reader.encoding = sh.encoding();
+        let result = reader.next_command_with_extglob(sh.alias_table(), sh.shopt.extglob);
+        literal = reader.waiting_for_heredoc;
+        let continued = line
+            .strip_suffix(b"\n")
+            .is_some_and(|s| s.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1);
+        if !continued && !result.is_err_and(|e| e.incomplete) {
+            break;
+        }
+    }
+    if sh.shopt.cmdhist && !text.is_empty() {
+        record(sh, &text);
+    }
+    (consumed, text)
+}
+
 /// Whether `buf` holds a command that goes on past its end.
 pub fn incomplete(buf: &[u8]) -> bool {
     let mut p = crate::parser::Parser::new(buf);
@@ -274,16 +375,30 @@ pub fn incomplete(buf: &[u8]) -> bool {
 /// read it), `histverify` gives an expanded line back for editing, and
 /// `histreedit` a line whose expansion failed.
 pub fn expand_line(sh: &mut Shell, line: &[u8], edited: bool) -> Option<Vec<u8>> {
-    if !sh.edit.hist_expand || !(line.contains(&b'!') || line.starts_with(b"^")) {
+    expand_after(sh, line, edited, 0)
+}
+
+fn expand_after(sh: &mut Shell, line: &[u8], edited: bool, prefix: usize) -> Option<Vec<u8>> {
+    if !sh.edit.hist_expand {
         return Some(line.to_vec());
     }
     let entries = std::mem::take(&mut sh.edit.history.entries);
-    let r = history::expand(line, &entries, sh.edit.history.base, &mut sh.edit.hist_exp);
+    let r = history::expand_with_options(
+        &line[prefix..],
+        &entries,
+        sh.edit.history.base,
+        &mut sh.edit.hist_exp,
+        sh.opts.posix,
+        sh.vars.get(b"histchars"),
+    );
     sh.edit.history.entries = entries;
     let strip = |l: &[u8]| l.strip_suffix(b"\n").unwrap_or(l).to_vec();
     match r {
         Ok(Expanded::Unchanged) => Some(line.to_vec()),
-        Ok(Expanded::Changed(l)) => {
+        Ok(Expanded::Changed(mut l)) => {
+            if prefix != 0 {
+                l.splice(..0, line[..prefix].iter().copied());
+            }
             if edited && sh.shopt.histverify {
                 sh.edit.reedit = strip(&l);
                 return None;
@@ -295,7 +410,10 @@ pub fn expand_line(sh: &mut Shell, line: &[u8], edited: bool) -> Option<Vec<u8>>
             }
             Some(l)
         }
-        Ok(Expanded::Print(l)) => {
+        Ok(Expanded::Print(mut l)) => {
+            if prefix != 0 {
+                l.splice(..0, line[..prefix].iter().copied());
+            }
             let _ = sys::write_all(2, &l);
             if !l.ends_with(b"\n") {
                 let _ = sys::write_all(2, b"\n");
@@ -1029,7 +1147,14 @@ fn history_expanded(sh: &mut Shell) -> Result<Option<Vec<u8>>, ()> {
     let buf = sh.edit.editor.buf.clone();
     let entries = std::mem::take(&mut sh.edit.history.entries);
     let mut st = sh.edit.hist_exp.clone();
-    let r = history::expand(&buf, &entries, sh.edit.history.base, &mut st);
+    let r = history::expand_with_options(
+        &buf,
+        &entries,
+        sh.edit.history.base,
+        &mut st,
+        sh.opts.posix,
+        sh.vars.get(b"histchars"),
+    );
     sh.edit.history.entries = entries;
     match r {
         Ok(Expanded::Changed(l) | Expanded::Print(l)) => {
@@ -1720,7 +1845,9 @@ pub fn run_startup(sh: &mut Shell, s: &Startup) -> Option<i32> {
 /// What runs when an interactive shell ends: the history is saved
 /// (`~/.azsh_logout` ran in [`Shell::finish`]).
 pub fn on_exit(sh: &mut Shell, _s: &Startup) {
-    save(sh);
+    if sh.specials.interactive_shell {
+        save(sh);
+    }
 }
 
 /// Whether the shell, ending, sources `~/.azsh_logout`: a login shell
