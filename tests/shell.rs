@@ -554,3 +554,42 @@ env PATH=@/bin /usr/bin/printenv PATH"#,
     );
     assert_eq!(e.matches("no ls in (/nonexistent)").count(), 2, "{e}");
 }
+
+#[test]
+fn invalid_function_names_are_diagnosed_without_expanding_or_ending_the_script() {
+    let (o, e, st) = run(r#"function sys$read { echo bad; }
+echo $?
+'a b c' () { echo bad; }
+echo $?
+<(:) () { echo bad; }
+echo $?
+function a=2 { echo "$FUNCNAME"; }
+a\=2"#);
+    assert_eq!((o.as_str(), st), ("1\n1\n1\na=2\n", 0), "{e}");
+    assert_eq!(e.matches("not a valid identifier").count(), 3, "{e}");
+}
+
+#[test]
+fn posix_special_builtins_take_priority_over_functions_and_temporary_bindings() {
+    let (o, e, st) = run(r#"break(){ echo user; }
+set -o posix
+type -at break
+command -V break
+v=0
+f(){ v=20 return 5; }
+v=30 f
+echo "$? $v"
+g(){ local v; v=40 return 6; }
+v=50 g
+echo "$? $v"
+set +o posix
+type -at break"#);
+    assert_eq!(
+        (o.as_str(), st),
+        (
+            "builtin\nfunction\nbreak is a special shell builtin\n5 20\n6 20\nfunction\nbuiltin\n",
+            0
+        ),
+        "{e}"
+    );
+}

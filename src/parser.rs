@@ -919,16 +919,13 @@ impl<'a> Parser<'a> {
             Some(b"function") => {
                 self.pos += 8;
                 self.skip_blanks();
-                let rest = &self.src[self.pos..];
-                let len = rest
-                    .iter()
-                    .position(|&b| is_meta(b) || matches!(b, b'"' | b'\'' | b'`'))
-                    .unwrap_or(rest.len());
-                if len == 0 || matches!(rest.get(len), Some(b'"' | b'\'' | b'`')) {
+                // Preserve raw names. Quoting and substitutions cause a
+                // diagnostic only if the definition actually executes.
+                let start = self.pos;
+                if self.parse_word(Mode::Normal)?.is_empty() {
                     return self.unexpected();
                 }
-                let name = rest[..len].to_vec();
-                self.pos += len;
+                let name = self.src[start..self.pos].to_vec();
                 self.skip_blanks();
                 if self.eat(b"(") {
                     self.skip_blanks();
@@ -1460,6 +1457,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_simple(&mut self) -> R<Command> {
+        let mut first_word = 0..0;
         let mut cmd = SimpleCommand {
             line: self.line(),
             ..SimpleCommand::default()
@@ -1478,9 +1476,8 @@ impl<'a> Parser<'a> {
                         && cmd.words.len() == 1
                         && cmd.assigns.is_empty()
                         && cmd.redirects.is_empty()
-                        && let [WordPart::Lit(name)] = cmd.words[0].as_slice()
                     {
-                        let name = name.clone();
+                        let name = self.src[first_word].to_vec();
                         self.pos += 1;
                         self.skip_blanks();
                         if !self.eat(b")") {
@@ -1519,9 +1516,13 @@ impl<'a> Parser<'a> {
             if cmd.words.is_empty() || self.after_blank_alias() {
                 self.check_alias()?;
             }
+            let start = self.pos;
             let w = self.parse_word(Mode::Normal)?;
             if w.is_empty() {
                 break;
+            }
+            if cmd.words.is_empty() {
+                first_word = start..self.pos;
             }
             cmd.words.push(w);
         }

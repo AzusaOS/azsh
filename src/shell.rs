@@ -246,6 +246,8 @@ pub struct Shell {
     pub(crate) saved_fds: Vec<(i32, Option<i32>)>,
     /// An enclosing compound command supplied explicit standard input.
     compound_stdin: bool,
+    /// Variables to restore on return from the current prefixed function.
+    saved_function_env: Vec<(Vec<u8>, Option<crate::vars::Var>)>,
 }
 
 /// Bytes of a value, for messages.
@@ -331,6 +333,7 @@ impl Shell {
             xtrace_fd: None,
             saved_fds: Vec::new(),
             compound_stdin: false,
+            saved_function_env: Vec::new(),
             misc: Default::default(),
             debug_done: false,
             bash_command: String::new(),
@@ -1257,7 +1260,13 @@ impl Shell {
         match cmd {
             Command::Simple(s) => self.run_simple(s, false).or_else(flow_status),
             Command::FuncDef(name, body, line, end) => {
+                if name.iter().any(|b| br#"$\"'`<>"#.contains(b)) {
+                    self.set_lineno(*end);
+                    self.error(format!("`{}': not a valid identifier", lossy(name)));
+                    return Ok(1);
+                }
                 if self.opts.posix && builtins::special(name).is_some() {
+                    self.set_lineno(*end);
                     self.error(format!("`{}': is a special builtin", lossy(name)));
                     if !self.specials.interactive_shell {
                         return Err(Flow::Exit(2));
@@ -1905,7 +1914,14 @@ impl Shell {
         let posix_special =
             special && (self.opts.posix || assigns.iter().any(|(k, _)| k == b"POSIXLY_CORRECT"));
         if !posix_special && let Some(body) = self.funcs.get(name).cloned() {
-            return self.with_command_env(cmd, &assigns, |sh| sh.call_function(&body, &argv));
+            return self.with_redirects(&cmd.redirects, |sh| {
+                let saved = sh.push_temp_assigns(&assigns);
+                let outer = std::mem::replace(&mut sh.saved_function_env, saved);
+                let result = sh.call_function(&body, &argv);
+                let restore = std::mem::replace(&mut sh.saved_function_env, outer);
+                sh.pop_temp_assigns(restore);
+                result
+            });
         }
         if name == b"exec" {
             return self.run_exec(cmd, &assigns, &argv[1..]);
@@ -1937,6 +1953,11 @@ impl Shell {
             }
             for (k, v) in &assigns {
                 self.set_var(k, v.clone())?;
+                // In POSIX mode a special builtin's prefix can supersede
+                // the temporary binding used to enter this function.
+                if !matches!(name, b"eval" | b".") && !self.vars.is_local(k) {
+                    self.saved_function_env.retain(|(name, _)| name != k);
+                }
             }
             if !self.specials.interactive_shell {
                 return self.run_special_posix(b, cmd, &argv);

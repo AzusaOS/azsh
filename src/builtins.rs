@@ -252,7 +252,9 @@ fn loop_count(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
 
 fn break_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.loop_depth == 0 {
-        sh.error("break: only meaningful in a `for', `while', or `until' loop");
+        if !sh.opts.posix {
+            sh.error("break: only meaningful in a `for', `while', or `until' loop");
+        }
         return Ok(0);
     }
     Err(Flow::Break(loop_count(sh, "break", a)?))
@@ -260,7 +262,9 @@ fn break_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 fn continue_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if sh.loop_depth == 0 {
-        sh.error("continue: only meaningful in a `for', `while', or `until' loop");
+        if !sh.opts.posix {
+            sh.error("continue: only meaningful in a `for', `while', or `until' loop");
+        }
         return Ok(0);
     }
     Err(Flow::Continue(loop_count(sh, "continue", a)?))
@@ -1108,12 +1112,16 @@ fn classify_all(
         if KEYWORDS.contains(&name) {
             found.push(Kind::Keyword);
         }
+        let special = special_enabled(sh, name).is_some() || name == b"exec";
+        if special && sh.opts.posix {
+            found.push(Kind::Special);
+        }
         if funcs && sh.funcs.contains_key(name) {
             found.push(Kind::Function);
         }
-        if special_enabled(sh, name).is_some() || name == b"exec" {
+        if special && !sh.opts.posix {
             found.push(Kind::Special);
-        } else if regular_enabled(sh, name).is_some() {
+        } else if !special && regular_enabled(sh, name).is_some() {
             found.push(Kind::Builtin);
         }
         if !all && !found.is_empty() {
