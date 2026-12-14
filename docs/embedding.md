@@ -40,6 +40,15 @@ a prompt can resume after a discarded line. Use `sync_signals` to install
 shell signal handling and `import_functions` to load exported functions
 if the host wants those parts of normal startup.
 
+### Function locations in the syntax tree
+
+`ast::Command::FuncDef(name, body, declaration_line, opening_line, end_line)`
+now includes the opening line of the body before the final line. Update
+four-field patterns to include that line, or match `FuncDef(name, body, ..)`
+if locations are unneeded. Lines start at 1, with 0 for unknown locations.
+`declare -F` reports the declaration line under `extdebug`. Function entry
+and return traps use the opening line, which can be several lines later.
+
 ### Process effects
 
 Run the shell in a single-threaded process. Pipelines and substitutions

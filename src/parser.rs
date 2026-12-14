@@ -1002,11 +1002,18 @@ impl<'a> Parser<'a> {
     fn parse_function_body(&mut self, name: Vec<u8>) -> R<Command> {
         let line = self.line();
         self.skip_linebreaks()?;
+        let opening = self.line();
         let body = self.parse_command()?;
         if !matches!(body, Command::Compound(..)) {
             return self.err("syntax error: function body must be a compound command");
         }
-        Ok(Command::FuncDef(name, Rc::new(body), line, self.line()))
+        Ok(Command::FuncDef(
+            name,
+            Rc::new(body),
+            line,
+            opening,
+            self.line(),
+        ))
     }
 
     fn finish_compound(&mut self, c: Compound) -> R<Command> {
@@ -3012,6 +3019,13 @@ impl Reader {
     /// The text of the last command read (aliases expanded).
     pub fn last_text(&self) -> &[u8] {
         &self.buf[self.last.min(self.pos)..self.pos]
+    }
+
+    /// The last physical line of the complete input just consumed.
+    pub(crate) fn last_line(&self) -> usize {
+        self.line_at
+            .1
+            .saturating_sub(usize::from(self.last_text().ends_with(b"\n")))
     }
 
     /// Sets the quoting rules to use for the next complete command.

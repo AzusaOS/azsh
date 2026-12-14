@@ -227,8 +227,11 @@ pub struct Shell {
     pub(crate) killed_reports: Vec<String>,
     /// A command started: the reports are shown at its line.
     reports_armed: bool,
-    /// The line each function's definition starts on.
-    pub(crate) func_lines: HashMap<Vec<u8>, usize>,
+    /// Declaration and body opening lines for each function.
+    func_lines: HashMap<Vec<u8>, (usize, usize)>,
+    /// Compound diagnostics use the end of the complete input, or the
+    /// current function's body opening when executing a function.
+    compound_line: usize,
     /// `$BASH_SUBSHELL`: how many subshells deep this process is.
     pub(crate) subshell_level: u32,
     /// See [`Shell::defer_subshell_level`].
@@ -360,6 +363,7 @@ impl Shell {
             killed_reports: Vec::new(),
             reports_armed: false,
             func_lines: HashMap::new(),
+            compound_line: 0,
             subshell_level: 0,
             subshell_pending: false,
             subshell_counted: false,
@@ -526,11 +530,13 @@ impl Shell {
                         && src[parser.offset().min(src.len())..]
                             .iter()
                             .all(u8::is_ascii_whitespace);
+                    let previous = std::mem::replace(&mut self.compound_line, parser.last_line());
                     let r = if ending {
                         self.run_program_ending(&prog, false)
                     } else {
                         self.run_program(&prog)
                     };
+                    self.compound_line = previous;
                     match r {
                         Ok(_) => {}
                         Err(Flow::Discard(hard)) => {
@@ -701,7 +707,11 @@ impl Shell {
                         if self.opts.noexec {
                             continue;
                         }
-                        match self.run_program(&prog) {
+                        let previous =
+                            std::mem::replace(&mut self.compound_line, parser.last_line());
+                        let result = self.run_program(&prog);
+                        self.compound_line = previous;
+                        match result {
                             Ok(_) => {}
                             Err(Flow::Exit(n)) => return self.finish(n),
                             Err(Flow::Return(n) | Flow::Error(n)) => self.status = n,
@@ -1311,14 +1321,14 @@ impl Shell {
     pub fn run_command(&mut self, cmd: &Command) -> Exec {
         match cmd {
             Command::Simple(s) => self.run_simple(s, false).or_else(flow_status),
-            Command::FuncDef(name, body, line, end) => {
+            Command::FuncDef(name, body, line, opening, end) => {
                 if name.iter().any(|b| br#"$\"'`<>"#.contains(b)) {
                     self.set_lineno(*end);
                     self.error(format!("`{}': not a valid identifier", lossy(name)));
                     return Ok(1);
                 }
                 if self.opts.posix && builtins::special(name).is_some() {
-                    self.set_lineno(*end);
+                    self.set_lineno(self.compound_line.max(*end));
                     self.error(format!("`{}': is a special builtin", lossy(name)));
                     if !self.specials.interactive_shell {
                         return Err(Flow::Exit(2));
@@ -1338,7 +1348,7 @@ impl Shell {
                 self.funcs.insert(name.clone(), body.clone());
                 let src = self.specials.source.clone();
                 self.specials.func_source.insert(name.clone(), src);
-                self.func_lines.insert(name.clone(), *line);
+                self.func_lines.insert(name.clone(), (*line, *opening));
                 Ok(0)
             }
             // A subshell forks first: its redirections are its own, and
@@ -1357,7 +1367,11 @@ impl Shell {
             }
             Command::Compound(c, redirs) => {
                 if !redirs.is_empty() {
-                    self.set_lineno(command_line(cmd));
+                    self.set_lineno(if self.compound_line == 0 {
+                        command_line(cmd)
+                    } else {
+                        self.compound_line
+                    });
                 }
                 let saved = match self.apply_redirects(redirs, true) {
                     Ok(s) => s,
@@ -1392,7 +1406,13 @@ impl Shell {
         if let Compound::For { var, line, .. } | Compound::Select { var, line, .. } = c
             && !crate::parser::is_name(var)
         {
-            self.set_lineno(*line);
+            self.set_lineno(
+                if matches!(c, Compound::Select { .. }) && self.compound_line != 0 {
+                    self.compound_line
+                } else {
+                    *line
+                },
+            );
             self.error(format!("`{}': not a valid identifier", lossy(var)));
             return if self.opts.posix && !self.specials.interactive_shell {
                 Err(Flow::Exit(2))
@@ -2805,7 +2825,8 @@ impl Shell {
         self.func_depth += 1;
         let saved_traps = self.enter_function_traps();
         let saved_getopts = (self.misc.getopts_char, self.misc.getopts_optind);
-        let def_line = self.func_lines.get(&argv[0]).copied().unwrap_or(0);
+        let def_line = self.func_lines.get(&argv[0]).map_or(0, |lines| lines.1);
+        let caller_line = std::mem::replace(&mut self.compound_line, def_line);
         // With `set -T`, the `DEBUG` trap runs again as the function starts
         // (bash), at the line of its definition, and may skip its body
         // (`extdebug`).
@@ -2838,6 +2859,7 @@ impl Shell {
             }
             (r, _) => r,
         };
+        self.compound_line = caller_line;
         self.restore_function_traps(saved_traps);
         // A function with its own `local OPTIND` leaves the caller's
         // `getopts` where it was, in the middle of `-xyz` (bash).
@@ -2869,7 +2891,7 @@ impl Shell {
     /// `shopt -s extdebug`: its line, and the file (`$0` outside one).
     pub fn function_definition(&self, name: &[u8]) -> Option<(usize, Vec<u8>)> {
         self.funcs.get(name)?;
-        let line = self.func_lines.get(name).copied().unwrap_or(0);
+        let line = self.func_lines.get(name).map_or(0, |lines| lines.0);
         let file = match self.specials.func_source.get(name) {
             Some(f) if !f.is_empty() => f.clone(),
             _ => self.arg0.clone(),
@@ -3106,7 +3128,7 @@ fn program_line(p: &Program) -> usize {
 fn command_line(cmd: &Command) -> usize {
     match cmd {
         Command::Simple(s) => s.line,
-        Command::FuncDef(_, _, line, _) => *line,
+        Command::FuncDef(_, _, line, ..) => *line,
         Command::Compound(c, _) => match &**c {
             Compound::Brace(p) | Compound::Subshell(p) => program_line(p),
             Compound::If { branches, .. } => branches.first().map_or(0, |(c, _)| program_line(c)),

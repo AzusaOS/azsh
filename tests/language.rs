@@ -515,3 +515,39 @@ fn numeric_builtin_usage_errors_preserve_status_in_scripts() {
     let (out, err, code) = run(r#"f() { return invalid; echo skipped; }; f; echo $?"#);
     assert_eq!((out.as_str(), code), ("2\n", 0), "{err}");
 }
+
+#[test]
+fn function_and_compound_commands_keep_distinct_diagnostic_lines() {
+    let (out, err, code) = run(r#"shopt -s extdebug
+f()
+# body follows
+{
+    select $1 in ignored; do :; done
+}
+declare -F f
+trap 'echo return:$LINENO' RETURN
+f invalid"#);
+    assert_eq!(out, "f 2 azsh\nreturn:4\n", "{err}");
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("line 4: `$1': not a valid identifier"),
+        "{err}"
+    );
+
+    let (_, err, code) = run(r#"(set -o posix
+break() { :; }
+echo skipped)"#);
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("line 3: `break': is a special builtin"),
+        "{err}"
+    );
+
+    let (_, err, _) = run(r#"(
+for i in x; do :; done < /missing-path-azsh-no-such-file
+:)"#);
+    assert!(
+        err.contains("line 3: /missing-path-azsh-no-such-file:"),
+        "{err}"
+    );
+}
