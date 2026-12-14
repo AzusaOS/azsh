@@ -1114,3 +1114,38 @@ fn printf_nested_time_templates_and_invalid_time_suffixes() {
     assert!(err.contains("invalid time format specification"), "{err}");
     assert_eq!(status, 0);
 }
+
+#[test]
+fn hash_rejects_directories_and_refreshes_named_entries() {
+    let (out, err, status) = run_full(
+        &[
+            "-c",
+            r#"hash -r; hash -l
+hash -p /no/such/command cat
+hash -p . cat; echo $?; hash -t cat
+hash -l cat; hash -t cat
+hash -d; echo $?; hash -t; echo $?; hash -p ."#,
+        ],
+        "",
+    );
+    assert_eq!(out, "1\n/no/such/command\n/usr/bin/cat\n1\n1\n");
+    assert!(err.contains("hash: .: Is a directory"), "{err}");
+    assert!(
+        err.contains("hash: -d: option requires an argument"),
+        "{err}"
+    );
+    assert!(
+        err.contains("hash: -t: option requires an argument"),
+        "{err}"
+    );
+    assert_eq!(status, 2);
+}
+
+#[test]
+fn umask_conditional_execute_uses_the_initial_permissions() {
+    check(
+        "umask 077; umask g+X; umask; umask 111; umask u+x,g+X; umask; umask 000; umask a-x,g+X; umask",
+        "0067\n0011\n0101\n",
+        0,
+    );
+}

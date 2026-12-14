@@ -1300,6 +1300,7 @@ pub(crate) fn table_assign(
 }
 
 fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    const USAGE: &str = "hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]";
     if !sh.opts.hashall {
         sh.error("hash: hashing disabled");
         return Ok(1);
@@ -1331,6 +1332,7 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                             Some(p) => path = Some(p.clone()),
                             None => {
                                 sh.error("hash: -p: option requires an argument");
+                                crate::builtins::usage(USAGE);
                                 return Ok(2);
                             }
                         }
@@ -1340,9 +1342,7 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 }
                 c => {
                     sh.error(format!("hash: -{}: invalid option", c as char));
-                    crate::builtins::usage(
-                        "hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]",
-                    );
+                    crate::builtins::usage(USAGE);
                     return Ok(2);
                 }
             }
@@ -1365,6 +1365,15 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.resolver.clear();
     }
     if names.is_empty() {
+        if delete || terse {
+            let option = if delete { 'd' } else { 't' };
+            sh.error(format!("hash: -{option}: option requires an argument"));
+            return Ok(1);
+        }
+        if path.is_some() {
+            crate::builtins::usage(USAGE);
+            return Ok(2);
+        }
         if forget {
             return Ok(0);
         }
@@ -1374,8 +1383,11 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if list_v.is_empty() {
-            out(b"hash: hash table empty\n");
-            return Ok(0);
+            return Ok(if list {
+                0
+            } else {
+                out(b"hash: hash table empty\n")
+            });
         }
         list_v.sort();
         let mut buf = Vec::new();
@@ -1399,18 +1411,23 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut status = 0;
     let mut buf = Vec::new();
     for name in names {
-        if let Some(p) = &path {
-            sh.resolver.insert(name, p);
+        if !terse && let Some(p) = &path {
+            if oscall::fs::metadata(&p[..]).is_ok_and(|m| m.is_dir()) {
+                sh.error(format!("hash: {}: Is a directory", lossy(p)));
+                status = 1;
+            } else {
+                sh.resolver.insert(name, p);
+            }
             continue;
         }
-        if delete {
+        if delete && !terse {
             if !sh.resolver.remove(name) {
                 sh.error(format!("hash: {}: not found", lossy(name)));
                 status = 1;
             }
             continue;
         }
-        if terse || list {
+        if terse {
             match sh.resolver.get(name) {
                 Some(p) => {
                     if list {
@@ -1440,6 +1457,8 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         if name.contains(&b'/') || special(name).is_some() || regular(name).is_some() {
             continue;
         }
+        // An explicit `hash name` searches PATH afresh, including after -p.
+        sh.resolver.remove(name);
         let p = sh.vars.get(b"PATH").unwrap_or_default().to_vec();
         if sh.resolver.find(name, &p).is_none() {
             sh.error(format!("hash: {}: not found", lossy(name)));
@@ -1448,8 +1467,7 @@ fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             sh.resolver.set_hits(name, 0);
         }
     }
-    out(&buf);
-    Ok(status)
+    Ok(status | out(&buf))
 }
 
 /// Terminal settings changed by `read -s`/`-n`, restored on drop.
@@ -2188,6 +2206,8 @@ fn symbolic_umask(mode: &[u8], cur: u32) -> Result<u32, String> {
                     b'r' => 0o444,
                     b'w' => 0o222,
                     b'x' => 0o111,
+                    b'X' if !cur & 0o111 != 0 => 0o111,
+                    b'X' => 0,
                     b'u' => copy(6),
                     b'g' => copy(3),
                     b'o' => copy(0),
