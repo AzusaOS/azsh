@@ -134,6 +134,25 @@ fn complete_specs() {
 }
 
 #[test]
+fn script_history_respects_escaped_apostrophes_in_ansi_c_quotes() {
+    let d = scratch("history-ansi");
+    let (out, err, code) = run_in(
+        &d,
+        &[],
+        r#"set -o history
+set -H
+echo alpha
+echo !$ $'can\'t !' !!
+echo beta
+echo $'slashes\\' !$
+"#,
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "alpha\nalpha can't ! !!\nbeta\nslashes\\ beta\n");
+    assert!(!err.contains("event not found"), "{err}");
+}
+
+#[test]
 fn history_print_uses_custom_event_characters() {
     let d = scratch("history-print");
     let (out, err, status) = c(

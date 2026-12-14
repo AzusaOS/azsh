@@ -920,6 +920,28 @@ pub fn expand_with_options(
                 x.i += 2;
                 continue;
             }
+            b'$' if !dquote && line.get(x.i + 1) == Some(&b'\'') => {
+                // Bash's input history scan keeps the rest of the line
+                // literal after an escaped apostrophe in an ANSI-C string.
+                // A doubled backslash does not escape the closing quote.
+                let start = x.i;
+                x.i += 2;
+                while let Some(&c) = line.get(x.i) {
+                    x.i += 1;
+                    if c == b'\'' {
+                        break;
+                    }
+                    if c == b'\\' {
+                        if line.get(x.i) == Some(&b'\'') {
+                            x.i = line.len();
+                            break;
+                        }
+                        x.i = (x.i + 1).min(line.len());
+                    }
+                }
+                out.extend_from_slice(&line[start..x.i]);
+                continue;
+            }
             b'\'' if !dquote => squote = true,
             b'"' => dquote = !dquote,
             b'(' if !dquote || prev == Some(b'$') => {
