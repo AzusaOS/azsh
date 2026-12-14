@@ -59,6 +59,16 @@ impl Shell {
         }
     }
 
+    /// Keep the new descriptors after a successful `exec` redirection,
+    /// releasing only the copies made for rollback.
+    pub(crate) fn keep_redirects(&mut self, saved: Saved) {
+        for (_, copy) in self.saved_fds.drain(saved.0..) {
+            if let Some(fd) = copy {
+                sys::close(fd);
+            }
+        }
+    }
+
     fn save_fd(&mut self, fd: i32, save: bool, saved: &Saved) -> Result<(), Flow> {
         // An explicit target can collide with an outer backup even
         // when this command (e.g. exec) does not save its own changes.

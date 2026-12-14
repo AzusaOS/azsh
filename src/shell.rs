@@ -2465,18 +2465,23 @@ impl Shell {
             self.error("exec: restricted");
             return Ok(1);
         }
-        if let Err(f) = self.apply_redirects(redirects, false) {
-            // A special builtin: POSIX mode ends the shell.
-            if let Flow::Error(n) = f
-                && command_prefix.is_none()
-                && self.opts.posix
-                && !self.specials.interactive_shell
+        // A failed exec may return to the script. Back up descriptors
+        // for that case, and for partial failure in a list of redirects.
+        let may_return = !self.is_child && (self.opts.interactive || self.shopt.execfail);
+        let save = redirects.len() > 1 || (!args.is_empty() && may_return);
+        let saved = match self.apply_redirects(redirects, save) {
+            Ok(saved) => saved,
+            Err(Flow::Error(n))
+                if command_prefix.is_none()
+                    && self.opts.posix
+                    && !self.specials.interactive_shell =>
             {
                 return Err(Flow::Exit(n));
             }
-            return flow_status(f);
-        }
+            Err(f) => return flow_status(f),
+        };
         let Some(name) = args.first() else {
+            self.keep_redirects(saved);
             // Assignments stay, in POSIX mode only.
             if command_prefix.is_none() && self.opts.posix {
                 for (k, v) in assigns {
@@ -2500,6 +2505,7 @@ impl Shell {
                 } else {
                     self.command_env(assigns)
                 };
+                self.keep_redirects(saved);
                 return Err(Flow::Exit(applets::run_with_system(
                     applet,
                     args,
@@ -2507,8 +2513,15 @@ impl Shell {
                     &self.resolver.system,
                 )));
             }
+            if oscall::fs::metadata(name).is_ok_and(|m| m.is_dir()) {
+                self.error(format!(
+                    "exec: {}: cannot execute: Is a directory",
+                    lossy(name)
+                ));
+                return self.exec_failed(126, saved);
+            }
             self.error(format!("exec: {}: not found", lossy(name)));
-            return self.exec_failed(127);
+            return self.exec_failed(127, saved);
         };
         let env = if clear_env {
             Vec::new()
@@ -2533,8 +2546,12 @@ impl Shell {
         };
         self.reset_signals_for_exec();
         let status = self.exec_external(&path, &argv, &env, &shown)?;
-        self.sync_signals();
-        self.exec_failed(status)
+        // reset_signals_for_exec also reset user-installed traps beyond
+        // the job-control signals that sync_signals normally updates.
+        for signal in 1..=sys::sig::NSIG {
+            self.sync_signal(signal);
+        }
+        self.exec_failed(status, saved)
     }
 
     /// A command that is found nowhere, with a `command_not_found_handle`
@@ -2581,10 +2598,12 @@ impl Shell {
 
     /// After `exec` could not run its command: a non-interactive shell
     /// exits, unless `shopt -s execfail`.
-    fn exec_failed(&mut self, status: i32) -> Exec {
+    fn exec_failed(&mut self, status: i32, saved: crate::redir::Saved) -> Exec {
         if !self.is_child && (self.opts.interactive || self.shopt.execfail) {
+            self.restore_redirects(saved);
             return Ok(status);
         }
+        self.keep_redirects(saved);
         Err(Flow::Exit(status))
     }
 

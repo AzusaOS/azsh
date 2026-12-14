@@ -28,6 +28,36 @@ fn run(script: &str) -> (String, String, i32) {
 }
 
 #[test]
+fn failed_exec_restores_input_output_and_extra_descriptors() {
+    let (out, err, status) = run(r#"shopt -s execfail
+trap 'echo caught' USR1
+exec no-such-command-azsh >log 4>&2
+echo "failed $?"
+{ echo closed >&4; } 2>/dev/null || echo closed
+command exec /no-such-command-azsh >log
+echo "failed $?"
+kill -USR1 "$$"
+exec no-such-command-azsh <<<unexpected
+read -r line || echo eof
+exec >log 2>.
+echo "redirect $?"
+exec . >log
+echo "directory $?"
+exec 5>log 6>&5
+echo saved >&6
+cat log"#);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        out,
+        "failed 127\nclosed\nfailed 127\ncaught\neof\nredirect 1\ndirectory 126\nsaved\n"
+    );
+    assert!(
+        err.contains("exec: .: cannot execute: Is a directory"),
+        "{err}"
+    );
+}
+
+#[test]
 fn trace_follows_descriptor_changes_and_unset() {
     let (out, err, status) = run(r#"exec 4>first 5>second
 set -x
