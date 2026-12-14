@@ -373,12 +373,18 @@ impl Shell {
                     let text = self.decl_assign_text(a)?;
                     f.quoted(&text);
                 }
-                WordPart::CmdSub(prog) | WordPart::Backquote(prog, _) => {
+                WordPart::CmdSub(prog) => {
+                    let body = crate::print::substitution_program(prog, self.specials.lineno);
+                    let out = self.command_substitution(&body);
+                    self.emit(f, &out, ctx, in_dq);
+                }
+                WordPart::Backquote(prog, _) => {
                     let out = self.command_substitution(prog);
                     self.emit(f, &out, ctx, in_dq);
                 }
                 WordPart::FunctionSub { body, reply } => {
-                    let out = self.function_substitution(body, *reply)?;
+                    let body = crate::print::substitution_program(body, self.specials.lineno);
+                    let out = self.function_substitution(&body, *reply)?;
                     self.emit(f, &out, ctx, in_dq);
                 }
                 WordPart::ProcSub(write, prog) => {

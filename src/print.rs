@@ -51,6 +51,9 @@ struct Printer {
     pending: Vec<HereDoc>,
     /// Bodies were just written: the next list separator loses its `;`.
     skip: bool,
+    /// Byte positions of simple commands, when computing the line
+    /// numbers seen by commands inside a substitution.
+    offsets: Option<Vec<usize>>,
 }
 
 impl Printer {
@@ -65,6 +68,7 @@ impl Printer {
             posix,
             pending: Vec::new(),
             skip: false,
+            offsets: None,
         }
     }
 
@@ -306,6 +310,9 @@ impl Printer {
     }
 
     fn simple(&mut self, s: &SimpleCommand) {
+        if let Some(offsets) = &mut self.offsets {
+            offsets.push(self.out.len());
+        }
         let mut first = true;
         let mut space = |p: &mut Printer| {
             if !std::mem::take(&mut first) {
@@ -1068,6 +1075,93 @@ fn plain(f: impl FnOnce(&mut Printer)) -> String {
 /// The text of a list on one line (`a; b && c &`).
 pub fn program(p: &Program) -> String {
     plain(|pr| pr.list(p))
+}
+
+/// Bash executes a normalized command list in `$(...)` and `${ ...; }`.
+/// A loop header introduces new lines, while semicolon-separated simple
+/// commands share a line. Use that layout for diagnostics and LINENO
+/// while executing the original parsed commands without reparsing text.
+pub(crate) fn substitution_program(p: &Program, mut line: usize) -> std::borrow::Cow<'_, Program> {
+    use std::borrow::Cow;
+    if line == 0
+        || p.is_empty()
+        || (p.len() == 1
+            && p[0].and_or.rest.is_empty()
+            && matches!(p[0].and_or.first.commands.as_slice(), [Command::Simple(s)] if s.line == line))
+    {
+        return Cow::Borrowed(p);
+    }
+    let mut pr = Printer::new(Layout::Plain, false);
+    pr.subst = true;
+    pr.offsets = Some(Vec::new());
+    pr.list(p);
+    let mut previous = 0;
+    let mut lines = pr.offsets.unwrap().into_iter().map(|offset| {
+        line += pr.out[previous..offset]
+            .iter()
+            .filter(|&&c| c == b'\n')
+            .count();
+        previous = offset;
+        line
+    });
+    let mut body = p.clone();
+    set_list_lines(&mut body, &mut lines);
+    Cow::Owned(body)
+}
+
+fn set_list_lines(p: &mut Program, lines: &mut impl Iterator<Item = usize>) {
+    for item in p {
+        let ao = &mut item.and_or;
+        for pl in std::iter::once(&mut ao.first).chain(ao.rest.iter_mut().map(|(_, pl)| pl)) {
+            for cmd in &mut pl.commands {
+                set_command_lines(cmd, lines);
+            }
+        }
+    }
+}
+
+fn set_command_lines(cmd: &mut Command, lines: &mut impl Iterator<Item = usize>) {
+    match cmd {
+        Command::Simple(s) => s.line = lines.next().unwrap_or(s.line),
+        Command::FuncDef(_, body, ..) => set_command_lines(std::rc::Rc::make_mut(body), lines),
+        Command::Compound(c, _) => match c.as_mut() {
+            Compound::Brace(p)
+            | Compound::Subshell(p)
+            | Compound::For { body: p, .. }
+            | Compound::ArithFor { body: p, .. }
+            | Compound::Select { body: p, .. } => set_list_lines(p, lines),
+            Compound::If {
+                branches,
+                otherwise,
+            } => {
+                for (cond, body) in branches {
+                    set_list_lines(cond, lines);
+                    set_list_lines(body, lines);
+                }
+                if let Some(body) = otherwise {
+                    set_list_lines(body, lines);
+                }
+            }
+            Compound::Loop { cond, body, .. } => {
+                set_list_lines(cond, lines);
+                set_list_lines(body, lines);
+            }
+            Compound::Case { arms, .. } => {
+                for arm in arms {
+                    set_list_lines(&mut arm.body, lines);
+                }
+            }
+            Compound::Time {
+                pipeline: Some(pl), ..
+            } => {
+                for c in &mut pl.commands {
+                    set_command_lines(c, lines);
+                }
+            }
+            Compound::Coproc { body, .. } => set_command_lines(body, lines),
+            Compound::Time { pipeline: None, .. } | Compound::Arith(..) | Compound::Cond(..) => {}
+        },
+    }
 }
 
 /// The text of a background and-or list, as `jobs` shows it (see

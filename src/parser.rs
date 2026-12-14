@@ -1563,6 +1563,9 @@ impl<'a> Parser<'a> {
             if cmd.words.is_empty()
                 && let Some(a) = self.try_assignment()?
             {
+                if cmd.assigns.is_empty() && cmd.redirects.is_empty() {
+                    cmd.line = self.line();
+                }
                 cmd.assigns.push(a);
                 continue;
             }
@@ -1594,6 +1597,9 @@ impl<'a> Parser<'a> {
             }
             if cmd.words.is_empty() {
                 first_word = start..self.pos;
+                if cmd.assigns.is_empty() && cmd.redirects.is_empty() {
+                    cmd.line = self.line();
+                }
             }
             cmd.words.push(w);
         }

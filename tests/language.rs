@@ -551,3 +551,15 @@ for i in x; do :; done < /missing-path-azsh-no-such-file
         "{err}"
     );
 }
+
+#[test]
+fn nested_substitution_lines_follow_the_rendered_command_list() {
+    let (out, err, code) = run(r#"echo "${ echo $LINENO;
+for x in foo; do echo $(echo $LINENO); done
+echo $LINENO; }"
+a=$(echo $LINENO
+echo $LINENO)
+echo "$a"
+echo "$(case x in x) echo $LINENO;; esac)""#);
+    assert_eq!((out.as_str(), code), ("1\n3\n5\n5\n6\n8\n", 0), "{err}");
+}
