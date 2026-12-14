@@ -112,7 +112,7 @@ pub fn hist_file(sh: &Shell) -> Option<Vec<u8>> {
         .map(<[u8]>::to_vec)
 }
 
-fn hist_filter(sh: &Shell) -> Filter {
+pub(crate) fn hist_filter(sh: &Shell) -> Filter {
     Filter::new(
         sh.vars.get(b"HISTCONTROL"),
         sh.vars.get(b"HISTIGNORE"),

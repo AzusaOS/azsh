@@ -134,6 +134,19 @@ fn complete_specs() {
 }
 
 #[test]
+fn history_insert_respects_filters_and_size() {
+    let d = scratch("history-insert");
+    let (o, e, status) = c(
+        &d,
+        "HISTSIZE=2; HISTIGNORE='omit*'; HISTCONTROL=ignoreboth
+history -s first; history -s second; history -s ' hidden'
+history -s second; history -s omitted; history -s third; history",
+    );
+    assert_eq!(status, 0, "{e}");
+    assert_eq!(o, "    2  second\n    3  third\n");
+}
+
+#[test]
 fn history_builtin() {
     let d = scratch("history");
     let (o, _, _) = c(

@@ -82,16 +82,15 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     if let Some(d) = delete {
         return Ok(history_delete(sh, &d));
     }
+    // -p expands against the preceding commands. -s replaces its own
+    // command with the supplied text. Respect HISTIGNORE in both cases.
+    if (flags.contains(&b's') || flags.contains(&b'p')) && std::mem::take(&mut h.last_added) {
+        h.pop();
+    }
     if flags.contains(&b's') {
-        // The `history -s` line itself is replaced.
-        let h = &mut sh.edit.history;
-        if std::mem::take(&mut h.last_added) {
-            h.pop();
-        }
         let line = rest.join(&b' ');
-        if !line.is_empty() {
-            h.push(line, crate::tz::now());
-        }
+        let filter = ed::hist_filter(sh);
+        sh.edit.history.add(&line, &filter);
         return Ok(0);
     }
     if flags.contains(&b'p') {
