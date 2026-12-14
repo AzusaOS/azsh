@@ -602,7 +602,21 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
 
     let mut status = 0;
     for arg in args {
-        match declare_one(sh, arg, &attrs, mode, global, &compound, &bname) {
+        // Expose the global binding even if the local is a nameref.
+        // The regular declaration path applies array and integer attributes.
+        let name = arg
+            .split(|&c| matches!(c, b'[' | b'+' | b'='))
+            .next()
+            .unwrap_or_default();
+        let swap = global && sh.vars.is_shadowed(name);
+        if swap {
+            sh.vars.swap_global(name);
+        }
+        let result = declare_one(sh, arg, &attrs, mode, global, &compound, &bname);
+        if swap {
+            sh.vars.swap_global(name);
+        }
+        match result {
             Ok(()) => {}
             Err(Flow::Error(n)) if sh.posix_special() && sh.no_errexit == 0 => {
                 return Err(Flow::Exit(n));
@@ -794,22 +808,17 @@ fn declare_one(
         let inherit = sh.shopt.localvar_inherit || sh.is_temp_function_binding(name);
         sh.vars.make_local_with(name, inherit);
     }
-    if global && in_func && sh.vars.is_shadowed(name) {
-        // `declare -g` under a local of the same name: set the global
-        // directly (as a string; attributes beyond -x/-r apply later).
-        sh.vars.with_global(name, |slot| {
-            let v = slot.get_or_insert_default();
-            if let Some(val) = value {
-                v.value = Some(Value::Str(val.to_vec()));
-            }
-            if attrs.exported == Some(true) {
-                v.exported = true;
-            }
-            if attrs.readonly == Some(true) {
-                v.readonly = true;
-            }
-        });
-        return Ok(());
+    if sub.is_some() && attrs.nameref != Some(true) {
+        sh.remove_nameref_for_array(name)?;
+    }
+    if make_local && attrs.nameref.is_none() && sh.vars.is_local(name) {
+        let target = sh.vars.resolve(name);
+        if target != name && is_name(target) && !sh.vars.is_local(target) {
+            // A declaration through a reference already local to this
+            // function makes its target local too.
+            let target = target.to_vec();
+            sh.vars.make_local_with(&target, sh.shopt.localvar_inherit);
+        }
     }
 
     // -n assigns a reference itself. +n keeps the reference active
@@ -919,12 +928,22 @@ fn declare_one(
                 ));
                 return Err(Flow::Error(1));
             }
-            if val == name {
-                sh.error(format!(
-                    "{bname}: {}: nameref variable self references not allowed",
-                    lossy(name)
-                ));
-                return Err(Flow::Error(1));
+            if split_subscript(val).map_or(val, |(base, _)| base) == name {
+                if !make_local {
+                    let prefix = if append {
+                        String::new()
+                    } else {
+                        format!("{bname}: ")
+                    };
+                    sh.error(format!(
+                        "{prefix}{}: nameref variable self references not allowed",
+                        lossy(name)
+                    ));
+                    return Err(Flow::Error(1));
+                }
+                let warning = format!("warning: {}: circular name reference", lossy(name));
+                sh.error(format!("{bname}: {warning}"));
+                sh.error(warning);
             }
         }
     }

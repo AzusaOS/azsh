@@ -952,6 +952,10 @@ impl Shell {
     /// computed for the special variables. An element reference
     /// (`declare -n r=a[1]`) is a one-element value.
     pub fn with_value<R>(&self, name: &[u8], f: impl FnOnce(Option<&Value>) -> R) -> R {
+        if self.vars.local_self_ref(name) {
+            self.error(format!("warning: {}: circular name reference", lossy(name)));
+            return f(self.vars.global_var(name).and_then(|v| v.value.as_ref()));
+        }
         if self.vars.is_circular(name) {
             self.error(format!("warning: {}: circular name reference", lossy(name)));
             return f(None);
@@ -1178,12 +1182,40 @@ impl Shell {
 
     /// `name=value` or `name+=value`.
     pub fn assign_scalar(&mut self, name: &[u8], value: Vec<u8>, append: bool) -> Result<(), Flow> {
+        if self.vars.local_self_ref(name) {
+            self.error(format!(
+                "warning: {}: maximum nameref depth ({}) exceeded",
+                lossy(name),
+                crate::vars::NAMEREF_DEPTH
+            ));
+            self.vars.swap_global(name);
+            let result = self.assign_scalar(name, value, append);
+            self.vars.swap_global(name);
+            return result;
+        }
         if self.vars.is_circular(name) {
             return Err(self
                 .report_error(format!("warning: {}: circular name reference", lossy(name)))
                 .unwrap_or(Flow::Error(1)));
         }
         if let Some((base, sub)) = self.expand_nameref_target(name)? {
+            if base == name {
+                if self
+                    .vars
+                    .var(name)
+                    .and_then(Var::scalar)
+                    .is_some_and(|v| split_subscript(v).is_some())
+                {
+                    self.error(format!(
+                        "`{}': not a valid identifier",
+                        lossy(self.vars.resolve(name))
+                    ));
+                    return Err(self.discard(false));
+                }
+                // A chain terminating at a subscript on its starting
+                // name becomes an array on assignment.
+                self.remove_nameref_for_array(name)?;
+            }
             return self.assign_element(&base, &sub, value, append);
         }
         let resolved = self.vars.resolve(name).to_vec();
@@ -1271,6 +1303,23 @@ impl Shell {
         }
         if self.opts.allexport {
             self.vars.export(resolved, true);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_nameref_for_array(&mut self, name: &[u8]) -> Result<(), Flow> {
+        if let Some(var) = self.vars.var_mut(name)
+            && var.nameref
+        {
+            if var.readonly {
+                return Err(self.readonly_error(name));
+            }
+            var.nameref = false;
+            var.value = None;
+            self.error(format!(
+                "warning: {}: removing nameref attribute",
+                lossy(name)
+            ));
         }
         Ok(())
     }

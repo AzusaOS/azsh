@@ -329,6 +329,33 @@ impl Vars {
         (n, last)
     }
 
+    /// A local `declare -n x=x` can read and write the global x, even
+    /// if a caller also has a local x.
+    pub(crate) fn local_self_ref(&self, name: &[u8]) -> bool {
+        self.map
+            .get(name)
+            .is_some_and(|v| v.nameref && v.scalar() == Some(name))
+            && self.is_shadowed(name)
+    }
+
+    pub(crate) fn global_var(&self, name: &[u8]) -> Option<&Var> {
+        self.scopes
+            .iter()
+            .find_map(|scope| scope.get(name))
+            .map_or_else(|| self.var(name), Option::as_ref)
+    }
+
+    /// Exchange the visible and global bindings while performing a
+    /// global assignment. A second exchange restores the local.
+    pub(crate) fn swap_global(&mut self, name: &[u8]) {
+        if let Some(slot) = self.scopes.iter_mut().find_map(|scope| scope.get_mut(name)) {
+            let current = self.map.remove(name);
+            if let Some(var) = std::mem::replace(slot, current) {
+                self.map.insert(name.to_vec(), var);
+            }
+        }
+    }
+
     /// Whether the namerefs from `name` go round in a circle (`declare
     /// -n a=b b=a`).
     pub fn is_circular(&self, name: &[u8]) -> bool {
