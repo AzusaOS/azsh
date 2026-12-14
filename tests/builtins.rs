@@ -1307,3 +1307,20 @@ POSIXLY_CORRECT=1 f; show"#,
         0,
     );
 }
+
+#[test]
+fn repeated_time_keywords_measure_one_pipeline() {
+    let (out, err, status) = run_full(
+        &[
+            "-c",
+            "TIMEFORMAT=elapsed; time time echo once; time ! time ! false; echo $?; f() { ! time time -p true; }; type f",
+        ],
+        "",
+    );
+    assert_eq!(status, 0);
+    assert_eq!(err, "elapsed\nelapsed\n");
+    assert_eq!(
+        out,
+        "once\n1\nf is a function\nf () \n{ \n    time -p ! true\n}\n"
+    );
+}

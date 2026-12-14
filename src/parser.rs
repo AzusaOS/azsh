@@ -709,11 +709,36 @@ impl<'a> Parser<'a> {
 
     fn parse_pipeline(&mut self) -> R<Pipeline> {
         self.skip_blanks();
-        let mut negate = false;
-        loop {
+        // `time`, `time -p` and `!` are flags on one pipeline. Collect
+        // them before parsing the commands, even when interleaved.
+        let (mut negate, mut timed, mut posix) = (false, false, false);
+        let pipeline = loop {
             self.check_alias()?;
+            if self.eat_reserved(b"time") {
+                timed = true;
+                loop {
+                    self.skip_blanks();
+                    let w = self.peek_bare();
+                    match w {
+                        b"-p" => posix = true,
+                        b"--" => {
+                            // `time --` prints back as `time -p`.
+                            posix = true;
+                            self.pos += 2;
+                            self.skip_blanks();
+                            break;
+                        }
+                        _ => break,
+                    }
+                    self.pos += w.len();
+                }
+                if self.at_command_end() {
+                    break None;
+                }
+                continue;
+            }
             if !self.eat_reserved(b"!") {
-                break;
+                break Some(self.parse_pipeline_commands()?);
             }
             negate = !negate;
             self.skip_blanks();
@@ -724,43 +749,30 @@ impl<'a> Parser<'a> {
                     && !self.starts_with(b"&&")
                     && !self.starts_with(b"&>"))
             {
-                return Ok(Pipeline {
-                    negate,
-                    commands: vec![Command::Simple(SimpleCommand {
-                        line: self.line(),
-                        ..SimpleCommand::default()
-                    })],
-                });
+                break Some(vec![Command::Simple(SimpleCommand {
+                    line: self.line(),
+                    ..SimpleCommand::default()
+                })]);
             }
-        }
-        if self.eat_reserved(b"time") {
-            let mut posix = false;
-            loop {
-                self.skip_blanks();
-                let w = self.peek_bare();
-                if w == b"-p" {
-                    posix = true;
-                } else if w == b"--" {
-                    // `time --` prints back as `time -p` (as bash does).
-                    posix = true;
-                    self.pos += 2;
-                    break;
-                } else {
-                    break;
-                }
-                self.pos += w.len();
-            }
-            let pipeline = if self.at_command_end() {
-                None
-            } else {
-                Some(Box::new(self.parse_pipeline()?))
-            };
-            let time = Command::Compound(Box::new(Compound::Time { posix, pipeline }), Vec::new());
-            return Ok(Pipeline {
-                negate,
-                commands: vec![time],
+        };
+        let commands = if timed {
+            let pipeline = pipeline.map(|commands| {
+                Box::new(Pipeline {
+                    negate: false,
+                    commands,
+                })
             });
-        }
+            vec![Command::Compound(
+                Box::new(Compound::Time { posix, pipeline }),
+                Vec::new(),
+            )]
+        } else {
+            pipeline.expect("only a bare time has no commands")
+        };
+        Ok(Pipeline { negate, commands })
+    }
+
+    fn parse_pipeline_commands(&mut self) -> R<Vec<Command>> {
         let mut commands = vec![self.parse_command()?];
         loop {
             self.skip_blanks();
@@ -790,7 +802,7 @@ impl<'a> Parser<'a> {
             self.skip_linebreaks()?;
             commands.push(self.parse_command()?);
         }
-        Ok(Pipeline { negate, commands })
+        Ok(commands)
     }
 
     /// Whether nothing of a command follows: the end of the input, a
