@@ -354,6 +354,36 @@ impl Vars {
             .map_or_else(|| self.var(name), Option::as_ref)
     }
 
+    /// Shadowed bindings along a global declaration's nameref chain.
+    /// Resolve the entire chain in the global scope before exposing it.
+    pub(crate) fn global_targets<'a>(&'a self, mut name: &'a [u8], follow: bool) -> Vec<Vec<u8>> {
+        let mut names = Vec::new();
+        for _ in 0..=NAMEREF_DEPTH {
+            if self.is_shadowed(name) {
+                if names.iter().any(|n| n == name) {
+                    break;
+                }
+                names.push(name.to_vec());
+            }
+            let Some(target) = self
+                .global_var(name)
+                .filter(|v| follow && v.nameref)
+                .and_then(Var::scalar)
+                .filter(|target| !target.is_empty() && *target != name)
+            else {
+                break;
+            };
+            if let Some((base, _)) = split_subscript(target) {
+                if self.is_shadowed(base) && !names.iter().any(|n| n == base) {
+                    names.push(base.to_vec());
+                }
+                break;
+            }
+            name = target;
+        }
+        names
+    }
+
     /// Exchange the visible and global bindings while performing a
     /// global assignment. A second exchange restores the local.
     pub(crate) fn swap_global(&mut self, name: &[u8]) {

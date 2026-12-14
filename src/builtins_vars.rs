@@ -610,14 +610,14 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
             .split(|&c| matches!(c, b'[' | b'+' | b'='))
             .next()
             .unwrap_or_default();
-        let swap = global && sh.vars.is_shadowed(name);
-        if swap {
-            sh.vars.swap_global(name);
-        }
-        let result = declare_one(sh, arg, &attrs, mode, global, &compound, &bname);
-        if swap {
-            sh.vars.swap_global(name);
-        }
+        let declare =
+            |sh: &mut Shell| declare_one(sh, arg, &attrs, mode, global, &compound, &bname);
+        let result = if global {
+            let targets = sh.vars.global_targets(name, attrs.nameref != Some(true));
+            sh.declaration_scope(targets, declare)
+        } else {
+            declare(sh)
+        };
         match result {
             Ok(()) => {}
             Err(Flow::Error(n)) if sh.posix_special() && sh.no_errexit == 0 => {
@@ -800,8 +800,10 @@ fn declare_one(
         Mode::Declare => in_func && !global,
         _ => false,
     };
-    if make_local && !sh.vars.is_local(name) {
-        if sh.vars.var(name).is_some_and(|v| v.readonly) {
+    let localize = |sh: &mut Shell, name: &[u8]| {
+        // A global readonly binding cannot be shadowed. A caller's local
+        // binding, even one marked readonly, belongs to a different scope.
+        if !sh.vars.is_shadowed(name) && sh.vars.var(name).is_some_and(|v| v.readonly) {
             sh.error(format!("{bname}: {}: readonly variable", lossy(name)));
             return Err(Flow::Error(1));
         }
@@ -809,6 +811,10 @@ fn declare_one(
         // starts with that value even without localvar_inherit.
         let inherit = sh.shopt.localvar_inherit || sh.is_temp_function_binding(name);
         sh.vars.make_local_with(name, inherit);
+        Ok(())
+    };
+    if make_local && !sh.vars.is_local(name) {
+        localize(sh, name)?;
     }
     if sub.is_some() && attrs.nameref != Some(true) {
         sh.remove_nameref_for_array(name)?;
@@ -819,7 +825,7 @@ fn declare_one(
             // A declaration through a reference already local to this
             // function makes its target local too.
             let target = target.to_vec();
-            sh.vars.make_local_with(&target, sh.shopt.localvar_inherit);
+            localize(sh, &target)?;
         }
     }
 
@@ -1126,7 +1132,8 @@ fn declare_one(
                 // splitting, substitutions and array splicing.
                 let items =
                     if !array_word && let Some(items) = crate::parser::parse_array_literal(val) {
-                        sh.expand_array_items(&items, sh.is_assoc(name))?
+                        let associative = sh.is_assoc(name);
+                        sh.declaration_input(|sh| sh.expand_array_items(&items, associative))?
                     } else {
                         parse_compound(val)
                     };
@@ -1136,17 +1143,21 @@ fn declare_one(
                     sh.error(format!("{}[]: bad array subscript", lossy(name)));
                     return Err(Flow::Error(1));
                 }
-                if sh
-                    .specials
-                    .expanded_subscripts
-                    .iter()
-                    .any(|word| word == arg)
-                {
-                    sh.assign_element(name, sub, val.to_vec(), append)
-                } else {
-                    let sub = sh.expand_element_subscript(name, sub)?;
-                    sh.assign_element(name, &sub, val.to_vec(), append)
-                }
+                // For an explicit element, -g applies the declaration
+                // attributes globally, then assigns the visible element.
+                sh.declaration_input(|sh| {
+                    if sh
+                        .specials
+                        .expanded_subscripts
+                        .iter()
+                        .any(|word| word == arg)
+                    {
+                        sh.assign_element(name, sub, val.to_vec(), append)
+                    } else {
+                        let sub = sh.expand_element_subscript(name, sub)?;
+                        sh.assign_element(name, &sub, val.to_vec(), append)
+                    }
+                })
             } else {
                 sh.assign_scalar(name, val.to_vec(), append)
             }

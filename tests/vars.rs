@@ -847,3 +847,62 @@ echo ${a['1']}; echo skipped"#;
         "sh: line 2: [-2]: bad array subscript\nsh: line 4: '1': arithmetic syntax error: operand expected (error token is \"'1'\")\n"
     );
 }
+
+#[test]
+fn localizing_a_reference_checks_its_target_and_inherits_function_prefixes() {
+    let script = r#"readonly x=global
+f(){ local -n r=x; local r=local; echo "$? $r $x"; }
+f
+y=global
+g(){ local -n r=y; local r+=plus; echo "$r $y"; }
+y=temp g
+echo "$y""#;
+    assert_eq!(
+        run(script),
+        (
+            "1 global global\ntempplus tempplus\nglobal\n".into(),
+            "sh: line 2: local: x: readonly variable\n".into()
+        )
+    );
+}
+
+#[test]
+fn global_declaration_follows_the_global_chain_through_shadowed_bindings() {
+    let script = r#"x=global
+declare -n link=x ref=link
+inner(){ local x=inner link=other; declare -g ref=updated; echo "$x $link"; }
+outer(){ local x=outer; inner; echo "$x"; }
+outer
+echo "$x $link""#;
+    assert_eq!(
+        run(script),
+        (
+            "inner other\nouter\nupdated updated\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn global_integer_and_array_declarations_evaluate_inputs_with_local_bindings() {
+    let script = r#"x=1
+a=(before)
+b=g
+f(){
+    local x=2 a=3 b=l
+    declare -gi x=x+++3
+    declare -gai a=([a]=a+1)
+    declare -gi b[2]=2+3
+    echo "$x $a"
+    declare -p b
+}
+f
+declare -p x a b"#;
+    assert_eq!(
+        run(script),
+        (
+            "3 3\ndeclare -a b=([0]=\"l\" [2]=\"2+3\")\ndeclare -i x=\"5\"\ndeclare -ai a=([3]=\"4\")\ndeclare -ai b=([0]=\"g\")\n".into(),
+            String::new()
+        )
+    );
+}

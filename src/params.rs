@@ -91,6 +91,8 @@ pub struct Specials {
     pub arith_depth: usize,
     /// Namerefs whose stored array subscripts are currently being expanded.
     active_refs: Vec<Vec<u8>>,
+    /// Local bindings temporarily hidden by the destination of `declare -g`.
+    hidden_locals: Vec<Vec<u8>>,
     /// Diagnostic prefix while a builtin assigns an integer variable.
     integer_prefix: String,
 }
@@ -149,6 +151,7 @@ impl Default for Specials {
             alias_order: Vec::new(),
             arith_depth: 0,
             active_refs: Vec::new(),
+            hidden_locals: Vec::new(),
             integer_prefix: String::new(),
         }
     }
@@ -556,6 +559,35 @@ impl Shell {
         let result = f(self);
         self.specials.integer_prefix = saved;
         result
+    }
+
+    /// Expose global destinations while applying declaration attributes.
+    /// The enclosing scope is restored even if an assignment reports an error.
+    pub(crate) fn declaration_scope<T>(
+        &mut self,
+        mut globals: Vec<Vec<u8>>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let switch = |sh: &mut Self, names: &mut Vec<Vec<u8>>| {
+            for name in names.iter().chain(&sh.specials.hidden_locals) {
+                sh.vars.swap_global(name);
+            }
+            std::mem::swap(names, &mut sh.specials.hidden_locals);
+        };
+        switch(self, &mut globals);
+        let result = f(self);
+        switch(self, &mut globals);
+        result
+    }
+
+    /// Expressions supplying a value or index see the caller's locals
+    /// even when the result is to be stored in a global variable.
+    pub(crate) fn declaration_input<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.specials.hidden_locals.is_empty() {
+            f(self)
+        } else {
+            self.declaration_scope(Vec::new(), f)
+        }
     }
 
     /// Reports an arithmetic error as bash: `prefix` (`((: `, `let: `...)
@@ -1139,7 +1171,7 @@ impl Shell {
     }
 
     fn arith_subscript(&mut self, text: &[u8]) -> Result<i64, Flow> {
-        match self.arith(text) {
+        match self.declaration_input(|sh| sh.arith(text)) {
             Ok(v) => Ok(v),
             // As bash: this one also abandons an `eval` or `-c` text.
             Err(e) => Err(self.arith_error("", &e).unwrap_or(self.discard(true))),
@@ -1182,7 +1214,7 @@ impl Shell {
         let mut value = if integer {
             let prefix = self.specials.integer_prefix.clone();
             let mut integer_value = |text: &[u8]| {
-                self.arith_raw(text, &prefix)
+                self.declaration_input(|sh| sh.arith_raw(text, &prefix))
                     .map_err(|e| self.arith_error(&prefix, &e).unwrap_or(self.discard(true)))
             };
             let mut v = integer_value(&value)?;
