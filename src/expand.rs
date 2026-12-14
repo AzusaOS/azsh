@@ -480,25 +480,19 @@ impl Shell {
         }
     }
 
-    /// Character operations follow the shell's current locale variables,
-    /// including assignments that have not been exported.
-    pub(crate) fn utf8_locale(&self) -> bool {
-        [&b"LC_ALL"[..], b"LC_CTYPE", b"LANG"]
-            .into_iter()
-            .find_map(|name| self.vars.get(name).filter(|value| !value.is_empty()))
-            .is_some_and(|locale| {
-                locale.windows(5).any(|s| s.eq_ignore_ascii_case(b"UTF-8"))
-                    || locale.windows(4).any(|s| s.eq_ignore_ascii_case(b"UTF8"))
-            })
-    }
-
     fn character_count(&self, v: &[u8]) -> usize {
-        if !self.utf8_locale() || v.is_ascii() {
+        if v.is_ascii() {
             return v.len();
         }
-        v.utf8_chunks()
-            .map(|part| part.valid().chars().count() + part.invalid().len())
-            .sum()
+        let encoding = self.encoding();
+        match encoding {
+            crate::encoding::Encoding::Bytes => v.len(),
+            crate::encoding::Encoding::Utf8 => v
+                .utf8_chunks()
+                .map(|part| part.valid().chars().count() + part.invalid().len())
+                .sum(),
+            crate::encoding::Encoding::Big5 => encoding.offsets(v).count(),
+        }
     }
 
     pub(crate) fn case_map(&self, v: &[u8], op: CaseOp, all: bool, pat: &[u8]) -> Vec<u8> {
@@ -1091,7 +1085,7 @@ impl Shell {
                 }
             }
             Source::Scalar(v) => {
-                let bounds = char_bounds(&v, self.utf8_locale());
+                let bounds: Vec<_> = self.encoding().offsets(&v).chain([v.len()]).collect();
                 let n = bounds.len() as i64 - 1;
                 let start = if off < 0 { n + off } else { off };
                 if start < 0 || start > n {
@@ -1120,7 +1114,9 @@ impl Shell {
         let name = t.name.as_slice();
         Ok(Some(match c {
             b'Q' => map_pval(val, crate::params::quote_q),
-            b'E' => map_pval(val, ansi_c_unescape),
+            b'E' => map_pval(val, |v| {
+                crate::params::decode_escapes(v, false, self.encoding())
+            }),
             b'P' => {
                 let items = match val {
                     PVal::One(v) => return Ok(Some(PVal::One(v.map(|v| self.prompt_expand(&v))))),
@@ -1731,11 +1727,6 @@ fn map_case(v: &[u8], op: CaseOp, all: bool, pat: &[u8], utf8: bool) -> Vec<u8> 
         out.extend_from_slice(conv[0].encode_utf8(&mut buf).as_bytes());
     }
     out
-}
-
-/// The backslash escapes of `$'...'` (for `${v@E}`).
-pub(crate) fn ansi_c_unescape(s: &[u8]) -> Vec<u8> {
-    crate::params::ansi_c_decode(s)
 }
 
 /// A word that reads as an assignment, `name=~/bin:~/sbin`, has its

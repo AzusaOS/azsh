@@ -142,6 +142,7 @@ pub struct Parser<'a> {
     extglob: bool,
     /// POSIX quoting rules inside double-quoted parameter expansions.
     posix: bool,
+    pub(crate) encoding: crate::encoding::Encoding,
     /// A syntax error occurred within a current-shell substitution.
     substitution_error: bool,
     /// An operator where an array element should have been.
@@ -199,6 +200,7 @@ impl<'a> Parser<'a> {
             warnings: Vec::new(),
             extglob: false,
             posix: false,
+            encoding: crate::encoding::Encoding::Utf8,
             substitution_error: false,
             invalid_array_item: false,
             regex: false,
@@ -231,6 +233,7 @@ impl<'a> Parser<'a> {
     fn nested<'b>(&self, src: &'b [u8]) -> Parser<'b> {
         let mut parser = Parser::new(src).with_extglob(self.extglob);
         parser.posix = self.posix;
+        parser.encoding = self.encoding;
         parser
     }
 
@@ -1981,6 +1984,11 @@ impl<'a> Parser<'a> {
                     e
                 });
             };
+            if self.encoding.big5_pair(&self.src[self.pos..]) {
+                lit.extend_from_slice(&self.src[self.pos..self.pos + 2]);
+                self.pos += 2;
+                continue;
+            }
             if matches!(mode, Mode::Normal | Mode::Cond) {
                 let opens = b == b'('
                     && (group_depth > 0
@@ -2199,6 +2207,7 @@ impl<'a> Parser<'a> {
             Some(map) => {
                 let mut r = Reader::new(&inner).starting_at_line(line);
                 r.set_posix(self.posix);
+                r.encoding = self.encoding;
                 let mut out = Vec::new();
                 loop {
                     match r.next_command_with_extglob(Some(map), self.extglob) {
@@ -2723,6 +2732,11 @@ impl<'a> Parser<'a> {
             let Some(b) = self.peek() else {
                 return self.eof_err("matching `''");
             };
+            if self.encoding.big5_pair(&self.src[self.pos..]) {
+                raw.extend_from_slice(&self.src[self.pos..self.pos + 2]);
+                self.pos += 2;
+                continue;
+            }
             self.pos += 1;
             match b {
                 b'\'' => break,
@@ -2736,7 +2750,11 @@ impl<'a> Parser<'a> {
                 _ => raw.push(b),
             }
         }
-        Ok(WordPart::Quoted(crate::params::ansi_c_literal(&raw)))
+        Ok(WordPart::Quoted(crate::params::decode_escapes(
+            &raw,
+            true,
+            self.encoding,
+        )))
     }
 }
 
@@ -2967,6 +2985,7 @@ pub struct Reader {
     /// Saved only when aliases change the input named in diagnostics.
     original: Option<Vec<u8>>,
     posix: bool,
+    pub(crate) encoding: crate::encoding::Encoding,
     pos: usize,
     /// How much longer the buffer is than the input before `pos`.
     delta: isize,
@@ -2991,6 +3010,7 @@ impl Reader {
             warnings: Vec::new(),
             original: None,
             posix: false,
+            encoding: crate::encoding::Encoding::Utf8,
             pos: 0,
             delta: 0,
             spans: Vec::new(),
@@ -3087,6 +3107,7 @@ impl Reader {
             let mut p = Parser::new(&self.buf).with_extglob(extglob);
             p.final_input = self.final_input;
             p.posix = self.posix;
+            p.encoding = self.encoding;
             p.line_cache.set(self.line_at);
             p.pos = self.pos;
             if let Some(map) = aliases.filter(|m| !m.is_empty()) {

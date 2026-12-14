@@ -514,6 +514,7 @@ impl Shell {
         let mut parser = Reader::new(src).starting_at_line(first_line);
         loop {
             parser.set_posix(self.opts.posix);
+            parser.encoding = self.encoding();
             let command = parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob);
             self.parser_warnings(&parser);
             match command {
@@ -694,6 +695,7 @@ impl Shell {
             let consumed = loop {
                 let start = parser.offset();
                 parser.set_posix(self.opts.posix);
+                parser.encoding = self.encoding();
                 let command =
                     parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob);
                 if eof || !command.as_ref().is_err_and(|e| e.incomplete) {

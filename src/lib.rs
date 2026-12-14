@@ -38,6 +38,7 @@ pub mod builtins_jobs;
 pub mod builtins_misc;
 mod builtins_vars;
 pub mod edit;
+mod encoding;
 mod expand;
 pub mod glob;
 pub mod help;

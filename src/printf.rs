@@ -2,6 +2,7 @@
 //! `%q`, `%Q`, `%n`, `%S`, `%C` and `%(fmt)T`, `-v var`, and the format reused until the
 //! arguments run out.
 
+use crate::encoding::Encoding;
 use crate::shell::{Exec, Shell, lossy};
 use crate::sys;
 use std::cell::Cell;
@@ -9,12 +10,6 @@ use std::cell::Cell;
 mod ext;
 
 use ext::Ld;
-
-/// Appends `c` (a code point) as UTF-8.
-fn push_char(out: &mut Vec<u8>, c: u32) {
-    // As bash: UTF-8 even for what is not a character.
-    crate::params::utf8_encode(c, out);
-}
 
 /// How escapes are read: in a format, in a `%b` argument, or by `echo`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,10 +27,21 @@ pub enum EscapeMode {
 /// with no digit) are reported through `warn`.
 pub fn escape_at(
     s: &[u8],
+    i: usize,
+    mode: EscapeMode,
+    out: &mut Vec<u8>,
+    warn: &mut dyn FnMut(&str),
+) -> Option<usize> {
+    escape_in(s, i, mode, out, warn, Encoding::Utf8)
+}
+
+fn escape_in(
+    s: &[u8],
     mut i: usize,
     mode: EscapeMode,
     out: &mut Vec<u8>,
     warn: &mut dyn FnMut(&str),
+    encoding: Encoding,
 ) -> Option<usize> {
     let Some(&e) = s.get(i) else {
         out.push(b'\\');
@@ -100,7 +106,7 @@ pub fn escape_at(
                 out.push(b'\\');
                 out.push(e);
             } else {
-                push_char(out, v);
+                encoding.push_escape(v, out);
             }
         }
         _ => {
@@ -114,24 +120,30 @@ pub fn escape_at(
 /// Interprets the escapes of `s` in `mode`. Returns `false` when `\c`
 /// asked to stop all output.
 pub fn expand_escapes(s: &[u8], mode: EscapeMode, out: &mut Vec<u8>) -> bool {
-    expand_escapes_warn(s, mode, out, &mut |_| {})
+    expand_escapes_warn(s, mode, out, &mut |_| {}, Encoding::Utf8)
 }
 
 /// [`expand_escapes`], reporting errors through `warn`.
-fn expand_escapes_warn(
+pub(crate) fn expand_escapes_warn(
     s: &[u8],
     mode: EscapeMode,
     out: &mut Vec<u8>,
     warn: &mut dyn FnMut(&str),
+    encoding: Encoding,
 ) -> bool {
     let mut i = 0;
     while i < s.len() {
+        if encoding.big5_pair(&s[i..]) {
+            out.extend_from_slice(&s[i..i + 2]);
+            i += 2;
+            continue;
+        }
         if s[i] != b'\\' {
             out.push(s[i]);
             i += 1;
             continue;
         }
-        match escape_at(s, i + 1, mode, out, warn) {
+        match escape_in(s, i + 1, mode, out, warn, encoding) {
             Some(n) => i = n,
             None => return false,
         }
@@ -690,6 +702,7 @@ fn perr(sh: &Shell, buf: &mut Vec<u8>, stream: Option<&Cell<usize>>, msg: impl A
 /// [`format`]; with `stream`, complete lines are written out before an
 /// error message.
 fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, stream: bool) -> i32 {
+    let encoding = sh.encoding();
     let mut ai = 0;
     let mut status = 0;
     let mut warnings: Vec<String> = Vec::new();
@@ -702,11 +715,21 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
         let start_bytes = flushed.get() + buf.len();
         let mut i = 0;
         while i < fmt.len() {
+            if encoding.big5_pair(&fmt[i..]) {
+                buf.extend_from_slice(&fmt[i..i + 2]);
+                i += 2;
+                continue;
+            }
             let c = fmt[i];
             if c == b'\\' {
-                i = escape_at(fmt, i + 1, EscapeMode::Format, buf, &mut |w| {
-                    warnings.push(w.to_string())
-                })
+                i = escape_in(
+                    fmt,
+                    i + 1,
+                    EscapeMode::Format,
+                    buf,
+                    &mut |w| warnings.push(w.to_string()),
+                    encoding,
+                )
                 .unwrap_or(fmt.len());
                 for w in warnings.drain(..) {
                     perr(sh, buf, stream, format!("printf: {w}"));
@@ -911,6 +934,7 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
                         EscapeMode::Arg,
                         &mut o,
                         &mut |w| warnings.push(w.to_string()),
+                        encoding,
                     );
                     for w in warnings.drain(..) {
                         perr(sh, buf, stream, format!("printf: {w}"));

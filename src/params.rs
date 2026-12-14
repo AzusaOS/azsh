@@ -1843,16 +1843,16 @@ fn invalid_utf8(v: &[u8]) -> Vec<bool> {
 /// even for values that are not characters), `\cX`. The result stops at
 /// the first NUL byte, as bash's C strings do.
 pub fn ansi_c_decode(s: &[u8]) -> Vec<u8> {
-    decode_escapes(s, false)
+    decode_escapes(s, false, crate::encoding::Encoding::Utf8)
 }
 
 /// Inside a dollar-single-quoted literal, Bash additionally accepts
 /// braced hexadecimal escapes. `${v@E}` only accepts `\xHH`.
-pub(crate) fn ansi_c_literal(s: &[u8]) -> Vec<u8> {
-    decode_escapes(s, true)
-}
-
-fn decode_escapes(s: &[u8], literal: bool) -> Vec<u8> {
+pub(crate) fn decode_escapes(
+    s: &[u8],
+    literal: bool,
+    encoding: crate::encoding::Encoding,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     let digits = |i: &mut usize, max: usize, radix: u32| -> Option<u32> {
@@ -1869,6 +1869,11 @@ fn decode_escapes(s: &[u8], literal: bool) -> Vec<u8> {
         (n > 0).then_some(v)
     };
     while i < s.len() {
+        if encoding.big5_pair(&s[i..]) {
+            out.extend_from_slice(&s[i..i + 2]);
+            i += 2;
+            continue;
+        }
         let c = s[i];
         i += 1;
         if c != b'\\' || i >= s.len() {
@@ -1907,7 +1912,7 @@ fn decode_escapes(s: &[u8], literal: bool) -> Vec<u8> {
             b'u' | b'U' => {
                 let max = if e == b'u' { 4 } else { 8 };
                 match digits(&mut i, max, 16) {
-                    Some(v) => utf8_encode(v, &mut out),
+                    Some(v) => encoding.push_escape(v, &mut out),
                     None => {
                         out.push(b'\\');
                         out.push(e);

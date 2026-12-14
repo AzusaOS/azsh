@@ -1057,7 +1057,13 @@ fn echo(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             buf.push(b' ');
         }
         if interpret {
-            if !escapes(arg, &mut buf) {
+            if !crate::printf::expand_escapes_warn(
+                arg,
+                crate::printf::EscapeMode::Echo,
+                &mut buf,
+                &mut |_| {},
+                sh.encoding(),
+            ) {
                 newline = false;
                 break;
             }
@@ -1818,7 +1824,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut line = Vec::new();
     let mut got_eof = true;
     let mut timed_out = false;
-    let utf8 = nchars.is_some() && sh.utf8_locale();
+    let encoding = sh.encoding();
     let mut count = 0usize;
     let mut remaining = 0;
     let mut escaped = Vec::new();
@@ -1852,6 +1858,12 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         if c == 0 && (delim != 0 || exact) {
             continue;
         }
+        // A Big5 trail byte can itself be a backslash or delimiter.
+        if remaining > 0 && encoding.is_continuation(c) {
+            remaining -= 1;
+            line.push(c);
+            continue;
+        }
         if quote_next {
             quote_next = false;
             if c == b'\n' {
@@ -1867,17 +1879,8 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         // Count a character once and consume its continuation bytes before
         // honoring -n or -N. In the C locale each byte counts separately.
-        if remaining > 0 && c & 0xc0 == 0x80 {
-            remaining -= 1;
-        } else {
-            count += 1;
-            remaining = match c {
-                0xc2..=0xdf if utf8 => 1,
-                0xe0..=0xef if utf8 => 2,
-                0xf0..=0xf4 if utf8 => 3,
-                _ => 0,
-            };
-        }
+        count += 1;
+        remaining = encoding.continuations(c);
         line.push(c);
     }
     drop(guard);
@@ -1894,7 +1897,28 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     } else {
         sh.ifs()
     };
-    let is_sep = |l: &[u8], k: usize| ifs.contains(&l[k]) && escaped.binary_search(&k).is_err();
+    // Match complete IFS characters. In Big5 even an ASCII separator
+    // can be part of a different multibyte character.
+    let wide = !ifs.is_ascii() || encoding == crate::encoding::Encoding::Big5;
+    let separators = wide.then(|| {
+        let mut widths = vec![0u8; line.len()];
+        for pos in encoding.offsets(&line) {
+            let len = encoding.width(&line[pos..]);
+            if encoding.offsets(&ifs).any(|i| {
+                let n = encoding.width(&ifs[i..]);
+                ifs[i..i + n] == line[pos..pos + len]
+            }) {
+                widths[pos] = len as u8;
+            }
+        }
+        widths
+    });
+    let is_sep = |l: &[u8], k: usize| {
+        separators
+            .as_ref()
+            .map_or_else(|| ifs.contains(&l[k]), |widths| widths[k] != 0)
+            && escaped.binary_search(&k).is_err()
+    };
     let mut pos = 0;
     let ws = |l: &[u8], k: usize| matches!(l[k], b' ' | b'\t' | b'\n') && is_sep(l, k);
     // Past the separator at `k`: IFS whitespace, at most one other IFS
@@ -1904,7 +1928,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             k += 1;
         }
         if k < l.len() && is_sep(l, k) && !ws(l, k) {
-            k += 1;
+            k += separators.as_ref().map_or(1, |widths| widths[k] as usize);
             while k < l.len() && ws(l, k) {
                 k += 1;
             }
