@@ -331,7 +331,14 @@ impl crate::arith::Env for ShellArith<'_> {
             return Ok(Subscript::Key(sub.to_vec()));
         }
         let assoc = self.0.is_assoc(name);
-        if expanded || (assoc && self.0.shopt.assoc_expand_once) {
+        if !expanded && self.0.shopt.assoc_expand_once {
+            return Ok(if assoc {
+                Subscript::Key(sub.to_vec())
+            } else {
+                Subscript::Index(sub.to_vec())
+            });
+        }
+        if expanded {
             return Ok(if assoc {
                 Subscript::Key(arith_key(sub))
             } else {

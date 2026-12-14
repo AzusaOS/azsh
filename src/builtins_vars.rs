@@ -744,7 +744,9 @@ fn declare_one(
             sh.error(format!("{bname}: {}: readonly variable", lossy(name)));
             return Err(Flow::Error(1));
         }
-        let inherit = sh.shopt.localvar_inherit;
+        // A prefix assignment belongs to this call. A local declaration
+        // starts with that value even without localvar_inherit.
+        let inherit = sh.shopt.localvar_inherit || sh.is_temp_function_binding(name);
         sh.vars.make_local_with(name, inherit);
     }
     if global && in_func && sh.vars.is_shadowed(name) {
@@ -812,9 +814,18 @@ fn declare_one(
                 || attrs.remove_indexed
                 || attrs.remove_assoc)
         {
-            // export and readonly do not name themselves here.
+            // An unquoted compound assignment is performed before the
+            // attribute builtin runs. With -a/-A, its caller reports it.
             let prefix = match mode {
-                Mode::Export | Mode::Readonly => String::new(),
+                Mode::Export | Mode::Readonly if !(attrs.indexed || attrs.assoc) => String::new(),
+                Mode::Export | Mode::Readonly if compound.iter().any(|c| c == arg) => sh
+                    .specials
+                    .frames
+                    .iter()
+                    .rev()
+                    .find(|f| !f.sourced)
+                    .map(|frame| format!("{}: ", lossy(&frame.func)))
+                    .unwrap_or_default(),
                 _ => format!("{bname}: "),
             };
             let shown = if clear_ref.is_some() { name } else { &target };
@@ -962,12 +973,15 @@ fn declare_one(
             && val.last() == Some(&b')')
             && (attrs.indexed
                 || attrs.assoc
-                || (sub.is_none() && (sh.is_array(name) || compound.iter().any(|c| c == arg))));
+                || (sub.is_none()
+                    && ((matches!(mode, Mode::Declare | Mode::Local) && sh.is_array(name))
+                        || compound.iter().any(|c| c == arg))));
         sh.assigning_builtin(bname, |sh| {
             if is_compound {
                 sh.assign_array(name, parse_compound(val), append)
             } else if let Some(sub) = sub {
-                sh.assign_element(name, sub, val.to_vec(), append)
+                let sub = sh.expand_element_subscript(name, sub)?;
+                sh.assign_element(name, &sub, val.to_vec(), append)
             } else {
                 sh.assign_scalar(name, val.to_vec(), append)
             }

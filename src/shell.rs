@@ -2582,6 +2582,11 @@ impl Shell {
         env
     }
 
+    /// Whether a prefix assignment supplied this function's binding.
+    pub(crate) fn is_temp_function_binding(&self, name: &[u8]) -> bool {
+        self.saved_function_env.iter().any(|(key, _)| key == name)
+    }
+
     /// Sets assignments for the duration of one command, exported.
     /// Returns what to restore.
     fn push_temp_assigns(

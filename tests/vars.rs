@@ -598,3 +598,64 @@ declare -p x"#;
         "sh: line 2: ((: `2': not a valid identifier\nsh: line 6: declare: x: readonly variable\n"
     );
 }
+
+#[test]
+fn quoted_subscripts_and_associative_expansion_option() {
+    let script = r#"declare -a a
+declare 'a["2"]=first'
+declare -p a
+let 'a["2"]=5'
+declare -p a
+shopt -s assoc_expand_once
+declare 'a["2"]=second'
+declare -p a
+( let 'a["2"]=7'; echo skipped ) 2>/dev/null
+echo "$?"
+declare -A m
+k=key
+let 'm[$k]=8'
+echo "${m['$k']}" "#;
+    assert_eq!(
+        run(script),
+        (
+            "declare -a a=([2]=\"first\")\ndeclare -a a=([2]=\"5\")\ndeclare -a a=([2]=\"second\")\n1\n8\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn readonly_and_export_distinguish_literal_values_from_array_lists() {
+    let script = r#"a=(before)
+b=(before)
+c=(before)
+readonly 'a=(one)'
+export 'b=(two)'
+readonly -a 'c=(three)'
+declare -p a b c
+f() { readonly -a a=(four); }
+f
+readonly -a 'a=(five)'"#;
+    let (out, err) = run(script);
+    assert_eq!(
+        out,
+        "declare -ar a=([0]=\"(one)\")\ndeclare -ax b=([0]=\"(two)\")\ndeclare -ar c=([0]=\"three\")\n"
+    );
+    assert_eq!(
+        err,
+        "sh: line 8: f: a: readonly variable\nsh: line 10: readonly: a: readonly variable\n"
+    );
+}
+
+#[test]
+fn local_declaration_inherits_the_current_function_prefix() {
+    check(
+        r#"a=outside
+f() { local -i a; a+=3; echo "$a"; }
+a=4 f
+echo "$a"
+f
+echo "$a""#,
+        "7\noutside\n3\noutside\n",
+    );
+}
