@@ -593,3 +593,34 @@ type -at break"#);
         "{e}"
     );
 }
+
+#[test]
+fn execution_rechecks_cached_paths_in_posix_and_checkhash_modes() {
+    let (out, err, status) = run_with(
+        &[
+            "--system-path",
+            "-c",
+            r#"
+hash -p /no/such/command cat
+cat </dev/null 2>/dev/null; echo "$?"
+hash -t cat
+shopt -s checkhash
+cat </dev/null; echo "$?"
+hash -t cat
+shopt -u checkhash
+set -o posix
+hash -p /no/such/command cat
+cat </dev/null; echo "$?"
+hash -t cat"#,
+        ],
+        "",
+    );
+    assert_eq!(
+        (out.as_str(), err.as_str(), status),
+        (
+            "127\n/no/such/command\n0\n/usr/bin/cat\n0\n/usr/bin/cat\n",
+            "",
+            0
+        )
+    );
+}

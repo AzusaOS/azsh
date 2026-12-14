@@ -2040,8 +2040,15 @@ impl Shell {
             .map(|(_, v)| v.as_slice())
             .or_else(|| self.vars.get(b"PATH"))
             .unwrap_or_default();
-        self.resolver
-            .lookup(name, path, temporary.is_none() && self.opts.hashall, true)
+        // Bash normally tries the cached path even after the file
+        // disappears. POSIX mode and checkhash request a fresh search.
+        self.resolver.lookup(
+            name,
+            path,
+            temporary.is_none() && self.opts.hashall,
+            true,
+            self.opts.posix || self.shopt.checkhash,
+        )
     }
 
     /// Finds command `name` (which has no `/`) in `$PATH`: remembered

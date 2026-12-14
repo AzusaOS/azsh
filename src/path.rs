@@ -235,12 +235,12 @@ impl Resolver {
 
     /// Finds `name` (which has no `/`) in `path`.
     pub fn find(&mut self, name: &[u8], path: &[u8]) -> Option<Vec<u8>> {
-        self.lookup(name, path, true, false)
+        self.lookup(name, path, true, false, true)
     }
 
     /// Finds `name` in `path` without the cache.
     pub fn search(&mut self, name: &[u8], path: &[u8]) -> Option<Vec<u8>> {
-        self.lookup(name, path, false, false)
+        self.lookup(name, path, false, false, true)
     }
 
     /// Lookups for execution remember the first regular file without
@@ -252,9 +252,10 @@ impl Resolver {
         path: &[u8],
         cache: bool,
         for_exec: bool,
+        check_hash: bool,
     ) -> Option<Vec<u8>> {
         if cache && let Some(p) = self.hash.get(name) {
-            if sys::is_executable(p) {
+            if !check_hash || sys::is_executable(p) {
                 *self.hits.entry(name.to_vec()).or_default() += 1;
                 return Some(p.clone());
             }
