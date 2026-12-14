@@ -1242,10 +1242,29 @@ impl Shell {
                 crate::vars::NAMEREF_DEPTH
             ));
             self.vars.swap_global(name);
-            let result = self.assign_scalar(name, value, append);
+            // The hidden global can itself be an unbound reference
+            // subsequently assigned its own name.
+            if let Some(v) = self.vars.var_mut(name)
+                && v.nameref
+                && !v.readonly
+                && v.scalar() == Some(name)
+            {
+                v.nameref = false;
+                v.value = None;
+            }
+            let result = self.assign_resolved_scalar(name, value, append);
             self.vars.swap_global(name);
             return result;
         }
+        self.assign_resolved_scalar(name, value, append)
+    }
+
+    fn assign_resolved_scalar(
+        &mut self,
+        name: &[u8],
+        value: Vec<u8>,
+        append: bool,
+    ) -> Result<(), Flow> {
         if self.vars.is_circular(name) {
             return Err(self
                 .report_error(format!("warning: {}: circular name reference", lossy(name)))
@@ -1380,6 +1399,21 @@ impl Shell {
         Ok(())
     }
 
+    /// A nameref to one element may be a scalar destination, but cannot
+    /// serve as a whole array or carry a second subscript.
+    pub(crate) fn array_target<'a>(&'a self, name: &'a [u8]) -> Result<&'a [u8], Flow> {
+        let resolved = self.vars.resolve(name);
+        if !crate::parser::is_name(resolved) {
+            self.error(format!(
+                "{}`{}': not a valid identifier",
+                self.specials.integer_prefix,
+                lossy(resolved)
+            ));
+            return Err(Flow::Error(1));
+        }
+        Ok(resolved)
+    }
+
     /// `name[sub]=value` (`+=` with `append`): `sub` is a key for an
     /// associative array, else an arithmetic index.
     pub fn assign_element(
@@ -1389,7 +1423,7 @@ impl Shell {
         value: Vec<u8>,
         append: bool,
     ) -> Result<(), Flow> {
-        let resolved = self.vars.resolve(name).to_vec();
+        let resolved = self.array_target(name)?.to_vec();
         if self.vars.var(&resolved).is_some_and(|v| v.nameref) {
             return Err(self
                 .report_error("`': not a valid identifier")
@@ -1481,7 +1515,7 @@ impl Shell {
         items: Vec<ArrayElem>,
         append: bool,
     ) -> Result<(), Flow> {
-        let resolved = self.vars.resolve(name).to_vec();
+        let resolved = self.array_target(name)?.to_vec();
         if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
             return Err(self.readonly_error(&resolved));
         }

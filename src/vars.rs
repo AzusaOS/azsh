@@ -371,7 +371,7 @@ impl Vars {
         let n = self.resolve(name);
         self.map
             .get(n)
-            .is_some_and(|v| v.nameref && v.scalar().is_some_and(|t| !t.is_empty() && t != n))
+            .is_some_and(|v| v.nameref && v.scalar().is_some_and(|t| !t.is_empty()))
     }
 
     /// The value of `name` as a scalar (element 0 of an array), if set.

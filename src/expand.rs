@@ -543,9 +543,14 @@ impl Shell {
                 }
             }
             if let Some((name, sub)) = self.expand_nameref_target(&p.name)? {
+                let index = match sub.as_slice() {
+                    b"@" => Sel::At,
+                    b"*" => Sel::Star,
+                    _ => Sel::Text(sub),
+                };
                 return Ok(Target {
                     name,
-                    index: Some(Sel::Text(sub)),
+                    index: Some(index),
                 });
             }
         }
@@ -988,6 +993,8 @@ impl Shell {
             // `${!ref}` is named as written.
             let shown = if p.indirect {
                 [b"!".as_slice(), &p.name].concat()
+            } else if p.index.is_none() && self.vars.var(&p.name).is_some_and(|v| v.nameref) {
+                p.name.clone()
             } else {
                 target_text(&t)
             };

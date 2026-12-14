@@ -1773,11 +1773,8 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.error(format!("read: `{}': not a valid identifier", lossy(name)));
         return Ok(1);
     }
-    if let Some(name) = &array
-        && !is_name(name)
-    {
-        sh.error(format!("read: `{}': not a valid identifier", lossy(name)));
-        return Ok(1);
+    if let Some(name) = &array {
+        sh.assigning_builtin("read", |sh| sh.array_target(name).map(|_| ()))?;
     }
     // `-e`: the line editor reads the line (the prompt is its own).
     let mut edited: Option<std::collections::VecDeque<u8>> = None;

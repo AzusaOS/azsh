@@ -1617,7 +1617,12 @@ impl Shell {
             Compound::Time { posix, pipeline } => {
                 crate::builtins_misc::time_pipeline(self, *posix, pipeline.as_deref())
             }
-            Compound::Coproc { name, body } => crate::builtins_misc::coproc(self, name, body),
+            Compound::Coproc { name, body } => {
+                if self.compound_line != 0 {
+                    self.set_lineno(self.compound_line);
+                }
+                crate::builtins_misc::coproc(self, name, body)
+            }
         }
     }
 

@@ -837,7 +837,11 @@ fn declare_one(
         .filter(|_| attrs.nameref == Some(false))
         .map(<[u8]>::to_vec);
     if let Some(reference) = &clear_ref {
-        if sh.vars.var(reference).is_some_and(|v| v.readonly) {
+        if sh
+            .vars
+            .var(reference)
+            .is_some_and(|v| v.readonly && v.scalar().is_some())
+        {
             sh.error(format!("{bname}: {}: readonly variable", lossy(name)));
             return Err(Flow::Error(1));
         }
@@ -851,6 +855,17 @@ fn declare_one(
             sh.vars.entry(reference).nameref = false;
             return Ok(());
         }
+    }
+    if attrs.readonly == Some(false)
+        && value.is_none()
+        && attrs.nameref.is_none()
+        && sh
+            .vars
+            .var(resolved)
+            .is_some_and(|v| v.nameref && v.scalar().is_none())
+    {
+        // +r follows an unbound reference to no target.
+        return Ok(());
     }
     let target = if attrs.nameref == Some(true) {
         name.to_vec()
@@ -900,7 +915,32 @@ fn declare_one(
     }
     let mut ref_value = None;
     if attrs.nameref == Some(true) {
+        let array_word = compound.iter().any(|c| c == arg);
+        if array_word && let Some(list) = value {
+            // The list is assigned before the attribute is applied.
+            sh.assign_array(name, parse_compound(list), append)?;
+        }
         let old = sh.vars.var(name);
+        if value.is_some() && attrs.integer == Some(true) {
+            // Integer conversion cannot produce an identifier. Existing
+            // namerefs retain their value when acquiring the attribute.
+            if let Some(v) = sh.vars.var_mut(name).filter(|v| v.nameref) {
+                v.integer = true;
+            }
+            return Err(Flow::Error(1));
+        }
+        if let Some(text) = value
+            && !array_word
+            && !append
+            && !text.is_empty()
+            && !crate::params::valid_ref_target(text)
+        {
+            sh.error(format!(
+                "{bname}: `{}': invalid variable name for name reference",
+                lossy(text)
+            ));
+            return Err(Flow::Error(1));
+        }
         if sub.is_some() || old.is_some_and(|v| v.is_indexed() || v.is_assoc()) {
             sh.error(format!(
                 "{bname}: {}: reference variable cannot be an array",
@@ -1044,6 +1084,12 @@ fn declare_one(
 
     if attrs.nameref == Some(true) {
         let v = sh.vars.entry(name);
+        if !v.nameref {
+            v.integer = attrs.integer == Some(true);
+            v.upper = attrs.upper == Some(true);
+            v.lower = attrs.lower == Some(true);
+            v.cap = attrs.cap == Some(true);
+        }
         v.nameref = true;
         if let Some(val) = ref_value {
             v.value = Some(Value::Str(val));
@@ -1056,6 +1102,13 @@ fn declare_one(
                 .is_some_and(|v| v.nameref && v.scalar().is_none_or(<[u8]>::is_empty))
             && !crate::params::valid_ref_target(val)
         {
+            if make_local {
+                sh.error(format!(
+                    "{bname}: `{}': invalid variable name for name reference",
+                    lossy(val)
+                ));
+                return Err(Flow::Error(1));
+            }
             sh.error(format!("{bname}: `{}': not a valid identifier", lossy(val)));
             let _ = sh.vars.unset_raw(name);
             return Err(Flow::Error(1));
@@ -1316,13 +1369,7 @@ pub fn mapfile(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.error(format!("{bname}: empty array variable name"));
         return Ok(2);
     }
-    if !is_name(&name) {
-        sh.error(format!(
-            "{bname}: `{}': not a valid identifier",
-            lossy(&name)
-        ));
-        return Ok(1);
-    }
+    sh.assigning_builtin(&bname, |sh| sh.array_target(&name).map(|_| ()))?;
     if !sys::is_open(fd) {
         sh.error(format!(
             "{bname}: {fd}: invalid file descriptor: Bad file descriptor"
