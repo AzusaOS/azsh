@@ -59,6 +59,11 @@ pub trait Env {
     fn get(&mut self, name: &[u8]) -> Option<Vec<u8>>;
     /// Assigns a variable.
     fn set(&mut self, name: &[u8], value: i64) -> Result<(), Error>;
+    /// A bare name may be a reference to an element. Its subscript is
+    /// stored unexpanded, just like a variable's arithmetic value.
+    fn element_reference<'a>(&'a self, _name: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        None
+    }
     /// Prepares a subscript for use. The shell has already expanded a
     /// direct arithmetic expression, but not a variable's value.
     fn subscript(&mut self, _name: &[u8], sub: &[u8], _expanded: bool) -> Result<Subscript, Error> {
@@ -137,6 +142,7 @@ fn evaluate(expr: &[u8], env: &mut dyn Env, expanded: bool) -> Result<i64, Error
 struct Place {
     name: Vec<u8>,
     sub: Option<Vec<u8>>,
+    expanded: bool,
     index: Option<i64>,
 }
 
@@ -296,8 +302,17 @@ impl Expression {
         let mut place = Place {
             name: input.text[input.at..name_end].to_vec(),
             sub: (end > name_end).then(|| input.text[name_end + 1..end - 1].to_vec()),
+            expanded: self.expanded,
             index: None,
         };
+        if self.active
+            && place.sub.is_none()
+            && let Some((name, sub)) = env.element_reference(&place.name)
+        {
+            place.sub = Some(sub.to_vec());
+            place.name = name.to_vec();
+            place.expanded = false;
+        }
         // Only a plain assignment can overwrite the target without
         // reading its value or evaluating its subscript first.
         if !self.active
@@ -314,7 +329,7 @@ impl Expression {
             return Ok(Step::Next);
         }
         let text = if let Some(sub) = place.sub.as_mut() {
-            match env.subscript(&place.name, sub, self.expanded)? {
+            match env.subscript(&place.name, sub, place.expanded)? {
                 Subscript::Index(expr) => {
                     return Ok(Step::Evaluate(expr, Resume::ReadIndex(place)));
                 }
@@ -515,7 +530,7 @@ impl Expression {
             if op == b"="
                 && let Some(sub) = &mut place.sub
             {
-                match env.subscript(&place.name, sub, self.expanded)? {
+                match env.subscript(&place.name, sub, place.expanded)? {
                     Subscript::Index(expr) => {
                         return Ok(Step::Evaluate(expr, Resume::WriteIndex(place, n)));
                     }

@@ -271,7 +271,7 @@ pub struct Vars {
 }
 
 /// How deep namerefs are followed.
-const NAMEREF_DEPTH: usize = 8;
+pub(crate) const NAMEREF_DEPTH: usize = 8;
 
 /// Splits `name[sub]` into its parts.
 pub fn split_subscript(name: &[u8]) -> Option<(&[u8], &[u8])> {

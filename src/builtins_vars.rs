@@ -744,6 +744,13 @@ fn declare_one(
     // -n assigns a reference itself. +n keeps the reference active
     // while applying the other attributes and assigning the target.
     let (resolved, last_ref) = sh.vars.resolve_ref(name);
+    if matches!(mode, Mode::Readonly | Mode::Export) && split_subscript(resolved).is_some() {
+        sh.error(format!(
+            "{bname}: `{}': not a valid identifier",
+            lossy(resolved)
+        ));
+        return Err(Flow::Error(1));
+    }
     let clear_ref = last_ref
         .filter(|_| attrs.nameref == Some(false))
         .map(<[u8]>::to_vec);

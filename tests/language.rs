@@ -315,3 +315,71 @@ LC_ALL=C.UTF-8; x=éa; echo "$x"
         "{err}"
     );
 }
+
+#[test]
+fn indirect_namerefs_expand_the_target_name_without_reading_it() {
+    let (out, err, code) = run(r#"
+a=value; declare -n first=a second=first
+echo "${!first} ${!second} ${!second@Q} ${!second/a/z}"
+declare -n missing=notset
+echo "${!missing:-fallback}"
+array=(zero one two); i=0; declare -n item='array[i++]'
+echo "${!item} $i"
+echo "$item $item $i"
+set -- 'array[i]'
+echo "${!1}"
+declare -A dict=([k]=ok)
+key=k; declare -n r='dict[$key]'
+echo "${!r} $r"
+"#);
+    assert_eq!(
+        (out.as_str(), code),
+        (
+            "a a 'a' z\nnotset\narray[i++] 0\nzero one 2\ntwo\ndict[$key] ok\n",
+            0
+        ),
+        "{err}"
+    );
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn substitution_diagnostics_include_delimiter_and_original_alias_text() {
+    let (_, err, code) = run("echo $(done)");
+    assert_eq!(code, 127);
+    assert!(err.contains("while looking for matching \x60)'"), "{err}");
+    let (_, err, code) = run("shopt -s expand_aliases\nalias show='echo $(echo yes)'\nshow)");
+    assert_eq!(code, 2);
+    assert!(err.contains("\x60show)'"), "{err}");
+}
+
+#[test]
+fn unquoted_parameter_words_accept_process_substitution() {
+    let (out, err, code) = run(r#"unset v
+cat ${v:-<(echo yes)}
+echo "${v:-<(echo no)}"
+v=set
+cat ${v:+<(echo alt)}"#);
+    assert_eq!((out.as_str(), code), ("yes\n<(echo no)\nalt\n", 0), "{err}");
+}
+
+#[test]
+fn braced_hexadecimal_escapes_are_specific_to_ansi_c_quoting() {
+    let (out, err, code) = run(r#"v='\x{41}'
+printf '<%s> ' $'a\x{41}b' $'ab\x{}cd' $'\x{123446}z' $'\x{41Z' "${v@E}""#);
+    assert_eq!(
+        (out.as_str(), code),
+        ("<aAb> <ab> <Fz> <AZ> <\\x{41}> ", 0),
+        "{err}"
+    );
+}
+
+#[test]
+fn array_member_list_assignment_reports_a_runtime_error() {
+    let (out, err, code) = run("a[1]=(one two)\necho \"$? reached\"");
+    assert_eq!((out.as_str(), code), ("1 reached\n", 0), "{err}");
+    assert!(
+        err.contains("a[1]: cannot assign list to array member"),
+        "{err}"
+    );
+}

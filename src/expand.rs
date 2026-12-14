@@ -18,6 +18,8 @@ struct Target {
 enum Sel {
     At,
     Star,
+    /// `${!ref}` for a nameref yields the target's name itself.
+    Reference,
     /// An index or key, not evaluated yet.
     Text(Vec<u8>),
 }
@@ -42,7 +44,7 @@ fn map_pval(v: PVal, f: impl Fn(&[u8]) -> Vec<u8>) -> PVal {
 fn target_text(t: &Target) -> Vec<u8> {
     let mut s = t.name.clone();
     match &t.index {
-        None => return s,
+        None | Some(Sel::Reference) => return s,
         Some(Sel::At) => s.extend_from_slice(b"[@]"),
         Some(Sel::Star) => s.extend_from_slice(b"[*]"),
         Some(Sel::Text(x)) => {
@@ -461,6 +463,47 @@ impl Shell {
     /// The name and subscript a parameter expansion reads, after `${!x}`
     /// indirection.
     fn param_target(&mut self, p: &Param) -> Result<Target, Flow> {
+        if p.index.is_none() && self.vars.var(&p.name).is_some_and(|v| v.nameref) {
+            if p.indirect {
+                // Follow the chain to the last reference, without reading
+                // the referenced variable or evaluating an array subscript.
+                let name = self.vars.resolve(&p.name);
+                let var = self.vars.var(name);
+                if !var.is_some_and(|v| v.nameref) {
+                    let array = crate::vars::split_subscript(name).is_some()
+                        || var.is_some_and(|v| v.is_indexed() || v.is_assoc());
+                    // Array string transformations instead act on the
+                    // referenced element, just like a direct expansion.
+                    if !array
+                        || matches!(
+                            p.op,
+                            ParamOp::Plain
+                                | ParamOp::Default(..)
+                                | ParamOp::Alternate(..)
+                                | ParamOp::Assign(..)
+                                | ParamOp::Error(..)
+                        )
+                    {
+                        return Ok(Target {
+                            name: name.to_vec(),
+                            index: Some(Sel::Reference),
+                        });
+                    }
+                    if !name.contains(&b'[') {
+                        return Ok(Target {
+                            name: name.to_vec(),
+                            index: None,
+                        });
+                    }
+                }
+            }
+            if let Some((name, sub)) = self.expand_nameref_target(&p.name)? {
+                return Ok(Target {
+                    name,
+                    index: Some(Sel::Text(sub)),
+                });
+            }
+        }
         let index = match &p.index {
             None => None,
             Some(Subscript::At) => Some(Sel::At),
@@ -487,7 +530,10 @@ impl Shell {
             });
         }
         let Some(r) = r.filter(|r| !r.is_empty() || !is_name(&p.name)) else {
-            self.error(format!("{}: invalid indirect expansion", lossy(&p.name)));
+            self.error(format!(
+                "{}: invalid indirect expansion",
+                lossy(&target_text(&t))
+            ));
             return Err(self.discard(false));
         };
         if let Some((base, sub)) = crate::vars::split_subscript(&r)
@@ -498,7 +544,7 @@ impl Shell {
                 index: Some(match sub {
                     b"@" => Sel::At,
                     b"*" => Sel::Star,
-                    s => Sel::Text(s.to_vec()),
+                    s => Sel::Text(self.expand_element_subscript(base, s)?),
                 }),
             });
         }
@@ -551,11 +597,21 @@ impl Shell {
     /// The value(s) of a target.
     fn lookup(&mut self, t: &Target) -> Result<PVal, Flow> {
         let name = t.name.as_slice();
+        // A reference to a single element has no further subscripts.
+        if let Some(sel @ (Sel::Text(_) | Sel::Star | Sel::At)) = &t.index
+            && crate::vars::split_subscript(self.vars.resolve(name)).is_some()
+        {
+            return Ok(match sel {
+                Sel::At | Sel::Star => PVal::List(Vec::new(), matches!(sel, Sel::Star)),
+                _ => PVal::One(None),
+            });
+        }
         Ok(match &t.index {
             None if name == b"@" || name == b"*" => {
                 PVal::List(self.positional.clone(), name == b"*")
             }
             None => PVal::One(self.param_value(name)),
+            Some(Sel::Reference) => PVal::One(Some(name.to_vec())),
             Some(Sel::At) => PVal::List(self.var_values(name).unwrap_or_default(), false),
             Some(Sel::Star) => PVal::List(self.var_values(name).unwrap_or_default(), true),
             Some(Sel::Text(sub)) => PVal::One(self.element(name, sub)?),
@@ -650,6 +706,9 @@ impl Shell {
                 return Err(self.discard_posix_fatal());
             }
             ParamOp::Keys => {
+                if crate::vars::split_subscript(self.vars.resolve(&p.name)).is_some() {
+                    return Ok(());
+                }
                 let keys = self.var_keys(&p.name);
                 let star = p.index == Some(Subscript::Star);
                 self.emit_list(f, &keys, star, ctx, in_dq);
@@ -882,6 +941,7 @@ impl Shell {
             }
             _ => {
                 let value = match &t.index {
+                    Some(Sel::Reference) => Some(name.to_vec()),
                     Some(Sel::Text(sub)) => self.element(name, sub)?,
                     _ => self.param_value(name),
                 };

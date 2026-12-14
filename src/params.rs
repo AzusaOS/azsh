@@ -27,6 +27,9 @@ use crate::vars::{Assoc, Value, Var, VarError, split_subscript};
 /// written), its value, and whether it was `[k]+=v`.
 pub type ArrayElem = (Option<Vec<u8>>, Vec<u8>, bool);
 
+/// Array name and subscript after expanding an element reference.
+type ElementTarget = (Vec<u8>, Vec<u8>);
+
 /// One function call, for `$FUNCNAME`, `$BASH_SOURCE`, `$BASH_LINENO`.
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
@@ -81,6 +84,8 @@ pub struct Specials {
     pub func_attrs: std::collections::HashMap<Vec<u8>, FuncAttrs>,
     /// How deep arithmetic evaluation is (see [`crate::arith::Env::depth`]).
     pub arith_depth: usize,
+    /// Namerefs whose stored array subscripts are currently being expanded.
+    active_refs: Vec<Vec<u8>>,
     /// Diagnostic prefix while a builtin assigns an integer variable.
     integer_prefix: String,
 }
@@ -136,6 +141,7 @@ impl Default for Specials {
             func_source: std::collections::HashMap::new(),
             func_attrs: std::collections::HashMap::new(),
             arith_depth: 0,
+            active_refs: Vec::new(),
             integer_prefix: String::new(),
         }
     }
@@ -215,6 +221,10 @@ pub const BASH_COMPAT_VERSION: &str = "5.3.0(1)-release";
 struct ReadArith<'a>(&'a Shell, usize);
 
 impl crate::arith::Env for ReadArith<'_> {
+    fn element_reference<'a>(&'a self, name: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        split_subscript(self.0.vars.resolve(name))
+    }
+
     fn get(&mut self, name: &[u8]) -> Option<Vec<u8>> {
         self.0.var_scalar(name)
     }
@@ -283,6 +293,10 @@ fn reported_arith_error(flow: Flow) -> ArithError {
 }
 
 impl crate::arith::Env for ShellArith<'_> {
+    fn element_reference<'a>(&'a self, name: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        split_subscript(self.0.vars.resolve(name))
+    }
+
     fn get(&mut self, name: &[u8]) -> Option<Vec<u8>> {
         self.0.var_scalar(name)
     }
@@ -317,15 +331,10 @@ impl crate::arith::Env for ShellArith<'_> {
                 Subscript::Index(sub.iter().copied().filter(|&c| c != b'"').collect())
             });
         }
-        let word = if assoc {
-            crate::parser::parse_subscript(sub)
-        } else {
-            crate::parser::parse_arith_subscript(sub)
-        };
-        let text = match word {
-            Some(w) => self.0.expand_string(&w).map_err(reported_arith_error)?,
-            None => sub.to_vec(),
-        };
+        let text = self
+            .0
+            .expand_element_subscript(name, sub)
+            .map_err(reported_arith_error)?;
         Ok(if assoc {
             Subscript::Key(text)
         } else {
@@ -1007,6 +1016,47 @@ impl Shell {
         })
     }
 
+    /// Resolve the stored subscript text only when a nameref is used.
+    pub(crate) fn expand_nameref_target(
+        &mut self,
+        name: &[u8],
+    ) -> Result<Option<ElementTarget>, Flow> {
+        if !self.vars.var(name).is_some_and(|v| v.nameref) {
+            return Ok(None);
+        }
+        let target = self.vars.resolve(name).to_vec();
+        let Some((base, sub)) = split_subscript(&target) else {
+            return Ok(None);
+        };
+        // A stored subscript can itself contain $ref. Detect cycles before
+        // re-entering the word expander.
+        let active = &mut self.specials.active_refs;
+        if active.len() >= crate::vars::NAMEREF_DEPTH || active.iter().any(|n| n == name) {
+            self.error(format!("{}: circular name reference", lossy(name)));
+            return Err(Flow::Error(1));
+        }
+        active.push(name.to_vec());
+        let text = self.expand_element_subscript(base, sub);
+        self.specials.active_refs.pop();
+        Ok(Some((base.to_vec(), text?)))
+    }
+
+    pub(crate) fn expand_element_subscript(
+        &mut self,
+        base: &[u8],
+        sub: &[u8],
+    ) -> Result<Vec<u8>, Flow> {
+        let word = if self.is_assoc(base) {
+            crate::parser::parse_subscript(sub)
+        } else {
+            crate::parser::parse_arith_subscript(sub)
+        };
+        match word {
+            Some(w) => self.expand_string(&w),
+            None => Ok(sub.to_vec()),
+        }
+    }
+
     /// Evaluates a subscript of an indexed array.
     pub fn eval_subscript(&mut self, w: &Word) -> Result<i64, Flow> {
         let text = self.expand_string(w)?;
@@ -1115,6 +1165,9 @@ impl Shell {
                 .report_error(format!("warning: {}: circular name reference", lossy(name)))
                 .unwrap_or(Flow::Error(1)));
         }
+        if let Some((base, sub)) = self.expand_nameref_target(name)? {
+            return self.assign_element(&base, &sub, value, append);
+        }
         let resolved = self.vars.resolve(name).to_vec();
         if self.is_dynamic(&resolved) {
             if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
@@ -1210,6 +1263,14 @@ impl Shell {
         append: bool,
     ) -> Result<(), Flow> {
         let resolved = self.vars.resolve(name).to_vec();
+        if self.vars.var(&resolved).is_some_and(|v| v.nameref) {
+            return Err(self
+                .report_error("`': not a valid identifier")
+                .unwrap_or(Flow::Error(1)));
+        }
+        if !self.is_assoc(name) && matches!(sub, b"*" | b"@") {
+            return Err(self.var_error(&resolved, VarError::BadSubscript, sub));
+        }
         if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
             return Err(self.readonly_error(&resolved));
         }
@@ -1289,6 +1350,13 @@ impl Shell {
         }
         if let Some(v) = self.vars.var_mut(&resolved) {
             v.empty_decl = false;
+            if v.nameref {
+                v.nameref = false;
+                self.error(format!(
+                    "warning: {}: removing nameref attribute",
+                    lossy(&resolved)
+                ));
+            }
         }
         if self.is_dynamic(&resolved) && matches!(&resolved[..], b"GROUPS" | b"DIRSTACK") {
             if resolved == b"DIRSTACK" {
@@ -1351,8 +1419,16 @@ impl Shell {
             let _ = self.vars.set_value(name, Value::Indexed(BTreeMap::new()));
         }
         for (key, value, app) in items {
-            let i = match key {
-                Some(k) => self.arith_subscript(&k)?,
+            let bad = |sh: &Shell, sub: &[u8], reason: &str| {
+                sh.error(format!("[{}]={}: {reason}", lossy(sub), lossy(&value)));
+                Flow::Error(1)
+            };
+            let i = match key.as_deref() {
+                Some(b"") => return Err(bad(self, b"", "bad array subscript")),
+                Some(k @ (b"*" | b"@")) => {
+                    return Err(bad(self, k, "cannot assign to non-numeric index"));
+                }
+                Some(k) => self.arith_subscript(k)?,
                 None => next.ok_or_else(|| {
                     self.var_error(
                         &resolved,
@@ -1364,8 +1440,11 @@ impl Shell {
             let i = if i < 0 {
                 let absolute = self.absolute_index(name, i);
                 if absolute < 0 {
-                    self.error(format!("{}[{i}]: bad array subscript", lossy(&resolved)));
-                    continue;
+                    return Err(bad(
+                        self,
+                        key.as_deref().unwrap_or_default(),
+                        "bad array subscript",
+                    ));
                 }
                 absolute
             } else {
@@ -1424,13 +1503,24 @@ impl Shell {
             (AssignValue::Scalar(w), Some(idx)) => {
                 let sub = self.expand_string(idx)?;
                 let v = self.expand_assignment(w)?;
+                if idx.is_empty() {
+                    return Err(self.var_error(&a.name, VarError::BadSubscript, b""));
+                }
                 shown.push(b'[');
                 shown.extend_from_slice(&sub);
                 shown.extend_from_slice(if a.append { b"]+=" } else { b"]=" });
                 shown.extend_from_slice(&q(&v));
                 self.assign_element(&a.name, &sub, v, a.append)?;
             }
-            (AssignValue::Array(source), _) => {
+            (AssignValue::Array(_), Some(idx)) => {
+                self.error(format!(
+                    "{}[{}]: cannot assign list to array member",
+                    lossy(&a.name),
+                    crate::print::word(idx)
+                ));
+                return Err(Flow::Error(1));
+            }
+            (AssignValue::Array(source), None) => {
                 let items = self.expand_array_items(source)?;
                 // `set -x` shows the elements as written, as bash does.
                 shown.extend_from_slice(if a.append { b"+=(" } else { b"=(" });
@@ -1527,7 +1617,12 @@ impl Shell {
 
     /// Unsets `name`, `name[sub]` or `name[@]` (`unset` without `-f`).
     pub fn unset_var(&mut self, arg: &[u8]) -> Result<(), Flow> {
-        if let Some((base, sub)) = split_subscript(arg) {
+        let indirect = self.expand_nameref_target(arg)?;
+        if let Some((base, sub)) = indirect
+            .as_ref()
+            .map(|(n, s)| (n.as_slice(), s.as_slice()))
+            .or_else(|| split_subscript(arg))
+        {
             let resolved = self.vars.resolve(base).to_vec();
             if sub == b"@" || sub == b"*" {
                 // The elements go; the (now empty) array stays.
@@ -1553,17 +1648,20 @@ impl Shell {
                     .map_err(|e| self.var_error(&resolved, e, sub));
             }
             let i = self.arith_subscript(sub)?;
+            if i != 0 && matches!(self.vars.value(&resolved), Some(Value::Str(_))) {
+                self.error(format!(
+                    "unset: {}: not an array variable",
+                    lossy(&resolved)
+                ));
+                return Err(Flow::Error(1));
+            }
             return self
                 .vars
                 .unset_index(base, i)
                 .map_err(|e| self.var_error(&resolved, e, sub));
         }
         let resolved = self.vars.resolve(arg).to_vec();
-        let r = if split_subscript(&resolved).is_some() {
-            self.vars.unset(arg)
-        } else {
-            self.vars.unset_scoped(&resolved, self.shopt.localvar_unset)
-        };
+        let r = self.vars.unset_scoped(&resolved, self.shopt.localvar_unset);
         if r.is_err() {
             self.error(format!(
                 "unset: {}: cannot unset: readonly variable",
@@ -1637,6 +1735,16 @@ fn invalid_utf8(v: &[u8]) -> Vec<bool> {
 /// even for values that are not characters), `\cX`. The result stops at
 /// the first NUL byte, as bash's C strings do.
 pub fn ansi_c_decode(s: &[u8]) -> Vec<u8> {
+    decode_escapes(s, false)
+}
+
+/// Inside a dollar-single-quoted literal, Bash additionally accepts
+/// braced hexadecimal escapes. `${v@E}` only accepts `\xHH`.
+pub(crate) fn ansi_c_literal(s: &[u8]) -> Vec<u8> {
+    decode_escapes(s, true)
+}
+
+fn decode_escapes(s: &[u8], literal: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     let digits = |i: &mut usize, max: usize, radix: u32| -> Option<u32> {
@@ -1675,6 +1783,14 @@ pub fn ansi_c_decode(s: &[u8]) -> Vec<u8> {
                 i -= 1;
                 let v = digits(&mut i, 3, 8).unwrap_or(0);
                 out.push(v as u8);
+            }
+            b'x' if literal && s.get(i) == Some(&b'{') => {
+                i += 1;
+                let value = digits(&mut i, usize::MAX, 16).unwrap_or(0);
+                if s.get(i) == Some(&b'}') {
+                    i += 1;
+                }
+                out.push(value as u8);
             }
             b'x' => match digits(&mut i, 2, 16) {
                 Some(v) => out.push(v as u8),

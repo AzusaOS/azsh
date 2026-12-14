@@ -856,7 +856,7 @@ impl<'a> Parser<'a> {
                 Err(e) if !e.incomplete => {
                     self.pos = start;
                     self.pending.truncate(pending);
-                    return self.parse_subshell().map_err(|_| e);
+                    return self.parse_subshell();
                 }
                 Err(e) => return Err(e),
             }
@@ -1586,7 +1586,9 @@ impl<'a> Parser<'a> {
             None
         };
         self.pos += usize::from(append) + 1;
-        if self.peek() == Some(b'(') && index.is_none() {
+        // An array element followed by a list is rejected when the
+        // assignment executes. The next input line still runs.
+        if self.peek() == Some(b'(') {
             self.pos += 1;
             let items = self.parse_array_items()?;
             return Ok(Some(Assign {
@@ -1926,14 +1928,14 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     continue;
                 }
-                if mode == Mode::Normal && !regex && self.at_procsub() {
-                    flush(&mut parts, &mut lit, text_quoted);
-                    let write = b == b'>';
-                    self.pos += 2;
-                    let prog = self.subst_list()?;
-                    parts.push(WordPart::ProcSub(write, prog));
-                    continue;
-                }
+            }
+            if !regex && (mode == Mode::Normal || (in_brace && !dq_word)) && self.at_procsub() {
+                flush(&mut parts, &mut lit, text_quoted);
+                let write = b == b'>';
+                self.pos += 2;
+                let prog = self.subst_list()?;
+                parts.push(WordPart::ProcSub(write, prog));
+                continue;
             }
             match mode {
                 Mode::Normal | Mode::Cond if is_meta(b) => break,
@@ -2161,7 +2163,12 @@ impl<'a> Parser<'a> {
         let heredoc = std::mem::take(&mut self.heredoc);
         let r = self.subst_list_inner();
         (self.dq_unescape, self.heredoc) = (unescape, heredoc);
-        r
+        r.map_err(|mut e| {
+            if e.incomplete && e.msg == "syntax error: unexpected end of file" {
+                e.msg = "unexpected EOF while looking for matching `)'".into();
+            }
+            self.substitution_diagnostic(e, ')')
+        })
     }
 
     fn subst_list_inner(&mut self) -> R<Program> {
@@ -2203,15 +2210,23 @@ impl<'a> Parser<'a> {
             }
         });
         (self.dq_unescape, self.heredoc, self.pending) = (unescape, heredoc, pending);
-        list.map_err(|mut e| {
-            if !e.incomplete && e.msg.starts_with("syntax error near unexpected token") {
-                self.substitution_error = true;
-                if !e.msg.ends_with("`}'") {
-                    e.msg.push_str(" while looking for matching `}'");
-                }
+        list.map_err(|e| self.substitution_diagnostic(e, '}'))
+    }
+
+    /// Give a syntax error inside a substitution its delimiter context
+    /// and preserve the innermost diagnostic for nested substitutions.
+    fn substitution_diagnostic(&mut self, mut e: ParseError, closer: char) -> ParseError {
+        if !self.substitution_error
+            && !e.incomplete
+            && e.msg.starts_with("syntax error near unexpected token")
+        {
+            self.substitution_error = true;
+            if !e.msg.ends_with(&format!("`{closer}'")) {
+                e.msg
+                    .push_str(&format!(" while looking for matching `{closer}'"));
             }
-            e
-        })
+        }
+        e
     }
 
     /// After a `$`: the expansion, or `None` for a literal `$`.
@@ -2618,7 +2633,7 @@ impl<'a> Parser<'a> {
                 _ => raw.push(b),
             }
         }
-        Ok(WordPart::Quoted(crate::params::ansi_c_decode(&raw)))
+        Ok(WordPart::Quoted(crate::params::ansi_c_literal(&raw)))
     }
 }
 
@@ -2844,6 +2859,8 @@ pub(crate) fn colon_tildes(word: Word) -> Word {
 /// call, so that aliases defined by one command apply from the next one.
 pub struct Reader {
     buf: Vec<u8>,
+    /// Saved only when aliases change the input named in diagnostics.
+    original: Option<Vec<u8>>,
     posix: bool,
     pos: usize,
     /// How much longer the buffer is than the input before `pos`.
@@ -2865,6 +2882,7 @@ impl Reader {
     pub fn new(src: &[u8]) -> Self {
         Reader {
             buf: src.to_vec(),
+            original: None,
             posix: false,
             pos: 0,
             delta: 0,
@@ -2901,7 +2919,7 @@ impl Reader {
         self.posix = posix;
     }
 
-    /// Whether the last syntax error was inside `${ list; }` or `${| list; }`.
+    /// Whether the last syntax error occurred inside a substitution.
     pub fn substitution_syntax_error(&self) -> bool {
         self.substitution_error
     }
@@ -2921,7 +2939,9 @@ impl Reader {
 
     /// The line `n` (1-based) of the input, for error messages.
     pub fn line_text(&self, n: usize) -> &[u8] {
-        self.buf
+        self.original
+            .as_deref()
+            .unwrap_or(&self.buf)
             .split(|&b| b == b'\n')
             .nth(n.saturating_sub(self.first_line))
             .unwrap_or_default()
@@ -2994,6 +3014,7 @@ impl Reader {
                 }
             }
             let blank = sp.value.last().is_some_and(|b| matches!(b, b' ' | b'\t'));
+            self.original.get_or_insert_with(|| self.buf.clone());
             self.buf.splice(sp.start..sp.end, sp.value.iter().copied());
             self.spans.push(AliasSpan {
                 start: sp.start,

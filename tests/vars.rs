@@ -501,3 +501,48 @@ show
     assert_eq!(out.stdout, b"0 inherited\n");
     assert_eq!(out.stderr, b"");
 }
+
+#[test]
+fn namerefs_expand_element_subscripts_when_used() {
+    let script = r#"
+a=(1 2 3)
+i=1
+declare -n r="a[i]"
+r=7
+((r+=2))
+echo "${a[*]} $r"
+unset r
+echo "${a[*]}"
+declare -n other='a[$i]'
+i=2
+other+=x
+echo "${a[*]} $other"
+declare -A m=([k]=1)
+k=k
+declare -n ref='m[$k]'
+ref+=2
+echo "${m[k]} $ref"
+"#;
+    assert_eq!(
+        run(script),
+        ("1 9 3 9\n1 3\n1 3x 3x\n12 12\n".into(), String::new())
+    );
+}
+
+#[test]
+fn invalid_array_assignment_does_not_discard_following_lines() {
+    let script = r#"b=(x y); b[]=bcde; echo skipped
+echo next $? ${b[*]}
+b[*]=foo
+echo next $? ${b[*]}
+d=([0]=abc [1]=test [*]=last)
+echo next $? ${d[*]}"#;
+    let (stdout, stderr) = run(script);
+    assert_eq!(stdout, "next 1 x y\nnext 1 x y\nnext 1 abc test\n");
+    assert_eq!(
+        stderr,
+        "sh: line 1: b[]: bad array subscript\n\
+         sh: line 3: b[*]: bad array subscript\n\
+         sh: line 5: [*]=last: cannot assign to non-numeric index\n"
+    );
+}
