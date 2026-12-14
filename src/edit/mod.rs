@@ -1729,9 +1729,14 @@ pub fn logs_out(sh: &Shell) -> bool {
     sh.edit.login && !sh.is_child && (sh.opts.interactive || sh.edit.exit_called)
 }
 
-/// Sources `~/.azsh_logout` (a login shell is leaving).
+/// Read the logout file matching the invocation name, independent of
+/// any changes to `$0` in a script or through `BASH_ARGV0`.
 pub fn logout(sh: &mut Shell) {
-    if let Some(p) = home_file(sh, b".azsh_logout") {
+    let name: &[u8] = match crate::applets_base(&sh.specials.shell_name) {
+        b"bash" | b"rbash" => b".bash_logout",
+        _ => b".azsh_logout",
+    };
+    if let Some(p) = home_file(sh, name) {
         let _ = source_if_exists(sh, &p);
     }
 }

@@ -136,6 +136,9 @@ azsh --applet name [args...]
 
 Interactive non-login shells read `$HOME/.azshrc`. Login shells read
 `/etc/profile` then the first of `$HOME/.azsh_profile` and `$HOME/.profile`.
+On explicit exit or logout, and when an interactive login session ends,
+a login shell reads `$HOME/.azsh_logout`. When invoked as `bash` or
+`rbash` it reads `$HOME/.bash_logout` instead.
 History goes to `$HOME/.azsh_history`. Interactive POSIX shells use `$ENV`
 for the rc file. Noninteractive shells outside POSIX mode read `$BASH_ENV`
 before the script. Startup files see the invocation's arguments. Printing

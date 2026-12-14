@@ -102,6 +102,48 @@ fn print(fd: i32, s: &str) {
     let _ = sys::write_all(fd, s.as_bytes());
 }
 
+/// Invalid shell options get a compact synopsis under the invoked name.
+/// The longer `--help` also describes azsh's applets and path handling.
+fn invalid_invocation_option(arg0: &[u8], option: &[u8]) -> i32 {
+    let name = lossy(arg0);
+    let mut usage = format!(
+        "{name}: {}: invalid option\n\
+         Usage:\t{name} [GNU long option] [option] ...\n\
+         \t{name} [GNU long option] [option] script-file ...\n\
+         GNU long options:\n",
+        lossy(option)
+    );
+    for option in [
+        "debug",
+        "debugger",
+        "dump-po-strings",
+        "dump-strings",
+        "help",
+        "init-file",
+        "login",
+        "noediting",
+        "noprofile",
+        "norc",
+        "posix",
+        "pretty-print",
+        "rcfile",
+        "restricted",
+        "verbose",
+        "version",
+    ] {
+        usage.push_str("\t--");
+        usage.push_str(option);
+        usage.push('\n');
+    }
+    usage.push_str(
+        "Shell options:\n\
+         \t-ilrsD or -c command or -O shopt_option\t\t(invocation only)\n\
+         \t-abefhkmnptuvxBCEHPT or -o option\n",
+    );
+    print(2, &usage);
+    2
+}
+
 /// Runs azsh with `args` (the process's arguments, `$0` first). Returns
 /// the exit status.
 pub fn main(args: Vec<Vec<u8>>) -> i32 {
@@ -174,7 +216,11 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                     None => {
                         print(
                             2,
-                            &format!("{}: --rcfile: option requires an argument\n", lossy(&arg0)),
+                            &format!(
+                                "{}: {}: option requires an argument\n",
+                                lossy(&arg0),
+                                lossy(&a[2..])
+                            ),
                         );
                         return 2;
                     }
@@ -232,28 +278,11 @@ pub fn main(args: Vec<Vec<u8>>) -> i32 {
                         | b'k' | b'm' | b'p' | b't' | b'B' | b'E' | b'H' | b'P' | b'T' => {
                             set_opts.push(StartOpt::Set(vec![c], on, false))
                         }
-                        _ => {
-                            print(
-                                2,
-                                &format!(
-                                    "{}: {}{}: invalid option\n{USAGE}",
-                                    lossy(&arg0),
-                                    a[0] as char,
-                                    c as char
-                                ),
-                            );
-                            return 2;
-                        }
+                        _ => return invalid_invocation_option(&arg0, &[a[0], c]),
                     }
                 }
             }
-            _ if a.starts_with(b"--") => {
-                print(
-                    2,
-                    &format!("{}: {}: invalid option\n{USAGE}", lossy(&arg0), lossy(a)),
-                );
-                return 2;
-            }
+            _ if a.starts_with(b"--") => return invalid_invocation_option(&arg0, a),
             _ => break,
         }
         i += 1;
