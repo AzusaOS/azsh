@@ -659,3 +659,53 @@ echo "$a""#,
         "7\noutside\n3\noutside\n",
     );
 }
+
+#[test]
+fn unset_distinguishes_literal_keys_references_and_protected_arrays() {
+    let script = r#"declare -A x=([a]=1 [b]=2 [@]=at [*]=star)
+unset 'x[@]'
+echo "${#x[@]}"
+unset 'x[*]'
+k=b
+unset 'x[$k]'
+unset -n x
+declare -p x
+declare -n r
+X=data
+echo "${r=X} $r"
+unset -v BASH_LINENO BASH_SOURCE"#;
+    let (out, err) = run(script);
+    assert_eq!(out, "3\ndeclare -A x=([a]=\"1\" )\nX data\n");
+    assert_eq!(
+        err,
+        "sh: line 12: unset: BASH_LINENO: cannot unset\nsh: line 12: unset: BASH_SOURCE: cannot unset\n"
+    );
+}
+
+#[test]
+fn function_declaration_and_variable_builtin_errors() {
+    let script = r#"f(){ :; }
+readonly -f f
+declare -f +r f
+declare -f -a f
+declare -fi f
+declare -f g=bad
+unset /bin/sh
+unset -fv v
+declare -a a
+unset 'a[-2]'
+readonly -n a
+mapfile ''"#;
+    let (out, err) = run(script);
+    assert!(out.is_empty());
+    assert_eq!(
+        err,
+        "sh: line 3: declare: f: readonly function\n\
+         sh: line 4: declare: -a: invalid option\n\
+         sh: line 5: declare: -i: invalid option\n\
+         sh: line 6: declare: cannot use `-f' to make functions\n\
+         sh: line 8: unset: cannot simultaneously unset a function and a variable\n\
+         sh: line 10: unset: [-2]: bad array subscript\n\
+         sh: line 12: mapfile: empty array variable name\n"
+    );
+}

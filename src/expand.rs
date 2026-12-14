@@ -767,6 +767,13 @@ impl Shell {
                             // `${IFS:=-}`: its own value is split with the
                             // IFS from before (bash).
                             let old_ifs = (name == b"IFS").then(|| self.ifs());
+                            // Assigning an unbound nameref sets the name it
+                            // will point to. This expansion returns that name,
+                            // even if its new target already has a value.
+                            let binds_ref = t.index.is_none()
+                                && self.vars.var(name).is_some_and(|var| {
+                                    var.nameref && var.scalar().is_none_or(<[u8]>::is_empty)
+                                });
                             match &t.index {
                                 None if is_name(name) => self.assign_scalar(name, v, false)?,
                                 Some(Sel::Text(sub)) => self.assign_element(name, sub, v, false)?,
@@ -779,7 +786,16 @@ impl Shell {
                                 }
                             }
                             // The value as stored (attributes applied).
-                            let v = self.lookup(&t)?;
+                            let v = if binds_ref {
+                                PVal::One(
+                                    self.vars
+                                        .var(name)
+                                        .and_then(|var| var.scalar())
+                                        .map(<[u8]>::to_vec),
+                                )
+                            } else {
+                                self.lookup(&t)?
+                            };
                             match (old_ifs, v) {
                                 (Some(ifs), PVal::One(v)) if !in_dq && ctx == Ctx::Fields => {
                                     f.split(&v.unwrap_or_default(), &ifs)

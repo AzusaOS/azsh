@@ -384,6 +384,7 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
             match (mode, c) {
                 (_, b'p') => print = true,
                 (Mode::Export, b'n') => attrs.exported = Some(!on),
+                (Mode::Readonly, b'n') => attrs.readonly = Some(!on),
                 // `+f` does not select functions.
                 (_, b'f') => funcs |= on,
                 (Mode::Declare | Mode::Local, b'F') => {
@@ -456,6 +457,26 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
         }
     }
     let args = &a[i..];
+    if funcs && matches!(mode, Mode::Declare | Mode::Local) {
+        for (flag, enabled) in [
+            ('a', attrs.indexed),
+            ('A', attrs.assoc),
+            ('i', attrs.integer == Some(true)),
+            ('n', attrs.nameref == Some(true)),
+        ] {
+            if enabled {
+                sh.error(format!("{bname}: -{flag}: invalid option"));
+                return Ok(1);
+            }
+        }
+        if args
+            .iter()
+            .any(|arg| arg.contains(&b'=') && !sh.funcs.contains_key(arg))
+        {
+            sh.error(format!("{bname}: cannot use `-f' to make functions"));
+            return Ok(1);
+        }
+    }
     // Array declarations take precedence over the nameref attribute.
     if attrs.indexed || attrs.assoc {
         attrs.nameref = None;
@@ -621,6 +642,11 @@ fn funcs_impl(
                 continue;
             }
             let fa = sh.specials.func_attrs.entry(name.clone()).or_default();
+            if mode != Mode::Readonly && attrs.readonly == Some(false) && fa.readonly {
+                sh.error(format!("{bname}: {}: readonly function", lossy(name)));
+                status = 1;
+                continue;
+            }
             if let Some(on) = attrs.exported {
                 fa.exported = on;
             }
@@ -731,6 +757,9 @@ fn declare_one(
         if let Some(v) = sh.vars.var_mut(sh.vars.resolve(name).to_vec().as_slice()) {
             v.exported = false;
         }
+        return Ok(());
+    }
+    if mode == Mode::Readonly && attrs.readonly == Some(false) && value.is_none() {
         return Ok(());
     }
     let in_func = sh.func_depth > 0;
@@ -887,8 +916,9 @@ fn declare_one(
     // Attributes that shape the value go first, so that `declare -i
     // x=1+1` stores 2. `export -a name` and `readonly -a name` (no value)
     // do not make arrays.
+    let explicit_array = attrs.indexed || attrs.assoc;
     let mut attrs = *attrs;
-    if sub.is_some() && value.is_none() && !attrs.assoc && !sh.is_assoc(&target) {
+    if sub.is_some() && !attrs.assoc && !sh.is_assoc(&target) {
         attrs.indexed = true;
     }
     if matches!(mode, Mode::Export | Mode::Readonly) && value.is_none() {
@@ -971,8 +1001,7 @@ fn declare_one(
         }
         let is_compound = val.first() == Some(&b'(')
             && val.last() == Some(&b')')
-            && (attrs.indexed
-                || attrs.assoc
+            && (explicit_array
                 || (sub.is_none()
                     && ((matches!(mode, Mode::Declare | Mode::Local) && sh.is_array(name))
                         || compound.iter().any(|c| c == arg))));
@@ -980,6 +1009,10 @@ fn declare_one(
             if is_compound {
                 sh.assign_array(name, parse_compound(val), append)
             } else if let Some(sub) = sub {
+                if sub.is_empty() {
+                    sh.error(format!("{}[]: bad array subscript", lossy(name)));
+                    return Err(Flow::Error(1));
+                }
                 let sub = sh.expand_element_subscript(name, sub)?;
                 sh.assign_element(name, &sub, val.to_vec(), append)
             } else {
@@ -1028,9 +1061,24 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         i += 1;
     }
+    if funcs && vars_only {
+        sh.error("unset: cannot simultaneously unset a function and a variable");
+        return Ok(1);
+    }
     let mut status = 0;
     for name in &a[i..] {
-        if funcs && !vars_only {
+        let subscript = split_subscript(name);
+        let base = subscript.map_or(name.as_slice(), |(b, _)| b);
+        let valid = is_name(base) && !subscript.is_some_and(|(_, sub)| sub.is_empty());
+        // Without -v a non-identifier can still name a function.
+        if funcs
+            || (!vars_only
+                && !nameref
+                && (!valid
+                    || (subscript.is_none()
+                        && !sh.vars.exists(name)
+                        && sh.funcs.contains_key(name))))
+        {
             if sh.specials.func_attrs.get(name).is_some_and(|a| a.readonly) {
                 sh.error(format!(
                     "unset: {}: cannot unset: readonly function",
@@ -1043,17 +1091,14 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             sh.specials.func_attrs.remove(name.as_slice());
             continue;
         }
-        let base = split_subscript(name).map_or(name.as_slice(), |(b, _)| b);
-        // `x[` (no `]`): ignored, as bash.
-        if let Some(open) = name.iter().position(|&c| c == b'[')
-            && split_subscript(name).is_none()
-            && is_name(&name[..open])
-        {
+        if !valid {
+            if vars_only {
+                sh.error(format!("unset: `{}': not a valid identifier", lossy(name)));
+                status = 1;
+            }
             continue;
         }
-        if !is_name(base) {
-            sh.error(format!("unset: `{}': not a valid identifier", lossy(name)));
-            status = 1;
+        if nameref && !sh.vars.var(name).is_some_and(|v| v.nameref) {
             continue;
         }
         // Namerefs in a circle: bash warns (twice) and unsets the name.
@@ -1072,23 +1117,6 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 ));
                 status = 1;
             }
-            continue;
-        }
-        if !vars_only
-            && base == name.as_slice()
-            && !sh.vars.exists(name)
-            && sh.funcs.contains_key(name.as_slice())
-        {
-            if sh.specials.func_attrs.get(name).is_some_and(|a| a.readonly) {
-                sh.error(format!(
-                    "unset: {}: cannot unset: readonly function",
-                    lossy(name)
-                ));
-                status = 1;
-                continue;
-            }
-            sh.funcs.remove(name.as_slice());
-            sh.specials.func_attrs.remove(name.as_slice());
             continue;
         }
         match sh.unset_var(name) {
@@ -1199,6 +1227,10 @@ pub fn mapfile(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         i += 1;
     }
     let name = a.get(i).cloned().unwrap_or_else(|| b"MAPFILE".to_vec());
+    if name.is_empty() {
+        sh.error(format!("{bname}: empty array variable name"));
+        return Ok(2);
+    }
     if !is_name(&name) {
         sh.error(format!(
             "{bname}: `{}': not a valid identifier",

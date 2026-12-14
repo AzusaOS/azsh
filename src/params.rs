@@ -1677,16 +1677,33 @@ impl Shell {
     /// Unsets `name`, `name[sub]` or `name[@]` (`unset` without `-f`).
     pub fn unset_var(&mut self, arg: &[u8]) -> Result<(), Flow> {
         let indirect = self.expand_nameref_target(arg)?;
-        if let Some((base, sub)) = indirect
+        let element = indirect
             .as_ref()
             .map(|(n, s)| (n.as_slice(), s.as_slice()))
-            .or_else(|| split_subscript(arg))
-        {
-            let resolved = self.vars.resolve(base).to_vec();
-            if sub == b"@" || sub == b"*" {
+            .or_else(|| split_subscript(arg));
+        let resolved = self
+            .vars
+            .resolve(element.map_or(arg, |(base, _)| base))
+            .to_vec();
+        if matches!(
+            resolved.as_slice(),
+            b"BASH_SOURCE" | b"BASH_LINENO" | b"BASH_ARGC" | b"BASH_ARGV"
+        ) {
+            self.error(format!("unset: {}: cannot unset", lossy(&resolved)));
+            return Err(Flow::Error(1));
+        }
+        if let Some((base, raw)) = element {
+            if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
+                self.error(format!(
+                    "unset: {}: cannot unset: readonly variable",
+                    lossy(&resolved)
+                ));
+                return Err(Flow::Error(1));
+            }
+            // @ and * are regular keys in an associative array.
+            if !self.is_assoc(base) && matches!(raw, b"@" | b"*") {
                 // The elements go; the (now empty) array stays.
                 let empty = match self.vars.value(base) {
-                    Some(Value::Assoc(_)) => Value::Assoc(Assoc::default()),
                     Some(Value::Indexed(_)) => Value::Indexed(BTreeMap::new()),
                     _ => {
                         return self
@@ -1700,7 +1717,21 @@ impl Shell {
                     .set_value(base, empty)
                     .map_err(|_| self.readonly_error(&resolved));
             }
+            let text;
+            let sub = if indirect.is_some() || self.shopt.assoc_expand_once {
+                raw
+            } else {
+                text = self.expand_element_subscript(base, raw)?;
+                &text
+            };
+            let invalid = |sh: &Shell| {
+                sh.error(format!("unset: [{}]: bad array subscript", lossy(raw)));
+                Flow::Error(1)
+            };
             if self.is_assoc(base) {
+                if sub.is_empty() {
+                    return Err(invalid(self));
+                }
                 return self
                     .vars
                     .unset_key(base, sub)
@@ -1708,18 +1739,17 @@ impl Shell {
             }
             let i = self.arith_subscript(sub)?;
             if i != 0 && matches!(self.vars.value(&resolved), Some(Value::Str(_))) {
+                if indirect.is_some() {
+                    return Ok(());
+                }
                 self.error(format!(
                     "unset: {}: not an array variable",
                     lossy(&resolved)
                 ));
                 return Err(Flow::Error(1));
             }
-            return self
-                .vars
-                .unset_index(base, i)
-                .map_err(|e| self.var_error(&resolved, e, sub));
+            return self.vars.unset_index(base, i).map_err(|_| invalid(self));
         }
-        let resolved = self.vars.resolve(arg).to_vec();
         let r = self.vars.unset_scoped(&resolved, self.shopt.localvar_unset);
         if r.is_err() {
             self.error(format!(
