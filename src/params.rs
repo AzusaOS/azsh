@@ -85,6 +85,8 @@ pub struct Specials {
     /// Attributes of functions (`export -f`, `readonly -f`,
     /// `declare -ft`).
     pub func_attrs: std::collections::HashMap<Vec<u8>, FuncAttrs>,
+    /// Insertion order breaks ties within a BASH_ALIASES hash bucket.
+    pub(crate) alias_order: Vec<Vec<u8>>,
     /// How deep arithmetic evaluation is (see [`crate::arith::Env::depth`]).
     pub arith_depth: usize,
     /// Namerefs whose stored array subscripts are currently being expanded.
@@ -144,6 +146,7 @@ impl Default for Specials {
             input_name: None,
             func_source: std::collections::HashMap::new(),
             func_attrs: std::collections::HashMap::new(),
+            alias_order: Vec::new(),
             arith_depth: 0,
             active_refs: Vec::new(),
             integer_prefix: String::new(),
@@ -225,6 +228,10 @@ pub const BASH_COMPAT_VERSION: &str = "5.3.0(1)-release";
 struct ReadArith<'a>(&'a Shell, usize);
 
 impl crate::arith::Env for ReadArith<'_> {
+    fn associative(&self, name: &[u8]) -> bool {
+        self.0.is_assoc(name)
+    }
+
     fn element_reference<'a>(&'a self, name: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
         split_subscript(self.0.vars.resolve(name))
     }
@@ -277,7 +284,7 @@ fn arith_key(sub: &[u8]) -> Vec<u8> {
     while let Some(c) = iter.next() {
         if quote == Some(c) {
             quote = None;
-        } else if quote.is_none() && matches!(c, b'\'' | b'"') {
+        } else if quote.is_none() && (c == b'"' || (c == b'\'' && key.is_empty())) {
             quote = Some(c);
         } else if c == b'\\' && quote != Some(b'\'') {
             key.push(iter.next().unwrap_or(c));
@@ -297,6 +304,10 @@ fn reported_arith_error(flow: Flow) -> ArithError {
 }
 
 impl crate::arith::Env for ShellArith<'_> {
+    fn associative(&self, name: &[u8]) -> bool {
+        self.0.is_assoc(name)
+    }
+
     fn element_reference<'a>(&'a self, name: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
         split_subscript(self.0.vars.resolve(name))
     }
@@ -374,7 +385,7 @@ impl crate::arith::Env for ShellArith<'_> {
         sub: &[u8],
     ) -> Result<(Option<Vec<u8>>, Option<i64>), ArithError> {
         if !sub.is_empty() && self.0.is_assoc(name) {
-            return Ok((self.0.vars.get_key(name, sub).map(<[u8]>::to_vec), None));
+            return Ok((self.0.var_key(name, sub), None));
         }
         let msg = format!("{}[{}]: bad array subscript", lossy(name), lossy(sub));
         self.0.error(&msg);
@@ -402,6 +413,12 @@ impl crate::arith::Env for ShellArith<'_> {
             ));
             return Ok(());
         } else if self.0.is_assoc(name) {
+            if self.0.is_dynamic(self.0.vars.resolve(name)) {
+                return self
+                    .0
+                    .assign_element(name, sub, v, false)
+                    .map_err(reported_arith_error);
+            }
             self.0.vars.set_key(name, sub.to_vec(), v)
         } else {
             Err(VarError::BadSubscript)
@@ -683,6 +700,7 @@ impl Shell {
         // The hash table and the aliases, as arrays.
         for name in [&b"BASH_CMDS"[..], b"BASH_ALIASES"] {
             let _ = self.vars.set_value(name, Value::Assoc(Default::default()));
+            self.vars.entry(name).dynamic = true;
         }
         for name in [&b"BASH_ARGC"[..], b"BASH_ARGV"] {
             let _ = self.vars.set_array(name, Vec::new());
@@ -837,6 +855,28 @@ impl Shell {
             b"BASHPID" => s(sys::getpid().to_string()),
             b"LINENO" => s(sp.lineno.to_string()),
             b"BASH_COMMAND" => s(self.bash_command.clone()),
+            b"BASH_CMDS" => {
+                let mut table = Assoc::for_table(256);
+                for (key, value) in self.resolver.entries() {
+                    table.insert(key.clone(), value.clone());
+                }
+                Some(Value::Assoc(table))
+            }
+            b"BASH_ALIASES" => {
+                let mut table = Assoc::for_table(64);
+                for key in sp.alias_order.iter().rev() {
+                    if let Some(value) = self.misc.aliases.get(key) {
+                        table.insert(key.clone(), value.clone());
+                    }
+                }
+                // Embedders can also install aliases through the public map.
+                if table.len() != self.misc.aliases.len() {
+                    for (key, value) in &self.misc.aliases {
+                        table.insert(key.clone(), value.clone());
+                    }
+                }
+                Some(Value::Assoc(table))
+            }
             b"BASH_SUBSHELL" => s(self.subshell_level.to_string()),
             b"PIPESTATUS" => list(
                 self.pipestatus
@@ -975,7 +1015,7 @@ impl Shell {
     fn elem_by_text(&self, base: &[u8], sub: &[u8]) -> Option<Vec<u8>> {
         let is_assoc = self.vars.var(base).is_some_and(Var::is_assoc);
         if is_assoc {
-            return self.vars.get_key(base, sub).map(<[u8]>::to_vec);
+            return self.var_key(base, sub);
         }
         let i = match std::str::from_utf8(sub).ok()?.trim().parse() {
             Ok(i) => i,
@@ -1008,6 +1048,19 @@ impl Shell {
             Value::Indexed(m) => m.get(&crate::vars::array_index(m, i)).cloned(),
             Value::Assoc(a) => a.get(i.to_string().as_bytes()).map(<[u8]>::to_vec),
         })
+    }
+
+    /// Read one key directly, even for tables computed on demand.
+    pub(crate) fn var_key(&self, name: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        let resolved = self.vars.resolve(name);
+        if self.is_dynamic(resolved) {
+            match resolved {
+                b"BASH_CMDS" => return self.resolver.get(key),
+                b"BASH_ALIASES" => return self.misc.aliases.get(key).cloned(),
+                _ => {}
+            }
+        }
+        self.vars.get_key(resolved, key).map(<[u8]>::to_vec)
     }
 
     /// Whether `name` (after namerefs) is an associative array.
@@ -1242,6 +1295,9 @@ impl Shell {
                 }
                 // Element 0 of these: ignored.
                 b"GROUPS" | b"DIRSTACK" => return Ok(()),
+                b"BASH_CMDS" | b"BASH_ALIASES" => {
+                    return self.assign_element(&resolved, b"0", value, append);
+                }
                 b"BASH_ARGV0" => {
                     self.arg0 = value;
                     return Ok(());
@@ -1342,10 +1398,11 @@ impl Shell {
         if !self.is_assoc(name) && matches!(sub, b"*" | b"@") {
             return Err(self.var_error(&resolved, VarError::BadSubscript, sub));
         }
-        if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
-            return Err(self.readonly_error(&resolved));
-        }
+        let readonly = self.vars.var(&resolved).is_some_and(|v| v.readonly);
         if self.is_dynamic(&resolved) && matches!(&resolved[..], b"GROUPS" | b"DIRSTACK") {
+            if readonly {
+                return Err(self.readonly_error(&resolved));
+            }
             let i = self.arith_subscript(sub)?;
             if resolved == b"DIRSTACK" {
                 self.set_dirstack(i, value, append);
@@ -1356,23 +1413,32 @@ impl Shell {
             if sub.is_empty() {
                 return Err(self.var_error(&resolved, VarError::BadSubscript, sub));
             }
-            if matches!(&resolved[..], b"BASH_CMDS" | b"BASH_ALIASES")
-                && !crate::builtins::table_assign(self, &resolved, sub, &value, append)
-            {
-                return Ok(());
+            if readonly {
+                return Err(self.readonly_error(&resolved));
             }
             let cur = if append {
-                Some(self.vars.get_key(name, sub).unwrap_or_default().to_vec())
+                Some(self.var_key(name, sub).unwrap_or_default())
             } else {
                 None
             };
             let value = self.convert_value(name, value, cur)?;
+            if self.is_dynamic(&resolved) && matches!(&resolved[..], b"BASH_CMDS" | b"BASH_ALIASES")
+            {
+                crate::builtins::table_assign(self, &resolved, sub, &value);
+                return Ok(());
+            }
             return self
                 .vars
                 .set_key(name, sub.to_vec(), value)
                 .map_err(|e| self.var_error(&resolved, e, sub));
         }
         let i = self.arith_subscript(sub)?;
+        if i < 0 && self.absolute_index(name, i) < 0 {
+            return Err(self.var_error(&resolved, VarError::BadSubscript, sub));
+        }
+        if readonly {
+            return Err(self.readonly_error(&resolved));
+        }
         let cur = if append {
             Some(self.var_index(name, i).unwrap_or_default())
         } else {
@@ -1534,7 +1600,7 @@ impl Shell {
     }
 
     /// Expands the elements of `name=(...)`.
-    fn expand_array_items(
+    pub(crate) fn expand_array_items(
         &mut self,
         items: &[ArrayItem],
         associative: bool,
@@ -1728,7 +1794,7 @@ impl Shell {
             return self.var_values(base).is_some_and(|v| !v.is_empty());
         }
         if self.is_assoc(base) {
-            return self.vars.get_key(base, sub).is_some();
+            return self.var_key(base, sub).is_some();
         }
         let sub = sub.trim_ascii();
         let i = std::str::from_utf8(sub)
@@ -1761,6 +1827,9 @@ impl Shell {
             return Err(Flow::Error(1));
         }
         if let Some((base, raw)) = element {
+            if self.vars.var(&resolved).is_none() {
+                return Ok(());
+            }
             if self.vars.var(&resolved).is_some_and(|v| v.readonly) {
                 self.error(format!(
                     "unset: {}: cannot unset: readonly variable",

@@ -58,6 +58,8 @@ pub(crate) fn array_index(m: &BTreeMap<i64, Vec<u8>>, index: i64) -> i64 {
 pub struct Assoc {
     map: HashMap<Vec<u8>, (u64, Vec<u8>)>,
     seq: u64,
+    /// A view of a shell table retains the source table's bucket count.
+    table_buckets: Option<u32>,
 }
 
 /// bash's string hash (FNV-1, 32 bits), and its table size for
@@ -73,6 +75,13 @@ fn bash_hash(s: &[u8]) -> u32 {
 const ASSOC_BUCKETS: u32 = 1024;
 
 impl Assoc {
+    pub(crate) fn for_table(buckets: u32) -> Self {
+        Self {
+            table_buckets: Some(buckets),
+            ..Self::default()
+        }
+    }
+
     /// The value of `key`.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         self.map.get(key).map(|(_, v)| v.as_slice())
@@ -105,7 +114,7 @@ impl Assoc {
 
     /// The elements, in bash's order.
     pub fn iter(&self) -> Vec<(&[u8], &[u8])> {
-        self.ordered(ASSOC_BUCKETS)
+        self.ordered(self.table_buckets.unwrap_or(ASSOC_BUCKETS))
             .map(|(k, val)| (k.as_slice(), val.as_slice()))
             .collect()
     }

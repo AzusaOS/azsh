@@ -1306,39 +1306,27 @@ pub(crate) fn restricted_findable(sh: &mut Shell, name: &[u8]) -> bool {
     sh.resolver.search(name, &p).is_some()
 }
 
-/// `BASH_CMDS[name]=path` and `BASH_ALIASES[name]=value`: change the
-/// hash table or the aliases as well. `false` when refused (a restricted
-/// shell's path with `/`, or one not in `$PATH`), not to be stored.
-pub(crate) fn table_assign(
-    sh: &mut Shell,
-    var: &[u8],
-    key: &[u8],
-    value: &[u8],
-    append: bool,
-) -> bool {
-    if append {
-        return true;
-    }
+/// Assignments to the live command and alias tables.
+pub(crate) fn table_assign(sh: &mut Shell, var: &[u8], key: &[u8], value: &[u8]) {
     if var == b"BASH_ALIASES" {
         if !crate::builtins_misc::valid_alias_name(key) {
             sh.error(format!("`{}': invalid alias name", lossy(key)));
-            return false;
+            return;
         }
-        sh.misc.aliases.insert(key.to_vec(), value.to_vec());
-        return true;
+        crate::builtins_misc::set_alias(sh, key, value);
+        return;
     }
     if sh.opts.restricted {
         if value.contains(&b'/') {
             sh.error(format!("{}: restricted", lossy(value)));
-            return false;
+            return;
         }
         if !restricted_findable(sh, value) {
             sh.error(format!("{}: not found", lossy(value)));
-            return false;
+            return;
         }
     }
     sh.resolver.insert(key, value);
-    true
 }
 
 fn hash(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {

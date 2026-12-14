@@ -64,6 +64,10 @@ pub trait Env {
     fn element_reference<'a>(&'a self, _name: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
         None
     }
+    /// Whether a subscript contains a string key rather than arithmetic.
+    fn associative(&self, _name: &[u8]) -> bool {
+        false
+    }
     /// Prepares a subscript for use. The shell has already expanded a
     /// direct arithmetic expression, but not a variable's value.
     fn subscript(&mut self, _name: &[u8], sub: &[u8], _expanded: bool) -> Result<Subscript, Error> {
@@ -346,7 +350,7 @@ impl Expression {
 
     fn step(&mut self, env: &mut dyn Env) -> Result<Step, Error> {
         let after_name = self.value.as_ref().is_some_and(|v| v.place.is_some());
-        let token = self.input.next(self.value.is_none(), after_name)?;
+        let token = self.input.next(self.value.is_none(), after_name, env)?;
         if self.value.is_none() {
             match token {
                 Token::Number(n) => self.value = Some(Value::plain(n)),

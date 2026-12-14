@@ -553,7 +553,29 @@ impl Shell {
             None => None,
             Some(Subscript::At) => Some(Sel::At),
             Some(Subscript::Star) => Some(Sel::Star),
-            Some(Subscript::Expr(w)) => Some(Sel::Text(self.expand_string(w)?)),
+            Some(Subscript::Expr(w)) => {
+                let text = if !self.is_assoc(&p.name)
+                    && w.iter()
+                        .any(|part| matches!(part, WordPart::Quoted(_) | WordPart::Tilde(_)))
+                {
+                    // In an indexed reference apostrophes and tildes
+                    // are arithmetic input, not shell quoting or paths.
+                    let mut index = w.clone();
+                    for part in &mut index {
+                        match part {
+                            WordPart::Quoted(s) => *s = crate::params::single_quote(s),
+                            WordPart::Tilde(user) => {
+                                *part = WordPart::Lit([b"~", user.as_slice()].concat())
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.expand_string(&index)?
+                } else {
+                    self.expand_string(w)?
+                };
+                Some(Sel::Text(text))
+            }
         };
         let t = Target {
             name: p.name.clone(),
@@ -605,12 +627,14 @@ impl Shell {
     }
 
     /// One element of an array: by key, or by arithmetic index.
-    fn element(&mut self, name: &[u8], sub: &[u8]) -> Result<Option<Vec<u8>>, Flow> {
+    fn element(
+        &mut self,
+        name: &[u8],
+        sub: &[u8],
+        length: Option<&Word>,
+    ) -> Result<Option<Vec<u8>>, Flow> {
         if self.is_assoc(name) {
-            return Ok(self.with_value(name, |v| match v {
-                Some(crate::vars::Value::Assoc(a)) => a.get(sub).map(<[u8]>::to_vec),
-                _ => None,
-            }));
+            return Ok(self.var_key(name, sub));
         }
         let i = match self.arith(sub) {
             Ok(i) => i,
@@ -619,17 +643,22 @@ impl Shell {
             }
         };
         if i < 0 {
-            let (index, nonempty) = self.with_value(name, |v| match v {
-                Some(crate::vars::Value::Indexed(m)) => {
-                    (crate::vars::array_index(m, i), !m.is_empty())
-                }
-                Some(_) => (1 + i, true),
-                None => (i, false),
+            let index = self.with_value(name, |v| match v {
+                Some(crate::vars::Value::Indexed(m)) => crate::vars::array_index(m, i),
+                Some(_) => 1 + i,
+                None => i,
             });
             if index < 0 {
-                if nonempty
-                    && let Some(f) =
-                        self.report_error(format!("{}: bad array subscript", lossy(name)))
+                if let Some(raw) = length {
+                    if self.vars.exists(name) {
+                        self.error(format!(
+                            "[{}]: bad array subscript",
+                            crate::print::word(raw)
+                        ));
+                        return Err(self.discard(false));
+                    }
+                } else if let Some(f) =
+                    self.report_error(format!("{}: bad array subscript", lossy(name)))
                 {
                     return Err(f);
                 }
@@ -659,7 +688,7 @@ impl Shell {
             Some(Sel::Reference) => PVal::One(Some(name.to_vec())),
             Some(Sel::At) => PVal::List(self.var_values(name).unwrap_or_default(), false),
             Some(Sel::Star) => PVal::List(self.var_values(name).unwrap_or_default(), true),
-            Some(Sel::Text(sub)) => PVal::One(self.element(name, sub)?),
+            Some(Sel::Text(sub)) => PVal::One(self.element(name, sub, None)?),
         })
     }
 
@@ -794,14 +823,21 @@ impl Shell {
             self.emit_pval(f, v, ctx, in_dq);
             return Ok(());
         }
-        let val = self.lookup(&t)?;
+        let val = if let (ParamOp::Length, Some(Sel::Text(sub)), Some(Subscript::Expr(w))) =
+            (&p.op, &t.index, &p.index)
+        {
+            PVal::One(self.element(&t.name, sub, Some(w))?)
+        } else {
+            self.lookup(&t)?
+        };
         let name = t.name.as_slice();
         let is_list = matches!(val, PVal::List(..));
         let (set, empty) = match &val {
             PVal::One(v) => (v.is_some(), v.as_ref().is_none_or(|v| v.is_empty())),
-            PVal::List(items, _) => (
+            PVal::List(items, star) => (
                 !items.is_empty(),
-                items.len() <= 1 && items.iter().all(|i| i.is_empty()),
+                (items.len() <= 1 || (*star && self.ifs().is_empty()))
+                    && items.iter().all(|i| i.is_empty()),
             ),
         };
 
@@ -844,6 +880,8 @@ impl Shell {
                             let assigned = match &t.index {
                                 None if is_name(name) => self.assign_scalar(name, v, false),
                                 Some(Sel::Text(sub)) => self.assign_element(name, sub, v, false),
+                                Some(Sel::At) => self.assign_element(name, b"@", v, false),
+                                Some(Sel::Star) => self.assign_element(name, b"*", v, false),
                                 _ => {
                                     self.error(format!(
                                         "${}: cannot assign in this way",
@@ -1034,7 +1072,7 @@ impl Shell {
             _ => {
                 let value = match &t.index {
                     Some(Sel::Reference) => Some(name.to_vec()),
-                    Some(Sel::Text(sub)) => self.element(name, sub)?,
+                    Some(Sel::Text(sub)) => self.element(name, sub, None)?,
                     _ => self.param_value(name),
                 };
                 let Some(value) = value else {

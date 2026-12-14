@@ -68,3 +68,48 @@ declare a+=([x]=y)"#);
         "sh: line 4: [$missing]: bad array subscript\nsh: line 9: a: readonly variable\n"
     );
 }
+
+#[test]
+fn command_and_alias_arrays_track_the_live_tables() {
+    // The two names share a bucket in both tables. Array iteration
+    // reverses the order of the underlying hash chain.
+    let (out, err) = run(r#"hash -r
+case $(declare -a) in *BASH_ALIASES*|*BASH_CMDS*) echo wrong-array-type;; esac
+hash -p /a key15
+hash -p /b key60
+alias key15=/a key60=/b
+echo "${!BASH_CMDS[@]} / ${!BASH_ALIASES[@]}"
+BASH_CMDS[key60]+=b
+BASH_ALIASES[key15]+=a
+hash -t key60
+alias key15
+[[ -v BASH_CMDS[key15] && -v BASH_ALIASES[key60] ]] && echo set
+unset "BASH_CMDS[key15]" "BASH_ALIASES[key60]"
+echo "${BASH_CMDS[key15]} ${BASH_ALIASES[key60]}"
+hash -d key60
+unalias key15
+declare -p BASH_CMDS BASH_ALIASES
+hash -r
+unalias -a
+echo "${#BASH_CMDS[@]} ${#BASH_ALIASES[@]}""#);
+    assert_eq!(
+        out,
+        "key15 key60 / key15 key60\n/bb\nalias key15='/aa'\nset\n/a /b\n\
+        declare -A BASH_CMDS=([key15]=\"/a\" )\n\
+        declare -A BASH_ALIASES=([key60]=\"/b\" )\n0 0\n"
+    );
+    assert_eq!(err, "");
+}
+
+#[test]
+fn unsetting_a_shell_table_detaches_it_permanently() {
+    let (out, err) = run(r#"unset BASH_CMDS BASH_ALIASES
+declare -A BASH_CMDS BASH_ALIASES
+BASH_CMDS[tmp]=/v
+BASH_ALIASES[tmp]='a'
+hash -t tmp 2>/dev/null || echo detached
+alias tmp 2>/dev/null || echo detached
+echo "${BASH_CMDS[tmp]} ${BASH_ALIASES[tmp]}""#);
+    assert_eq!(out, "detached\ndetached\n/v a\n");
+    assert_eq!(err, "");
+}

@@ -202,8 +202,7 @@ fn is_set_var(sh: &mut Shell, arg: &[u8], expand: bool) -> Result<bool, Flow> {
         }
         let sub = expand_subscript(sh, sub, expand)?;
         if sh.is_assoc(base) {
-            let base = sh.vars.resolve(base).to_vec();
-            return Ok(sh.vars.get_key(&base, &sub).is_some());
+            return Ok(sh.var_key(base, &sub).is_some());
         }
         if sub == b"@" || sub == b"*" {
             return Ok(sh.var_values(base).is_some_and(|v| !v.is_empty()));

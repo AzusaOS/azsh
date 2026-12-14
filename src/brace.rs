@@ -5,7 +5,7 @@
 //! of unquoted literal text can be braces or commas, and every other part
 //! (quoted text, `$x`, `$(...)`) is carried along whole.
 
-use crate::ast::{Word, WordPart};
+use crate::ast::{Subscript, Word, WordPart};
 
 /// One piece of a word: an unquoted byte, or a part that is not literal
 /// text.
@@ -69,6 +69,9 @@ fn has_brace(w: &Word) -> bool {
 /// Brace-expands a word into the words it stands for (the word itself
 /// when there is nothing to expand).
 pub fn expand(w: &Word) -> Vec<Word> {
+    if let Some(words) = quoted_subscripts(w) {
+        return words.iter().flat_map(expand).collect();
+    }
     if !has_brace(w) {
         return vec![w.clone()];
     }
@@ -88,6 +91,50 @@ pub fn expand(w: &Word) -> Vec<Word> {
             w
         })
         .collect()
+}
+
+/// In `"${a["{1..3}"]}"` the inner quotes put the braces outside
+/// the surrounding quotes. Each alternative repeats the entire word.
+fn quoted_subscripts(w: &Word) -> Option<Vec<Word>> {
+    for (outer, part) in w.iter().enumerate() {
+        let WordPart::DQuote(parts) = part else {
+            continue;
+        };
+        for (inner, part) in parts.iter().enumerate() {
+            let WordPart::Param(p) = part else { continue };
+            let Some(Subscript::Expr(index)) = &p.index else {
+                continue;
+            };
+            let [WordPart::DQuote(text)] = index.as_slice() else {
+                continue;
+            };
+            if !text
+                .iter()
+                .any(|p| matches!(p, WordPart::Quoted(s) if s.contains(&b'{')))
+            {
+                continue;
+            }
+            let unquoted = text
+                .iter()
+                .map(|p| match p {
+                    WordPart::Quoted(s) => WordPart::Lit(s.clone()),
+                    _ => p.clone(),
+                })
+                .collect();
+            let mut words = Vec::new();
+            for index in expand(&unquoted) {
+                let mut param = p.clone();
+                param.index = Some(Subscript::Expr(vec![WordPart::DQuote(index)]));
+                let mut parts = parts.clone();
+                parts[inner] = WordPart::Param(param);
+                let mut word = w.clone();
+                word[outer] = WordPart::DQuote(parts);
+                words.push(word);
+            }
+            return Some(words);
+        }
+    }
+    None
 }
 
 /// A `~` that brace expansion put at the start of a word is a tilde

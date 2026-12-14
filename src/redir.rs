@@ -167,9 +167,7 @@ impl Shell {
                 target = RedirTarget::Word(vec![WordPart::Quoted(expanded)]);
             } else {
                 let value = match &element {
-                    Some((base, sub)) if self.is_assoc(base) => {
-                        self.vars.get_key(base, sub).map(<[u8]>::to_vec)
-                    }
+                    Some((base, sub)) if self.is_assoc(base) => self.var_key(base, sub),
                     Some((base, sub)) => {
                         let index = self
                             .arith(sub)

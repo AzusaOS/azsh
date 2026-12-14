@@ -776,3 +776,74 @@ fn posix_errors_on_direct_special_builtins() {
         assert_eq!(err.lines().count(), 2, "{cmd}: {err}");
     }
 }
+
+#[test]
+fn deferred_array_declarations_and_parenthesized_integer_values() {
+    let script = r#"x=(foo bar 'a b')
+declare -a y='("${x[@]}" "$(echo four)")'
+declare -p y
+declare -i n
+n=(4*3)/2
+echo "$n"
+echo "${unset-'"'hey}" "${unset-'"hey'}"
+"#;
+    assert_eq!(
+        run(script),
+        (
+            "declare -a y=([0]=\"foo\" [1]=\"bar\" [2]=\"a b\" [3]=\"four\")\n6\n''hey 'hey'\n"
+                .into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn nested_double_quotes_in_an_array_subscript_allow_brace_expansion() {
+    let script = r#"a=(zero one two three)
+printf '<%s>\n' "pre${a["{1..3}"]}post"
+printf '<%s>\n' "${a["{2,0}"]}"
+declare -A d=([x]=left [y]=right)
+echo "${d["{x,y}"]}"
+"#;
+    assert_eq!(
+        run(script),
+        (
+            "<preonepost>\n<pretwopost>\n<prethreepost>\n<two>\n<zero>\nleft right\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn arithmetic_accepts_brackets_and_apostrophes_in_associative_keys() {
+    let script = r#"declare -A d
+for k in '[' ']' "80's"; do
+    (( d[$k]++ ))
+    echo "${d[$k]}"
+done
+d=()
+echo ${d[@]:=foo}
+declare -p d
+"#;
+    assert_eq!(
+        run(script),
+        (
+            "1\n1\n1\nfoo\ndeclare -A d=([\"@\"]=\"foo\" )\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn indexed_subscripts_differ_from_associative_keys() {
+    let script = r#"a=(x)
+echo ${#a[-2]}; echo skipped
+echo next
+echo ${a['1']}; echo skipped"#;
+    let (out, err) = run(script);
+    assert_eq!(out, "next\n");
+    assert_eq!(
+        err,
+        "sh: line 2: [-2]: bad array subscript\nsh: line 4: '1': arithmetic syntax error: operand expected (error token is \"'1'\")\n"
+    );
+}

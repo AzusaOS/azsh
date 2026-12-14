@@ -1669,6 +1669,37 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'(') {
             self.pos += 1;
             let items = self.parse_array_items()?;
+            if self
+                .peek()
+                .is_some_and(|c| !is_meta(c) && !c.is_ascii_whitespace())
+            {
+                // A suffix attached to the closing parenthesis makes
+                // this a scalar word, e.g. an integer's `n=(2+4)/3`.
+                let mut value = vec![WordPart::Lit(vec![b'('])];
+                for (i, item) in items.into_iter().enumerate() {
+                    if i != 0 {
+                        value.push(WordPart::Lit(vec![b' ']));
+                    }
+                    if let Some(key) = item.key {
+                        value.push(WordPart::Lit(vec![b'[']));
+                        value.extend(key);
+                        value.push(WordPart::Lit(if item.append {
+                            b"]+=".to_vec()
+                        } else {
+                            b"]=".to_vec()
+                        }));
+                    }
+                    value.extend(item.value);
+                }
+                value.push(WordPart::Lit(vec![b')']));
+                value.extend(self.parse_word(Mode::Normal)?);
+                return Ok(Some(Assign {
+                    name,
+                    index,
+                    append,
+                    value: AssignValue::Scalar(value),
+                }));
+            }
             return Ok(Some(Assign {
                 name,
                 index,
@@ -2119,6 +2150,10 @@ impl<'a> Parser<'a> {
                     parts.push(WordPart::Quoted(rest[..end].to_vec()));
                     self.pos += end + 1;
                 }
+                // A double quote between literal apostrophes in the word
+                // of "${v-default}" is removed without ending the outer
+                // quotes or opening a nested quoted string.
+                b'"' if single_in_default => self.pos += 1,
                 b'"' if matches!(
                     mode,
                     Mode::Normal
@@ -2928,6 +2963,15 @@ pub(crate) fn parse_subscript(sub: &[u8]) -> Option<Word> {
     let mut p = Parser::new(&text);
     let w = p.parse_word(Mode::Index).ok()?;
     (p.pos == sub.len()).then_some(w)
+}
+
+/// The parenthesized string given to a declaration builtin. Consume one
+/// complete list only, including its closing parenthesis.
+pub(crate) fn parse_array_literal(text: &[u8]) -> Option<Vec<ArrayItem>> {
+    let mut parser = Parser::new(text);
+    parser.eat(b"(").then_some(())?;
+    let items = parser.parse_array_items().ok()?;
+    (parser.pos == text.len()).then_some(items)
 }
 
 /// Parses an indexed array subscript with the expansion rules of

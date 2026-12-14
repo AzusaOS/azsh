@@ -54,7 +54,7 @@ struct Attrs {
 impl Attrs {
     /// Whether `v` has every attribute asked for (`declare -p -x`).
     fn filter(&self, sh: &Shell, name: &[u8], v: &Var) -> bool {
-        (!self.indexed || v.is_indexed() || (v.dynamic && sh.is_array(name)))
+        (!self.indexed || v.is_indexed() || (v.dynamic && !v.is_assoc() && sh.is_array(name)))
             && (!self.assoc || v.is_assoc())
             && (self.integer != Some(true) || v.integer)
             && (self.lower != Some(true) || v.lower)
@@ -202,7 +202,9 @@ fn listed_as(sh: &Shell, name: &[u8], v: &Var) -> Listed {
         return Listed::Value;
     }
     match name {
-        b"SHELLOPTS" | b"BASHOPTS" | b"PIPESTATUS" => Listed::Value,
+        b"SHELLOPTS" | b"BASHOPTS" | b"PIPESTATUS" | b"BASH_CMDS" | b"BASH_ALIASES" => {
+            Listed::Value
+        }
         // Real arrays in bash, empty in `-c`.
         b"BASH_SOURCE" | b"BASH_LINENO" if sh.with_value(name, |v| v.is_some()) => Listed::Value,
         b"DIRSTACK" | b"GROUPS" | b"BASH_SOURCE" | b"BASH_LINENO" => Listed::EmptyArray,
@@ -952,6 +954,17 @@ fn declare_one(
     // x=1+1` stores 2. `export -a name` and `readonly -a name` (no value)
     // do not make arrays.
     let explicit_array = attrs.indexed || attrs.assoc;
+    let array_word = compound.iter().any(|c| c == arg);
+    if !explicit_array
+        && sub.is_some()
+        && !sh.is_array(&target)
+        && value.is_some_and(|val| val.starts_with(b"(") && val.ends_with(b")"))
+    {
+        sh.error(format!(
+            "warning: {}: quoted compound array assignment deprecated",
+            lossy(arg)
+        ));
+    }
     let mut attrs = *attrs;
     if sub.is_some() && !attrs.assoc && !sh.is_assoc(&target) {
         attrs.indexed = true;
@@ -961,6 +974,33 @@ fn declare_one(
         attrs.assoc = false;
     }
     let attrs = &attrs;
+    if let Some(var) = sh.vars.var(&target) {
+        let conversion = if attrs.assoc && var.is_indexed() {
+            Some("indexed to associative")
+        } else if attrs.indexed && var.is_assoc() {
+            Some("associative to indexed")
+        } else {
+            None
+        };
+        if let Some(kind) = conversion {
+            let error = format!("{}: cannot convert {kind} array", lossy(&target));
+            if array_word {
+                let caller = sh
+                    .specials
+                    .frames
+                    .last()
+                    .filter(|f| !f.sourced)
+                    .map(|f| format!("{}: ", lossy(&f.func)))
+                    .unwrap_or_default();
+                sh.error(format!("{caller}{error}"));
+                if !in_func {
+                    return Err(sh.discard(false));
+                }
+            }
+            sh.error(format!("{bname}: {error}"));
+            return Err(Flow::Error(1));
+        }
+    }
     {
         let v = sh.vars.entry(&target);
         if attrs.assoc || attrs.indexed {
@@ -970,26 +1010,12 @@ fn declare_one(
             v.empty_decl = true;
         }
         if attrs.assoc && !v.is_assoc() {
-            if v.is_indexed() {
-                sh.error(format!(
-                    "{bname}: {}: cannot convert indexed to associative array",
-                    lossy(&target)
-                ));
-                return Err(Flow::Error(1));
-            }
             let mut a = Assoc::default();
             if let Some(Value::Str(s)) = v.value.take() {
                 a.insert(b"0".to_vec(), s);
             }
             v.value = Some(Value::Assoc(a));
         } else if attrs.indexed && !v.is_indexed() {
-            if v.is_assoc() {
-                sh.error(format!(
-                    "{bname}: {}: cannot convert associative to indexed array",
-                    lossy(&target)
-                ));
-                return Err(Flow::Error(1));
-            }
             let mut m = std::collections::BTreeMap::new();
             if let Some(Value::Str(s)) = v.value.take() {
                 m.insert(0, s);
@@ -1039,10 +1065,19 @@ fn declare_one(
             && (explicit_array
                 || (sub.is_none()
                     && ((matches!(mode, Mode::Declare | Mode::Local) && sh.is_array(name))
-                        || compound.iter().any(|c| c == arg))));
+                        || array_word)));
         sh.assigning_builtin(bname, |sh| {
             if is_compound {
-                sh.assign_array(name, parse_compound(val), append)
+                // A compound word was expanded while building argv. A
+                // quoted list still needs word expansion, including
+                // splitting, substitutions and array splicing.
+                let items =
+                    if !array_word && let Some(items) = crate::parser::parse_array_literal(val) {
+                        sh.expand_array_items(&items, sh.is_assoc(name))?
+                    } else {
+                        parse_compound(val)
+                    };
+                sh.assign_array(name, items, append)
             } else if let Some(sub) = sub {
                 if sub.is_empty() {
                     sh.error(format!("{}[]: bad array subscript", lossy(name)));

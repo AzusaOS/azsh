@@ -54,6 +54,17 @@ pub fn single_quote(v: &[u8]) -> Vec<u8> {
 
 // ---- alias ----------------------------------------------------------------
 
+pub(crate) fn set_alias(sh: &mut Shell, name: &[u8], value: &[u8]) {
+    if sh
+        .misc
+        .aliases
+        .insert(name.to_vec(), value.to_vec())
+        .is_none()
+    {
+        sh.specials.alias_order.push(name.to_vec());
+    }
+}
+
 fn alias_line(name: &[u8], value: &[u8]) -> Vec<u8> {
     let mut l = b"alias ".to_vec();
     l.extend_from_slice(name);
@@ -126,7 +137,7 @@ pub fn alias(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     status = 1;
                     continue;
                 }
-                sh.misc.aliases.insert(name.to_vec(), value.to_vec());
+                set_alias(sh, name, value);
             }
             _ => match sh.misc.aliases.get(arg.as_slice()) {
                 Some(v) => buf.extend_from_slice(&alias_line(arg, v)),
@@ -148,6 +159,7 @@ pub fn unalias(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         match o.as_slice() {
             b"-a" => {
                 sh.misc.aliases.clear();
+                sh.specials.alias_order.clear();
                 return Ok(0);
             }
             b"--" => args = &args[1..],
@@ -168,6 +180,8 @@ pub fn unalias(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         if sh.misc.aliases.remove(name.as_slice()).is_none() {
             sh.error(format!("unalias: {}: not found", lossy(name)));
             status = 1;
+        } else {
+            sh.specials.alias_order.retain(|key| key != name);
         }
     }
     Ok(status)

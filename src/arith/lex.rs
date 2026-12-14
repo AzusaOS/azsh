@@ -36,7 +36,12 @@ impl Cursor {
         matches!(self.text[self.pos..], [b'=', ..]) && self.text.get(self.pos + 1) != Some(&b'=')
     }
 
-    pub fn next(&mut self, operand: bool, after_name: bool) -> Result<Token, Error> {
+    pub fn next(
+        &mut self,
+        operand: bool,
+        after_name: bool,
+        env: &dyn super::Env,
+    ) -> Result<Token, Error> {
         let s = &self.text;
         let Some(&first) = s.get(self.pos) else {
             return Ok(Token::End);
@@ -61,7 +66,9 @@ impl Cursor {
             }
             let name_end = end;
             if s.get(end) == Some(&b'[') {
-                end = subscript_end(s, end).ok_or_else(|| self.error("bad array subscript"))?;
+                let key = env.associative(&s[self.at..end]);
+                end =
+                    subscript_end(s, end, key).ok_or_else(|| self.error("bad array subscript"))?;
             }
             Token::Name { name_end, end }
         } else {
@@ -108,7 +115,12 @@ pub(super) fn skip_blanks(s: &[u8], mut pos: usize) -> usize {
 }
 
 // Preserve the contents for the shell, including any nested subscripts.
-fn subscript_end(s: &[u8], open: usize) -> Option<usize> {
+fn subscript_end(s: &[u8], open: usize, key: bool) -> Option<usize> {
+    // A one-character associative key can itself be a bracket. After
+    // expansion both `a[[]` and `a[]]` are complete references.
+    if key && matches!(&s[open + 1..], [b'[' | b']', b']', ..]) {
+        return Some(open + 3);
+    }
     let mut depth = 1;
     let mut quote = None;
     let mut i = open + 1;
@@ -120,6 +132,7 @@ fn subscript_end(s: &[u8], open: usize) -> Option<usize> {
             quote = None;
         } else if quote.is_none() {
             match c {
+                b'\'' if key && i != open + 2 => {}
                 b'\'' | b'"' | b'`' => quote = Some(c),
                 b'[' => depth += 1,
                 b']' => {
