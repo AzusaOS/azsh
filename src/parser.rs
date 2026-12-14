@@ -117,6 +117,7 @@ enum Mode {
 }
 
 struct PendingHereDoc {
+    line: usize,
     delim: Vec<u8>,
     strip_tabs: bool,
     quoted: bool,
@@ -132,6 +133,11 @@ pub struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
     pending: Vec<PendingHereDoc>,
+    /// At a true EOF, an unterminated here-document still supplies input.
+    final_input: bool,
+    /// A closing parenthesis may follow a here-document delimiter.
+    in_substitution: bool,
+    warnings: Vec<(usize, String)>,
     /// Parse extended glob groups as part of ordinary words.
     extglob: bool,
     /// POSIX quoting rules inside double-quoted parameter expansions.
@@ -188,6 +194,9 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             pending: Vec::new(),
+            final_input: false,
+            in_substitution: false,
+            warnings: Vec::new(),
             extglob: false,
             posix: false,
             substitution_error: false,
@@ -440,16 +449,32 @@ impl<'a> Parser<'a> {
 
     fn read_heredoc(&mut self, hd: PendingHereDoc) -> R<()> {
         let mut body = Vec::new();
+        let mut end_line = hd.line;
+        let warn = |line| {
+            (
+                line,
+                format!(
+                    "warning: here-document at line {} delimited by end-of-file (wanted `{}')",
+                    hd.line,
+                    String::from_utf8_lossy(&hd.delim)
+                ),
+            )
+        };
         // After a line ending in `\` (unquoted delimiter), the next line
         // continues it: it is neither tab-stripped nor the delimiter.
         let mut continued = false;
         loop {
             if self.at_eof() {
+                if self.final_input {
+                    self.warnings.push(warn(end_line));
+                    break;
+                }
                 return self.eof_err(&format!(
                     "here-document delimiter `{}'",
                     String::from_utf8_lossy(&hd.delim)
                 ));
             }
+            end_line = self.line();
             let rest = &self.src[self.pos..];
             let (line, next) = match rest.iter().position(|&b| b == b'\n') {
                 Some(i) => (&rest[..i], self.pos + i + 1),
@@ -460,6 +485,18 @@ impl<'a> Parser<'a> {
                 while let Some(b'\t') = l.first() {
                     l = &l[1..];
                 }
+            }
+            // Bash accepts `EOF)` (and blanks before the closing
+            // parenthesis) inside a substitution, with an EOF warning.
+            if self.in_substitution
+                && !continued
+                && let Some(suffix) = l.strip_prefix(hd.delim.as_slice())
+                && let Some(n) = suffix.iter().position(|&b| !matches!(b, b' ' | b'\t'))
+                && suffix[n] == b')'
+            {
+                self.pos += line.len() - suffix.len() + n;
+                self.warnings.push(warn(end_line));
+                break;
             }
             self.pos = next;
             if !continued && l == hd.delim.as_slice() {
@@ -484,7 +521,7 @@ impl<'a> Parser<'a> {
             p.heredoc = true;
             match p.parse_word(Mode::HereDoc) {
                 Ok(w) => w,
-                Err(e) => vec![WordPart::Unparsed(body.clone(), e.msg, self.line())],
+                Err(e) => vec![WordPart::Unparsed(body.clone(), e.msg, hd.line + e.line)],
             }
         };
         *hd.body.borrow_mut() = HereDocBody { word, text };
@@ -573,7 +610,12 @@ impl<'a> Parser<'a> {
             }
         }
         if !self.pending.is_empty() {
-            return self.eof_err("here-document body");
+            if !self.final_input {
+                return self.eof_err("here-document body");
+            }
+            for hd in std::mem::take(&mut self.pending) {
+                self.read_heredoc(hd)?;
+            }
         }
         Ok(Some(items))
     }
@@ -1821,6 +1863,7 @@ impl<'a> Parser<'a> {
             }
             let body = Rc::new(RefCell::new(HereDocBody::default()));
             self.pending.push(PendingHereDoc {
+                line: self.line(),
                 delim,
                 strip_tabs: tok == b"<<-",
                 quoted,
@@ -2198,7 +2241,9 @@ impl<'a> Parser<'a> {
     fn subst_list(&mut self) -> R<Program> {
         let unescape = std::mem::take(&mut self.dq_unescape);
         let heredoc = std::mem::take(&mut self.heredoc);
+        let in_substitution = std::mem::replace(&mut self.in_substitution, true);
         let r = self.subst_list_inner();
+        self.in_substitution = in_substitution;
         (self.dq_unescape, self.heredoc) = (unescape, heredoc);
         r.map_err(|mut e| {
             if e.incomplete && e.msg == "syntax error: unexpected end of file" {
@@ -2898,6 +2943,8 @@ pub(crate) fn colon_tildes(word: Word) -> Word {
 /// call, so that aliases defined by one command apply from the next one.
 pub struct Reader {
     buf: Vec<u8>,
+    final_input: bool,
+    warnings: Vec<(usize, String)>,
     /// Saved only when aliases change the input named in diagnostics.
     original: Option<Vec<u8>>,
     posix: bool,
@@ -2921,6 +2968,8 @@ impl Reader {
     pub fn new(src: &[u8]) -> Self {
         Reader {
             buf: src.to_vec(),
+            final_input: true,
+            warnings: Vec::new(),
             original: None,
             posix: false,
             pos: 0,
@@ -2956,6 +3005,17 @@ impl Reader {
     /// Sets the quoting rules to use for the next complete command.
     pub fn set_posix(&mut self, posix: bool) {
         self.posix = posix;
+    }
+
+    /// A reader fed a line at a time must wait for the actual EOF before
+    /// accepting a here-document with a missing delimiter.
+    pub fn set_input_complete(&mut self, complete: bool) {
+        self.final_input = complete;
+    }
+
+    /// Non-fatal diagnostics from the last command, with their source lines.
+    pub fn warnings(&self) -> &[(usize, String)] {
+        &self.warnings
     }
 
     /// Whether the last syntax error occurred inside a substitution.
@@ -2999,6 +3059,7 @@ impl Reader {
     ) -> R<Option<Program>> {
         loop {
             let mut p = Parser::new(&self.buf).with_extglob(extglob);
+            p.final_input = self.final_input;
             p.posix = self.posix;
             p.line_cache.set(self.line_at);
             p.pos = self.pos;
@@ -3018,6 +3079,7 @@ impl Reader {
             });
             let Some(sp) = p.splice.take() else {
                 self.splices = 0;
+                self.warnings = std::mem::take(&mut p.warnings);
                 if r.is_ok() {
                     self.last = self.pos;
                     self.pos = p.pos;

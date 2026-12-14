@@ -424,3 +424,28 @@ echo "${v+'$(echo yes)'}""#);
     assert_eq!(err.lines().count(), 1);
     assert!(err.contains("command substitution:"), "{err}");
 }
+
+#[test]
+fn missing_here_document_delimiters_warn_and_preserve_input() {
+    let (out, err, status) = run("cat <<END\npayload\n");
+    assert_eq!((out.as_str(), status), ("payload\n", 0));
+    assert!(
+        err.contains("line 2: warning: here-document at line 1 delimited by end-of-file"),
+        "{err}"
+    );
+
+    let (out, err, status) = run("x=$(cat <<EOF\ncontent\nEOF )tail\necho \"$x\"");
+    assert_eq!((out.as_str(), status), ("contenttail\n", 0));
+    assert!(
+        err.contains("line 3: warning: here-document at line 1"),
+        "{err}"
+    );
+
+    let mut reader = Reader::new(b"cat <<END\npayload\n");
+    reader.set_input_complete(false);
+    assert!(reader.next_command(None).unwrap_err().incomplete);
+    assert!(reader.warnings().is_empty());
+    reader.set_input_complete(true);
+    assert!(reader.next_command(None).unwrap().is_some());
+    assert_eq!(reader.warnings().len(), 1);
+}

@@ -490,7 +490,9 @@ impl Shell {
         let mut parser = Reader::new(src).starting_at_line(first_line);
         loop {
             parser.set_posix(self.opts.posix);
-            match parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob) {
+            let command = parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob);
+            self.parser_warnings(&parser);
+            match command {
                 Ok(Some(prog)) => {
                     if self.opts.verbose {
                         verbose_echo(parser.last_text());
@@ -573,6 +575,15 @@ impl Shell {
         self.shopt.expand_aliases.then_some(&self.misc.aliases)
     }
 
+    fn parser_warnings(&mut self, reader: &Reader) {
+        let saved = self.specials.lineno;
+        for (line, warning) in reader.warnings() {
+            self.specials.lineno = *line;
+            self.error(warning);
+        }
+        self.specials.lineno = saved;
+    }
+
     /// Writes a syntax error as bash does: `name: line N: msg`, or
     /// `name: input: line N: msg` when the text read is not the script
     /// itself (`-c`, `eval`); just `name: msg` at the prompt.
@@ -653,11 +664,17 @@ impl Shell {
                 break;
             }
             let mut parser = Reader::new(&buf).starting_at_line(first_line);
+            parser.set_input_complete(eof);
             let mut need_more = false;
             let consumed = loop {
                 let start = parser.offset();
                 parser.set_posix(self.opts.posix);
-                match parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob) {
+                let command =
+                    parser.next_command_with_extglob(self.alias_table(), self.shopt.extglob);
+                if eof || !command.as_ref().is_err_and(|e| e.incomplete) {
+                    self.parser_warnings(&parser);
+                }
+                match command {
                     Ok(Some(prog)) => {
                         if self.opts.verbose {
                             verbose_echo(parser.last_text());
@@ -2300,7 +2317,7 @@ impl Shell {
                     }
                     c => {
                         self.error(format!("exec: -{}: invalid option", c as char));
-                        self.error("exec: usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]");
+                        let _ = sys::write_all(2, b"exec: usage: exec [-cl] [-a name] [command [argument ...]] [redirection ...]\n");
                         return Ok(2);
                     }
                 }
