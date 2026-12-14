@@ -1511,7 +1511,22 @@ impl Shell {
             }
             match &it.key {
                 Some(k) => {
-                    let key = self.expand_string(k)?;
+                    let mut key = self.expand_string(k)?;
+                    if !associative && key.contains(&1) {
+                        // An indexed key loses escapes on control bytes
+                        // before the arithmetic expression is dequoted.
+                        let mut bytes = key.into_iter().peekable();
+                        key = std::iter::from_fn(|| {
+                            let b = bytes.next()?;
+                            if b == 1 && matches!(bytes.peek(), Some(1 | 127)) {
+                                bytes.next()
+                            } else {
+                                Some(b)
+                            }
+                        })
+                        .collect();
+                        crate::expand::dequote_controls(&mut key, false);
+                    }
                     let v = self.expand_assignment(&it.value)?;
                     out.push((Some(key), v, it.append));
                 }

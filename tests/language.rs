@@ -449,3 +449,17 @@ fn missing_here_document_delimiters_warn_and_preserve_input() {
     assert!(reader.next_command(None).unwrap().is_some());
     assert_eq!(reader.warnings().len(), 1);
 }
+
+#[test]
+fn control_bytes_in_unquoted_array_and_positional_slices() {
+    let (out, err, code) = run(r#"set -- $'x\001y\177z'
+v=${*:1}
+q="${*:1}"
+a=("$@")
+w=${a[*]:0}
+printf '%s\n' "$v" "$q" "$w"
+a=( [$'x\001y\177z']=v )"#);
+    assert_eq!(out, "xyz\nx\x01y\x7fz\nxyz\n");
+    assert_ne!(code, 0);
+    assert!(err.contains("xy\x7fz: arithmetic syntax error"), "{err}");
+}

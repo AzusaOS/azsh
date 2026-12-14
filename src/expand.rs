@@ -160,6 +160,25 @@ enum Ctx {
     String,
 }
 
+/// In unquoted star slices Bash treats SOH as escaping one byte and
+/// an unescaped DEL as an empty field. A final SOH is literal.
+pub(crate) fn dequote_controls(value: &mut Vec<u8>, remove_del: bool) {
+    let mut read = 0;
+    let mut write = 0;
+    while read < value.len() {
+        if value[read] == 1 && read + 1 < value.len() {
+            read += 1;
+        } else if value[read] == 127 && remove_del {
+            read += 1;
+            continue;
+        }
+        value[write] = value[read];
+        write += 1;
+        read += 1;
+    }
+    value.truncate(write);
+}
+
 impl Shell {
     /// Expands command words into fields.
     pub fn expand_words(&mut self, words: &[Word]) -> Result<Vec<Vec<u8>>, Flow> {
@@ -723,7 +742,15 @@ impl Shell {
         }
         let t = self.param_target(p)?;
         if let ParamOp::Substring(off, len) = &p.op {
-            let v = self.substring(&t, off, len.as_ref())?;
+            let mut v = self.substring(&t, off, len.as_ref())?;
+            if !in_dq
+                && ctx == Ctx::String
+                && let PVal::List(items, true) = &mut v
+            {
+                for item in items {
+                    dequote_controls(item, true);
+                }
+            }
             self.emit_pval(f, v, ctx, in_dq);
             return Ok(());
         }
