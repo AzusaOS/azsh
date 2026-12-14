@@ -2064,6 +2064,16 @@ impl<'a> Parser<'a> {
                 }
                 b'$' => {
                     flush(&mut parts, &mut lit, text_quoted);
+                    if single_in_default
+                        && self.starts_with(b"$(")
+                        && let Some(bad) = self.unclosed_operand_substitution()
+                    {
+                        // An unused default or alternate word is never
+                        // expanded, so its error must wait until execution.
+                        parts.push(bad);
+                        single_in_default = false;
+                        continue;
+                    }
                     self.pos += 1;
                     match self.parse_dollar(mode)? {
                         Some(p) => parts.push(p),
@@ -2150,6 +2160,25 @@ impl<'a> Parser<'a> {
         })?;
         let raw = self.src[start..self.pos - 1].to_vec();
         Ok(WordPart::Backquote(prog, raw))
+    }
+
+    /// A single-quoted span protects its `$(` while finding the end of
+    /// `"${v-word}"`. The quotes become literal in the selected operand.
+    /// Diagnose an unclosed substitution within that operand, without
+    /// letting its parser read into subsequent input lines.
+    fn unclosed_operand_substitution(&mut self) -> Option<WordPart> {
+        let rest = &self.src[self.pos..];
+        let quote = rest.iter().position(|&b| b == b'\'')?;
+        let end = quote + rest[quote..].iter().position(|&b| b == b'}')?;
+        if rest[..end].contains(&b')') {
+            return None;
+        }
+        let operand = &rest[..end];
+        let mut parser = self.nested(operand).starting_at_line(self.line() + 1);
+        parser.pos = 1;
+        let error = parser.parse_dollar(Mode::Brace).err()?;
+        self.pos += end;
+        Some(WordPart::Unparsed(operand.to_vec(), error.msg, error.line))
     }
 
     /// `$(...)` from its `(`.
@@ -2369,9 +2398,11 @@ impl<'a> Parser<'a> {
             (Some(b'#' | b'!'), Some(b'}')) => {}
             (Some(b'#'), Some(b':' | b'-' | b'=' | b'+' | b'?' | b'%' | b'/'))
                 if self.peek_at(2) != Some(b'}') => {}
-            // `${!-word}`: `$!` with a default (`${!-}` is `${!x}` of `$-`).
-            (Some(b'!'), Some(b':' | b'-' | b'=' | b'+' | b'?'))
-                if self.peek_at(2) != Some(b'}') => {}
+            // A parameter operator on `$!` takes precedence. Bash also
+            // recognizes indirection through `$?` and `$#` outside POSIX mode.
+            (Some(b'!'), Some(b':' | b'-' | b'=' | b'+' | b'%' | b'/')) => {}
+            (Some(b'!'), Some(b'?' | b'#')) if self.posix => {}
+            (Some(b'!'), Some(b'$' | b'!')) => return self.err("bad substitution"),
             (Some(b'#'), _) => {
                 length = true;
                 self.pos += 1;

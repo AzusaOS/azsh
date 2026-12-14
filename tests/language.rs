@@ -383,3 +383,44 @@ fn array_member_list_assignment_reports_a_runtime_error() {
         "{err}"
     );
 }
+
+#[test]
+fn parameter_operators_on_background_pid_in_posix_mode() {
+    let (out, err, code) = run("set -o posix\necho ${!?}");
+    assert_eq!((out.as_str(), code), ("", 127), "{err}");
+    assert!(err.contains("!: parameter not set"), "{err}");
+    let (out, err, code) = run("set -o posix\n: & [[ ${!?} == \"$!\" ]] && echo yes\nwait");
+    assert_eq!((out.as_str(), code), ("yes\n", 0), "{err}");
+    assert_eq!(run("echo ${!?}").0, "azsh\n");
+}
+
+#[test]
+fn invalid_coprocess_names_are_runtime_errors() {
+    let (out, err, code) = run("coproc @ { :; }; echo \"$? reached\"");
+    assert_eq!((out.as_str(), code), ("1 reached\n", 0), "{err}");
+    assert!(err.contains("not a valid identifier"), "{err}");
+}
+
+#[test]
+fn associative_declaration_operands_keep_spaces() {
+    let (out, err, code) = run(r#"k="a b"; v="c d"
+declare -A map=($k $v)
+echo "${#map[@]} <${map[$k]}>""#);
+    assert_eq!((out.as_str(), code), ("1 <c d>\n", 0), "{err}");
+}
+
+#[test]
+fn unselected_defaults_leave_unclosed_quoted_substitutions_unevaluated() {
+    let (out, err, code) = run(r#"v=present
+echo "${v-'$('}"
+echo "${v+'$('}"
+echo "recovered $?"
+echo "${v+'$(echo yes)'}""#);
+    assert_eq!(
+        (out.as_str(), code),
+        ("present\nrecovered 1\n'yes'\n", 0),
+        "{err}"
+    );
+    assert_eq!(err.lines().count(), 1);
+    assert!(err.contains("command substitution:"), "{err}");
+}
