@@ -756,6 +756,25 @@ impl Shell {
             _ => {}
         }
         let t = self.param_target(p)?;
+        if let Some(Sel::Text(key)) = &t.index
+            && key.is_empty()
+            && self.is_assoc(&t.name)
+        {
+            if matches!(p.op, ParamOp::Length) {
+                // An empty table has length zero without a key lookup.
+                if self.with_value(&t.name, |v| v.is_some_and(|v| !v.is_empty()))
+                    && let Some(Subscript::Expr(word)) = &p.index
+                {
+                    self.error(format!(
+                        "[{}]: bad array subscript",
+                        crate::print::word(word)
+                    ));
+                    return Err(self.discard(false));
+                }
+            } else {
+                self.error(format!("{}: bad array subscript", lossy(&t.name)));
+            }
+        }
         if let ParamOp::Substring(off, len) = &p.op {
             let mut v = self.substring(&t, off, len.as_ref())?;
             if !in_dq
@@ -1150,7 +1169,7 @@ impl Shell {
             b'A' => return Ok(self.transform_a(t, val)),
             b'K' | b'k' if name == b"@" || name == b"*" => map_pval(val, crate::params::quote_q),
             b'K' | b'k' => {
-                let PVal::List(..) = val else {
+                let PVal::List(_, star) = val else {
                     return Ok(Some(map_pval(val, crate::params::quote_q)));
                 };
                 let pairs: Vec<(Vec<u8>, Vec<u8>)> = self.with_value(name, |v| match v {
@@ -1163,7 +1182,7 @@ impl Shell {
                         items.push(k);
                         items.push(v);
                     }
-                    PVal::List(items, false)
+                    PVal::List(items, star)
                 } else {
                     let assoc = self.is_assoc(name);
                     let mut out = Vec::new();

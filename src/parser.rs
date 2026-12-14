@@ -1945,7 +1945,9 @@ impl<'a> Parser<'a> {
 
         // `~`, and the word of `${x-~/dir}` (`}` ends the user name).
         let in_brace = matches!(mode, Mode::Brace | Mode::BraceSlash);
-        if (matches!(mode, Mode::Normal | Mode::Cond) || in_brace) && self.peek() == Some(b'~') {
+        if (matches!(mode, Mode::Normal | Mode::Cond | Mode::Index) || in_brace)
+            && self.peek() == Some(b'~')
+        {
             let rest = &self.src[self.pos + 1..];
             let end = rest
                 .iter()
@@ -1954,6 +1956,7 @@ impl<'a> Parser<'a> {
                         || is_meta(b)
                         || matches!(b, b'"' | b'\'' | b'\\' | b'$' | b'`')
                         || (in_brace && b == b'}')
+                        || (mode == Mode::Index && b == b']')
                 })
                 .unwrap_or(rest.len());
             let user = &rest[..end];
@@ -1961,7 +1964,8 @@ impl<'a> Parser<'a> {
             if is_tilde_user(user)
                 && (matches!(next, None | Some(b'/'))
                     || (in_brace && next == Some(b'}'))
-                    || (!in_brace && next.is_some_and(is_meta)))
+                    || (mode == Mode::Index && next == Some(b']'))
+                    || (!in_brace && mode != Mode::Index && next.is_some_and(is_meta)))
             {
                 parts.push(WordPart::Tilde(user.to_vec()));
                 self.pos += 1 + end;
@@ -2833,6 +2837,14 @@ fn close_bracket(s: &[u8], open: usize) -> Option<usize> {
     let mut i = open + 1;
     while i < s.len() {
         match s[i] {
+            // A substitution can contain an unquoted `]` of its own.
+            // Use the word parser for those keys, including the keys
+            // in compound assignments.
+            b'`' | b'$' if s[i] == b'`' || matches!(s.get(i + 1), Some(b'(' | b'{')) => {
+                let mut p = Parser::new(&s[open + 1..]);
+                p.parse_word(Mode::Index).ok()?;
+                return Some(open + 1 + p.pos);
+            }
             b'[' => depth += 1,
             b']' if depth == 0 => return Some(i),
             b']' => depth -= 1,

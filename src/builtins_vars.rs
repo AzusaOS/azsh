@@ -742,6 +742,19 @@ fn declare_one(
         Some((n, s)) => (n, Some(s)),
         None => (lhs, None),
     };
+    // Declarations re-read the expanded operand as an assignment.
+    // With assoc_expand_once the first closing bracket ends the key.
+    if let Some(key) = sub
+        && (attrs.assoc || sh.is_assoc(name))
+        && if sh.shopt.assoc_expand_once {
+            key.contains(&b']')
+        } else {
+            crate::parser::parse_subscript(key).is_none()
+        }
+    {
+        sh.error(format!("{bname}: `{}': not a valid identifier", lossy(arg)));
+        return Err(Flow::Error(1));
+    }
     // export and readonly take no subscripts.
     if !is_name(name) || (sub.is_some() && matches!(mode, Mode::Export | Mode::Readonly)) {
         let shown = if sub.is_some() && value.is_some() {
@@ -850,7 +863,7 @@ fn declare_one(
             // attribute builtin runs. With -a/-A, its caller reports it.
             let prefix = match mode {
                 Mode::Export | Mode::Readonly if !(attrs.indexed || attrs.assoc) => String::new(),
-                Mode::Export | Mode::Readonly if compound.iter().any(|c| c == arg) => sh
+                _ if compound.iter().any(|c| c == arg) => sh
                     .specials
                     .frames
                     .iter()
