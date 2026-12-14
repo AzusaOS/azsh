@@ -204,11 +204,18 @@ impl Shell {
         };
         self.apply_one(&chosen, save && self.shopt.varredir_close, saved)?;
         let value = fd.to_string().into_bytes();
-        match element {
-            Some((base, sub)) => self.assign_element(base, &sub, value, false),
-            None => self.set_var(name, value),
-        }
-        .inspect_err(|_| {
+        let bind = |sh: &mut Shell| match element {
+            Some((base, sub)) => sh.assign_element(base, &sub, value, false),
+            None => sh.set_var(name, value),
+        };
+        let result = if let Some(command) = self.redirect_command.take() {
+            let result = self.assigning_builtin(&command, bind);
+            self.redirect_command = Some(command);
+            result
+        } else {
+            bind(self)
+        };
+        result.inspect_err(|_| {
             sys::close(fd);
             self.error(format!("{}: cannot assign fd to variable", lossy(name)));
         })

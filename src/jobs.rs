@@ -1026,8 +1026,22 @@ impl Shell {
         }
         let mut pid_var = c.name.clone();
         pid_var.extend_from_slice(b"_PID");
-        let _ = self.vars.unset(&c.name);
-        let _ = self.vars.unset(&pid_var);
+        // A reference to an array element could not accept the pipe
+        // array. Unset that binding without removing the user's element.
+        let removed = if crate::vars::split_subscript(self.vars.resolve(&c.name)).is_some() {
+            self.vars.unset_raw(&c.name)
+        } else {
+            self.vars.unset(&c.name)
+        };
+        if removed.is_err() {
+            self.error(format!(
+                "{}: cannot unset: readonly variable",
+                lossy(&c.name)
+            ));
+        }
+        // NAME_PID is the shell's transient binding. If it was a
+        // nameref, its target survives cleanup.
+        self.vars.remove_transient(&pid_var);
     }
 
     /// The logical current directory, as `cd` keeps it in `$PWD`.

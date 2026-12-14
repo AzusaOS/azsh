@@ -243,7 +243,7 @@ pub fn getopts(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     return Err(crate::shell::Flow::Exit(n));
                 }
             }
-            None if opt == b"?" => sh.vars.remove_optarg(),
+            None if opt == b"?" => sh.vars.remove_transient(b"OPTARG"),
             None => {
                 let target = sh.vars.resolve(b"OPTARG").to_vec();
                 let var = sh.vars.entry(&target);
@@ -261,7 +261,7 @@ pub fn getopts(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             ));
             return Ok(1);
         }
-        sh.set_var(&name, opt.to_vec())?;
+        sh.assigning_builtin("getopts", |sh| sh.set_var(&name, opt.to_vec()))?;
         Ok(0)
     };
     if sh.misc.getopts_char == 0 {
@@ -1118,19 +1118,35 @@ pub fn coproc(sh: &mut Shell, name: &[u8], body: &Command) -> Exec {
                 false,
             );
             sh.add_background(job);
-            let mut var = name.to_vec();
-            var.extend_from_slice(b"_PID");
-            sh.set_var(&var, pid.to_string())?;
-            sh.set_array_var(
-                name,
-                vec![rd.to_string().into_bytes(), wr.to_string().into_bytes()],
-            )?;
+            // A failed variable binding does not undo the fork. Register
+            // both descriptors for cleanup before trying either binding.
             sh.coprocs.push(crate::shell::Coproc {
                 name: name.to_vec(),
                 pid,
                 fds: [rd, wr],
             });
-            Ok(0)
+            if sh
+                .vars
+                .var(sh.vars.resolve(name))
+                .is_some_and(|v| v.readonly)
+            {
+                sh.error(format!("{}: readonly variable", lossy(name)));
+                return Ok(0);
+            }
+            let bound = sh
+                .set_array_var(
+                    name,
+                    vec![rd.to_string().into_bytes(), wr.to_string().into_bytes()],
+                )
+                .and_then(|()| {
+                    let mut var = name.to_vec();
+                    var.extend_from_slice(b"_PID");
+                    sh.set_var(&var, pid.to_string())
+                });
+            match bound {
+                Ok(()) | Err(crate::shell::Flow::Error(_)) => Ok(0),
+                Err(flow) => Err(flow),
+            }
         }
     }
 }

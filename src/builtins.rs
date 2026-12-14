@@ -2025,9 +2025,9 @@ fn command_options(a: &[Vec<u8>]) -> Result<CommandOptions<'_>, u8> {
     })
 }
 
-/// A chain of `command` prefixes still lets `exec` keep its redirects.
-/// A lookup (`-v` or `-V`) or a usage error never does.
-pub(crate) fn command_exec(mut a: &[Vec<u8>]) -> Option<(&[Vec<u8>], bool)> {
+/// The command and PATH selected after removing `command` prefixes.
+/// A lookup (`-v` or `-V`) or a usage error has no target.
+pub(crate) fn command_target(mut a: &[Vec<u8>]) -> Option<(&[Vec<u8>], bool)> {
     let mut standard = false;
     while a.first()?.as_slice() == b"command" {
         let opts = command_options(a).ok()?;
@@ -2037,7 +2037,7 @@ pub(crate) fn command_exec(mut a: &[Vec<u8>]) -> Option<(&[Vec<u8>], bool)> {
         standard |= opts.default_path;
         a = opts.args;
     }
-    (a[0] == b"exec").then_some((&a[1..], standard))
+    Some((a, standard))
 }
 
 fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {

@@ -188,6 +188,8 @@ pub struct Shell {
     posix_special: bool,
     /// The builtin abandoned this input line due to excess arguments.
     pub(crate) usage_error: bool,
+    /// Command responsible for any descriptor variable assignments.
+    pub(crate) redirect_command: Option<String>,
     /// `shopt` options.
     pub shopt: crate::shopt::ShoptOptions,
     /// The whole match and the groups of the last `[[ =~ ]]` (what
@@ -341,6 +343,7 @@ impl Shell {
             source_depth: 0,
             posix_special: false,
             usage_error: false,
+            redirect_command: None,
             shopt: crate::shopt::ShoptOptions::default(),
             rematch: Vec::new(),
             procsubs: Vec::new(),
@@ -1900,7 +1903,13 @@ impl Shell {
         let outer_special = std::mem::take(&mut self.posix_special);
         let outer_subscripts =
             std::mem::replace(&mut self.specials.expanded_subscripts, subscripts);
+        let redirect_command = cmd.redirects.iter().any(|r| r.var.is_some()).then(|| {
+            let target = builtins::command_target(&argv).map_or(&argv[0], |(args, _)| &args[0]);
+            lossy(target).into_owned()
+        });
+        let outer_command = std::mem::replace(&mut self.redirect_command, redirect_command);
         let r = self.run_argv(cmd, argv, last);
+        self.redirect_command = outer_command;
         self.specials.expanded_subscripts = outer_subscripts;
         self.posix_special = outer_special;
         if let Some(u) = underscore {
@@ -2050,11 +2059,12 @@ impl Shell {
         }
         if let Some(b) = builtins::regular_enabled(self, name) {
             if name == b"command"
-                && let Some((args, standard)) = builtins::command_exec(&argv)
+                && let Some((args, standard)) = builtins::command_target(&argv)
+                && args[0] == b"exec"
                 && !(standard && self.opts.restricted)
                 && builtins::special_enabled(self, b"exec").is_some()
             {
-                return self.run_exec(&cmd.redirects, &assigns, args, Some(standard));
+                return self.run_exec(&cmd.redirects, &assigns, &args[1..], Some(standard));
             }
             // A direct source or builtin eval also treats errors while
             // loading the input as fatal. A command prefix suppresses it.

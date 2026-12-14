@@ -563,3 +563,38 @@ echo "$a"
 echo "$(case x in x) echo $LINENO;; esac)""#);
     assert_eq!((out.as_str(), code), ("1\n3\n5\n5\n6\n8\n", 0), "{err}");
 }
+
+#[test]
+fn coprocess_bindings_clean_up_even_when_readonly() {
+    let (out, err, status) = run(r#"readonly worker=fixed worker_PID
+coproc worker { :; }; echo status:$?; wait
+echo "$worker"
+declare -p worker_PID || echo removed
+declare -n stream_PID=saved
+coproc stream { :; }; wait
+test -n "$saved" && echo retained
+declare -p stream_PID || echo removed"#);
+    assert_eq!(
+        (out.as_str(), status),
+        ("status:0\nfixed\nremoved\nretained\nremoved\n", 0),
+        "{err}"
+    );
+    assert!(err.contains("worker: readonly variable"), "{err}");
+    assert!(
+        err.contains("worker: cannot unset: readonly variable"),
+        "{err}"
+    );
+    assert!(!err.contains("worker_PID: readonly variable"), "{err}");
+}
+
+#[test]
+fn invalid_nameref_assignments_identify_the_responsible_command() {
+    let (_, err, _) = run(r#"declare -n ref
+command exec {ref}>/dev/null
+getopts x ref -h"#);
+    assert!(err.contains("exec: `10': not a valid identifier"), "{err}");
+    assert!(
+        err.contains("getopts: `?': not a valid identifier"),
+        "{err}"
+    );
+}

@@ -650,10 +650,10 @@ impl Vars {
         self.unset_raw(&n)
     }
 
-    /// End-of-options and non-silent errors discard the getopts result
-    /// binding itself, even when OPTARG is readonly or a nameref.
-    pub(crate) fn remove_optarg(&mut self) {
-        self.map.remove(b"OPTARG".as_slice());
+    /// Bash discards transient OPTARG and coprocess PID bindings
+    /// themselves, even if they are readonly or a nameref.
+    pub(crate) fn remove_transient(&mut self, name: &[u8]) {
+        self.map.remove(name);
     }
 
     /// Unsets `name` itself, even if it is a nameref (`unset -n`).
