@@ -461,3 +461,26 @@ fn script_history_skips_heredoc_bodies_and_nested_input() {
         "echo old\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn history_output_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("history-permissions");
+    std::fs::write(d.join("existing"), "previous\n").unwrap();
+    std::fs::set_permissions(d.join("existing"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (_, err, code) = c(
+        &d,
+        "umask 000; history -s echo hi; history -a appended; history -w written; history -w existing",
+    );
+    assert_eq!(code, 0, "{err}");
+    for name in ["appended", "written", "existing"] {
+        let path = d.join(name);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{name}"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "echo hi\n");
+    }
+}

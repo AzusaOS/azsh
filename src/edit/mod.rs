@@ -205,19 +205,43 @@ pub fn stamps(sh: &Shell) -> bool {
     sh.vars.get(b"HISTTIMEFORMAT").is_some()
 }
 
+/// New history files are private even under a permissive umask. A full
+/// rewrite also narrows an existing regular file's permissions, without
+/// changing permissions on devices such as /dev/null.
+fn write_history_bytes(file: &[u8], data: &[u8], append: bool) -> std::io::Result<()> {
+    use oscall::fs::{self, unix::MetadataExt};
+    let io_error = |e: sys::Error| std::io::Error::from_raw_os_error(e.raw_os_error());
+    let opts = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .append(append)
+        .truncate(!append)
+        .mode(0o600);
+    let handle = fs::open(file, &opts).map_err(io_error)?;
+    if !append {
+        let meta = fs::handle_metadata(&handle).map_err(io_error)?;
+        if meta.is_file() && meta.raw_mode() & 0o177 != 0 {
+            fs::set_handle_permissions(
+                &handle,
+                fs::Permissions::from_mode(meta.raw_mode() & 0o600),
+            )
+            .map_err(io_error)?;
+        }
+    }
+    let fd = sys::into_raw(handle);
+    sys::write_all(fd, data)
+        .and(sys::close_checked(fd))
+        .map_err(io_error)
+}
+
 /// Appends the lines entered since the last save to `file`, then cuts
 /// the file to `HISTFILESIZE` lines.
 pub fn append_history(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     let h = &sh.edit.history;
     let new = h.serialize(h.saved, stamps(sh));
     let added = h.entries.len().saturating_sub(h.saved);
     if !new.is_empty() {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(os(file))?;
-        f.write_all(&new)?;
+        write_history_bytes(file, &new, true)?;
     }
     sh.edit.history.saved = sh.edit.history.entries.len();
     sh.edit.history.file_lines += added;
@@ -227,7 +251,7 @@ pub fn append_history(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
 /// Writes the whole list to `file`, then cuts it to `HISTFILESIZE`.
 pub fn write_history(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
     let data = sh.edit.history.serialize(0, stamps(sh));
-    std::fs::write(os(file), data)?;
+    write_history_bytes(file, &data, false)?;
     sh.edit.history.saved = sh.edit.history.entries.len();
     sh.edit.history.stifled = false;
     sh.edit.history.file_lines = sh.edit.history.entries.len();
@@ -241,7 +265,7 @@ pub fn truncate_file(sh: &mut Shell, file: &[u8]) -> std::io::Result<()> {
         let data = std::fs::read(os(file))?;
         let kept = history::truncate_lines(&data, max);
         if kept.len() != data.len() {
-            std::fs::write(os(file), kept)?;
+            write_history_bytes(file, kept, false)?;
         }
         let h = &mut sh.edit.history;
         h.file_lines = h.file_lines.min(max);
