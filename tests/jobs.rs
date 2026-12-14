@@ -66,6 +66,50 @@ fn signal_traps_run_between_commands() {
 }
 
 #[test]
+fn trap_signal_binding_is_nested_and_restored() {
+    assert_eq!(
+        out(r#"trap 'echo inner:$BASH_TRAPSIG' USR2
+trap 'echo $(kill -l "$BASH_TRAPSIG"); kill -USR2 $$; echo outer:$BASH_TRAPSIG' USR1
+kill -USR1 $$
+echo ${BASH_TRAPSIG-unset}
+BASH_TRAPSIG=original
+trap 'echo error:$BASH_TRAPSIG' ERR
+false
+echo "$BASH_TRAPSIG"
+trap 'echo exit:$BASH_TRAPSIG' EXIT"#),
+        "USR1\ninner:12\nouter:10\nunset\nerror:66\noriginal\nexit:0\n"
+    );
+}
+
+#[test]
+fn functions_called_by_traps_return_their_own_status() {
+    assert_eq!(
+        out(r#"handler() { false; return; }
+invoke() { kill -USR1 $$; echo unreachable; }
+trap 'handler; echo handler:$?; return' USR1
+invoke
+echo invoke:$?
+trap 'handler || echo failed' EXIT"#),
+        "handler:1\ninvoke:0\nfailed\n"
+    );
+}
+
+#[test]
+fn function_trace_attribute_inherits_debug_and_return() {
+    assert_eq!(
+        out(r#"f() { echo body; }
+declare -ft f
+trap 'echo return:$BASH_TRAPSIG' RETURN
+trap 'echo debug:$BASH_TRAPSIG' DEBUG
+f
+trap - DEBUG"#),
+        "debug:65\ndebug:65\ndebug:65\nbody\ndebug:65\nreturn:67\ndebug:65\n"
+    );
+    let (_, err, _) = run("trap 'echo caught' ERR; set -x; false");
+    assert!(err.contains("+ false\n++ echo caught\n"), "{err}");
+}
+
+#[test]
 fn exit_trap() {
     assert_eq!(out("trap 'echo e $?' EXIT; f() { exit 4; }; f"), "e 4\n");
     assert_eq!(

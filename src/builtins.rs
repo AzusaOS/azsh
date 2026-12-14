@@ -222,12 +222,7 @@ fn return_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.error("return: can only `return' from a function or sourced script");
         return Ok(2);
     }
-    // In a `RETURN` trap, `$?` as it is (as bash; `exit` differs).
-    let status = if sh.traps.in_return {
-        sh.status
-    } else {
-        sh.default_exit_status()
-    };
+    let status = sh.default_return_status();
     let n = num_arg(sh, "return", after_options(a).first(), status as i64)?;
     Err(Flow::Return((n & 0xff) as i32))
 }

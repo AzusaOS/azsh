@@ -213,6 +213,8 @@ pub struct Traps {
     /// `$?` when the running trap started: what `exit` and `return`
     /// without a number use in it (but in a `DEBUG` trap).
     pub saved_status: Option<i32>,
+    /// Only a `return` from this frame can use the pre-trap status.
+    return_depth: (u32, u32),
     /// While the `EXIT` trap runs: the status the shell exits with,
     /// which an error ending the shell (`${x?}`) leaves as it is.
     pub exiting: Option<i32>,
@@ -251,6 +253,7 @@ impl Traps {
             in_err: false,
             in_return: false,
             saved_status: None,
+            return_depth: (0, 0),
             exiting: None,
             inherited: None,
             depth: 0,
@@ -452,10 +455,44 @@ impl Shell {
     /// shell (`exit`) or the function or sourced file (`return`) it runs
     /// in.
     pub fn run_trap(&mut self, cmd: &[u8], kind: TrapKind) -> Result<i32, Flow> {
+        // BASH_TRAPSIG is an ordinary, temporarily bound variable. This
+        // also makes it visible inside command substitutions in the trap.
+        let signal = match kind {
+            TrapKind::Signal => return self.run_trap_action(cmd, kind),
+            TrapKind::Exit => 0,
+            TrapKind::Debug => sig::NSIG + 1,
+            TrapKind::Err => sig::NSIG + 2,
+            TrapKind::Return => sig::NSIG + 3,
+        };
+        self.run_numbered_trap(cmd, kind, signal)
+    }
+
+    pub(crate) fn run_numbered_trap(
+        &mut self,
+        cmd: &[u8],
+        kind: TrapKind,
+        signal: i32,
+    ) -> Result<i32, Flow> {
+        let old_signal = self.vars.var(b"BASH_TRAPSIG").cloned();
+        if self.vars.set(b"BASH_TRAPSIG", signal.to_string()).is_err() {
+            self.error("BASH_TRAPSIG: readonly variable");
+        }
+        let result = self.run_trap_action(cmd, kind);
+        if let Some(var) = old_signal {
+            *self.vars.entry(b"BASH_TRAPSIG") = var;
+        } else {
+            let _ = self.vars.unset_raw(b"BASH_TRAPSIG");
+        }
+        result
+    }
+
+    fn run_trap_action(&mut self, cmd: &[u8], kind: TrapKind) -> Result<i32, Flow> {
         let saved = self.status;
         let line = self.specials.lineno;
         let old_saved = self.traps.saved_status;
         self.traps.saved_status = (kind != TrapKind::Debug).then_some(saved);
+        let old_depth = self.traps.return_depth;
+        self.traps.return_depth = (self.func_depth, self.source_depth);
         let flag = match kind {
             TrapKind::Debug => Some(&mut self.traps.in_debug),
             TrapKind::Err => Some(&mut self.traps.in_err),
@@ -464,6 +501,8 @@ impl Shell {
         };
         let old_flag = flag.map(|f| std::mem::replace(f, true));
         self.traps.running += 1;
+        let trace = usize::from(kind != TrapKind::Exit);
+        self.trace_level += trace;
         // `ERR`, `DEBUG` and `RETURN` traps see the line of the command;
         // the others start at line 1.
         let r = match kind {
@@ -472,6 +511,7 @@ impl Shell {
             }
             _ => self.run_source(cmd),
         };
+        self.trace_level -= trace;
         self.traps.running -= 1;
         if let Some(old) = old_flag {
             match kind {
@@ -481,6 +521,7 @@ impl Shell {
             }
         }
         self.traps.saved_status = old_saved;
+        self.traps.return_depth = old_depth;
         self.specials.lineno = line;
         let st = match r {
             Err(Flow::Exit(n)) => return Err(Flow::Exit(n)),
@@ -497,10 +538,21 @@ impl Shell {
         Ok(st)
     }
 
-    /// The status `exit` and `return` use without a number: `$?` before
+    /// The status `exit` uses without a number: `$?` before
     /// the running trap (but a `DEBUG` trap), or `$?`.
     pub fn default_exit_status(&self) -> i32 {
         self.traps.saved_status.unwrap_or(self.status)
+    }
+
+    /// A function called by a trap returns its own last command's
+    /// status. Only a bare `return` in the action unwinds the interrupted
+    /// frame with the saved status (POSIX interpretation 1602).
+    pub(crate) fn default_return_status(&self) -> i32 {
+        if self.traps.in_return || self.traps.return_depth != (self.func_depth, self.source_depth) {
+            self.status
+        } else {
+            self.default_exit_status()
+        }
     }
 
     /// Runs the traps of the signals received since the last call; ends
@@ -532,7 +584,7 @@ impl Shell {
                 }
                 let n = sys::CHILDREN_REAPED.swap(0, Ordering::Relaxed).max(1);
                 for _ in 0..n {
-                    if let Err(f) = self.run_trap(&cmd, TrapKind::Signal) {
+                    if let Err(f) = self.run_numbered_trap(&cmd, TrapKind::Signal, s) {
                         let later = bits & !(bit(s) | (bit(s) - 1));
                         PENDING.fetch_or(later, Ordering::SeqCst);
                         return Err(f);
@@ -544,7 +596,7 @@ impl Shell {
             // changes the flow.
             let later = bits & !(bit(s) | (bit(s) - 1));
             if let Some(cmd) = self.traps.command(s).map(<[u8]>::to_vec) {
-                if let Err(f) = self.run_trap(&cmd, TrapKind::Signal) {
+                if let Err(f) = self.run_numbered_trap(&cmd, TrapKind::Signal, s) {
                     PENDING.fetch_or(later, Ordering::SeqCst);
                     return Err(f);
                 }
@@ -653,7 +705,13 @@ impl Shell {
     /// [`Shell::restore_function_traps`].
     pub fn enter_function_traps(&mut self) -> [Option<Vec<u8>>; 3] {
         let mut saved = [None, None, None];
-        if !self.opts.functrace {
+        let traced = self
+            .specials
+            .frames
+            .last()
+            .and_then(|frame| self.specials.func_attrs.get(&frame.func))
+            .is_some_and(|attrs| attrs.trace);
+        if !self.opts.functrace && !traced {
             saved[0] = self.traps.debug.take();
             saved[1] = self.traps.ret.take();
         }
