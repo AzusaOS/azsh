@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/AzusaOS/azsh/compare/v0.2.0...v0.3.0) - 2026-12-14
+
+### Other
+
+- Match getopts cleanup, caller option errors and POSIX reserved word precedence
+- Revalidate relative command paths and honor earlier dot entries after cd
+- Document tracing, process substitution status and updated builtin behavior
+- Propagate invalid loop counts through enclosing loops and reject excess operands
+- Recheck cached executables only when checkhash or POSIX mode requests it
+- Defer errors in unused parameter operands and tighten POSIX quoting
+- Handle associative declaration words and reject unexportable function names
+- Match directory stack options, special builtin listings and invalid coprocess names
+- Validate function names at execution and respect POSIX special builtin priority
+- Refresh named hash entries, reject directories and compute symbolic umask X from initial permissions
+- Evaluate nameref element targets at use and align array and substitution parsing with Bash
+- Handle wide printf fields, nested time templates and shared locale selection
+- Support array element descriptor variables and parse oversized fd numbers as words
+- Respect the C locale for byte lengths, substrings and case operations
+- Invalidate closed coprocess ends before their descriptors can be reused
+- Assign read and printf destinations through indexed and associative array elements
+- Retain waitable process substitution statuses independently of pipe lifetimes
+- Implement printf %n byte counts for each format pass
+- Handle standalone negation, nested Bash 5.3 substitutions and quotes in parameter words
+- Handle explicit end of options for break, continue and return
+- Rebind nameref loop variables and honor declaration attributes and POSIXLY_CORRECT
+- Avoid redundant cast when validating trace descriptors
+- Protect saved descriptors from nested redirects and preserve explicit input in background groups
+- Reject readonly wait destinations before collecting a child
+- Honor BASH_XTRACEFD and restore nameref targets and POSIX mode across command scopes
+- Recover after invalid array assignment operators at the next input line
+- Respect unset PATH during command lookup, hashing and completion
+- Keep the Linux PATH unless the system apkg mount answers queries
+
 ### Changed
 
 - azsh uses the host `PATH` automatically when the system apkg mount is
