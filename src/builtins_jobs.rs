@@ -97,22 +97,7 @@ pub fn jobs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let ids: Vec<usize> = if i < a.len() {
         let mut v = Vec::new();
         for spec in &a[i..] {
-            // bash takes `jobs 1` for `jobs %1`, with a warning.
-            let found = if spec.first() == Some(&b'%') {
-                sh.find_job_strict("jobs", spec)
-            } else {
-                sh.error(format!(
-                    "jobs: warning: {}: job specification requires leading `%'",
-                    lossy(spec)
-                ));
-                let mut s = b"%".to_vec();
-                s.extend_from_slice(spec);
-                let id = sh.find_job_quiet(&s);
-                if id.is_none() {
-                    sh.error(format!("jobs: {}: no such job", lossy(spec)));
-                }
-                id
-            };
+            let found = job_spec(sh, "jobs", spec);
             match found {
                 Some(id) => v.push(id),
                 None => status = 1,
@@ -189,72 +174,108 @@ fn jobs_execute(sh: &mut Shell, words: &[Vec<u8>]) -> Exec {
     sh.run_command(&cmd)
 }
 
-fn current_or(sh: &mut Shell, who: &str, a: &[Vec<u8>]) -> Option<usize> {
-    match a.get(1) {
-        Some(spec) if spec != b"--" => sh.find_job(who, spec),
-        _ => match a.get(2) {
-            Some(spec) => sh.find_job(who, spec),
-            None => {
-                if sh.jobs.current == 0 {
-                    sh.error(format!("{who}: current: no such job"));
-                    None
-                } else {
-                    Some(sh.jobs.current)
-                }
-            }
-        },
+/// `jobs`, `fg` and `bg` accept a missing percent sign with a warning.
+/// Only `disown` also accepts a bare pid.
+fn job_spec(sh: &mut Shell, who: &str, spec: &[u8]) -> Option<usize> {
+    let strict = matches!(who, "jobs" | "disown");
+    if spec.starts_with(b"%") || (who == "disown" && spec.iter().all(u8::is_ascii_digit)) {
+        return if strict {
+            sh.find_job_strict(who, spec)
+        } else {
+            sh.find_job(who, spec)
+        };
     }
+    sh.error(format!(
+        "{who}: warning: {}: job specification requires leading `%'",
+        lossy(spec)
+    ));
+    let prefixed = [b"%".as_slice(), spec].concat();
+    let id = sh.find_job_quiet(&prefixed);
+    if id.is_none() {
+        let ambiguous = sh.find_job_ambiguous(&prefixed);
+        if ambiguous {
+            sh.find_job(who, &prefixed);
+        }
+        if !ambiguous || strict {
+            sh.error(format!("{who}: {}: no such job", lossy(spec)));
+        }
+    }
+    id
+}
+
+/// Resolve and validate before changing the job table or process group.
+fn controllable_job(sh: &mut Shell, who: &str, spec: Option<&[u8]>) -> Option<usize> {
+    let id = if let Some(spec) = spec {
+        job_spec(sh, who, spec)?
+    } else if sh.jobs.current != 0 {
+        sh.jobs.current
+    } else {
+        sh.error(format!("{who}: current: no such job"));
+        return None;
+    };
+    let job = sh.jobs.get(id)?;
+    if sh.jobs_inherited {
+        sh.error(format!("{who}: no current jobs"));
+    } else if job.pgid == 0 {
+        sh.error(format!("{who}: job {id} started without job control"));
+    } else if job.state() == JobState::Done {
+        sh.error(format!("{who}: job has terminated"));
+        if who == "fg" {
+            sh.jobs.remove(id);
+        }
+    } else {
+        return Some(id);
+    }
+    None
+}
+
+fn resume_jobs(sh: &mut Shell, a: &[Vec<u8>], foreground: bool) -> Exec {
+    let who = if foreground { "fg" } else { "bg" };
+    if !(sh.job_control() || sh.in_comsub && sh.opts.monitor) {
+        sh.error(format!("{who}: no job control"));
+        return Ok(1);
+    }
+    let i = match short_opts(a, b"") {
+        Ok((_, i)) => i,
+        Err(c) => {
+            sh.error(format!("{who}: -{}: invalid option", c as char));
+            usage(if foreground {
+                "fg: usage: fg [job_spec]"
+            } else {
+                "bg: usage: bg [job_spec ...]"
+            });
+            return Ok(2);
+        }
+    };
+    sh.update_jobs();
+    let specs = &a[i..];
+    if foreground || specs.is_empty() {
+        let Some(id) = controllable_job(sh, who, specs.first().map(Vec::as_slice)) else {
+            return Ok(1);
+        };
+        return Ok(if foreground {
+            sh.foreground_job(id)
+        } else {
+            sh.background_job(id)
+        });
+    }
+    let mut status = 0;
+    for spec in specs {
+        if controllable_job(sh, who, Some(spec)).is_none_or(|id| sh.background_job(id) != 0) {
+            status = 1;
+        }
+    }
+    Ok(status)
 }
 
 /// `fg [jobspec]`
 pub fn fg(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    if !sh.job_control() {
-        sh.error("fg: no job control");
-        return Ok(1);
-    }
-    sh.update_jobs();
-    let Some(id) = current_or(sh, "fg", a) else {
-        return Ok(1);
-    };
-    if sh.jobs.get(id).is_some_and(|j| j.state() == JobState::Done) {
-        sh.error("fg: job has terminated");
-        sh.jobs.remove(id);
-        return Ok(1);
-    }
-    Ok(sh.foreground_job(id))
+    resume_jobs(sh, a, true)
 }
 
 /// `bg [jobspec...]`
 pub fn bg(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    if !sh.job_control() {
-        sh.error("bg: no job control");
-        return Ok(1);
-    }
-    sh.update_jobs();
-    let specs: Vec<Vec<u8>> = a[1..].iter().filter(|s| *s != b"--").cloned().collect();
-    if specs.is_empty() {
-        let Some(id) = current_or(sh, "bg", a) else {
-            return Ok(1);
-        };
-        return Ok(sh.background_job(id));
-    }
-    let mut status = 0;
-    for spec in specs {
-        match sh.find_job("bg", &spec) {
-            Some(id) => {
-                if sh.jobs.get(id).is_some_and(|j| j.state() == JobState::Done) {
-                    sh.error("bg: job has terminated");
-                    status = 1;
-                    continue;
-                }
-                if sh.background_job(id) != 0 {
-                    status = 1;
-                }
-            }
-            None => status = 1,
-        }
-    }
-    Ok(status)
+    resume_jobs(sh, a, false)
 }
 
 /// `disown [-h] [-ar] [jobspec... | pid...]`
@@ -275,7 +296,7 @@ pub fn disown(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let ids: Vec<usize> = if i < a.len() {
         let mut v = Vec::new();
         for spec in &a[i..] {
-            match sh.find_job_strict("disown", spec) {
+            match job_spec(sh, "disown", spec) {
                 Some(id) => v.push(id),
                 None => status = 1,
             }

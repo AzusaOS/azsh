@@ -191,6 +191,74 @@ fn jobs_listing() {
 }
 
 #[test]
+fn job_shorthand_resumes_the_existing_job() {
+    let (o, e, st) = run(r#"set -m
+sleep 0.2 & pid=$!
+%1 & echo "bg=$?"
+[[ $pid = "$!" ]] && echo same
+spec=%1
+"$spec"
+echo "fg=$?"
+jobs
+%1 & echo "missing=$?""#);
+    assert_eq!(
+        (o.as_str(), st),
+        ("bg=0\nsame\nsleep 0.2\nfg=0\nmissing=1\n", 0)
+    );
+    assert!(e.contains("bg: job 1 already in background"), "{e}");
+    assert!(e.contains("bg: %1: no such job"), "{e}");
+}
+
+#[test]
+fn job_control_requires_an_owned_process_group() {
+    let (o, e, _) = run(r#"set +m
+sleep 0.2 & pid=$!
+set -m
+fg %1; echo $?
+bg %1; echo $?
+[[ $(jobs -p) = "$pid" ]] && echo preserved
+wait
+sleep 0.2 & pid=$!
+[[ $(fg %1; bg %1; jobs -p) = "$pid" ]] && echo visible
+wait"#);
+    assert_eq!(o, "1\n1\npreserved\nvisible\n");
+    for who in ["fg", "bg"] {
+        assert!(
+            e.contains(&format!("{who}: job 1 started without job control")),
+            "{e}"
+        );
+        assert!(e.contains(&format!("{who}: no current jobs")), "{e}");
+    }
+}
+
+#[test]
+fn job_spec_options_and_prefix_warnings() {
+    let (o, e, _) = run(r#"set -m
+sleep 0.2 & pid=$!
+fg -s %1; echo $?
+bg -s %1; echo $?
+disown -h "$pid"
+disown -h bogus
+fg -- 1"#);
+    assert_eq!(o, "2\n2\nsleep 0.2\n");
+    assert!(
+        e.contains("fg: -s: invalid option\nfg: usage: fg [job_spec]\n"),
+        "{e}"
+    );
+    assert!(
+        e.contains("bg: -s: invalid option\nbg: usage: bg [job_spec ...]\n"),
+        "{e}"
+    );
+    assert_eq!(
+        e.matches("job specification requires leading").count(),
+        2,
+        "{e}"
+    );
+    assert!(e.contains("disown: warning: bogus:"), "{e}");
+    assert!(e.contains("fg: warning: 1:"), "{e}");
+}
+
+#[test]
 fn wait_statuses() {
     assert_eq!(
         out(

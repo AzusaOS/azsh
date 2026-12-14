@@ -803,8 +803,7 @@ impl Shell {
             }
             self.command_count += 1;
             if item.background {
-                self.spawn_background(&item.and_or)?;
-                self.status = 0;
+                self.status = self.spawn_background(&item.and_or)?;
                 continue;
             }
             let mark = self.procsubs.len();
@@ -876,7 +875,7 @@ impl Shell {
         Ok((status, last_ran && !negated && simple))
     }
 
-    fn spawn_background(&mut self, ao: &AndOr) -> Result<(), Flow> {
+    fn spawn_background(&mut self, ao: &AndOr) -> Exec {
         self.update_jobs();
         // A lone pipeline runs as a job of its own processes, as in bash;
         // anything else in a subshell.
@@ -884,7 +883,7 @@ impl Shell {
             return match self.launch_pipeline(&ao.first.commands, false) {
                 Some(job) => {
                     self.add_background(job);
-                    Ok(())
+                    Ok(0)
                 }
                 None => Err(Flow::Error(1)),
             };
@@ -894,7 +893,22 @@ impl Shell {
         let lone = ao.rest.is_empty() && ao.first.commands.len() == 1 && !ao.first.negate;
         let debug_done = lone && matches!(ao.first.commands[0], Command::Simple(_));
         if debug_done && !self.debug_before_fork(&ao.first.commands[0])? {
-            return Ok(());
+            return Ok(0);
+        }
+        // A literal leading `%` followed by `&` resumes a job in this
+        // shell. Forking would lose the job table and replace `$!`.
+        if lone
+            && let Command::Simple(cmd) = &ao.first.commands[0]
+            && matches!(cmd.words.first().and_then(|w| w.first()),
+                Some(WordPart::Lit(text)) if text.starts_with(b"%"))
+        {
+            let argv = self.expand_words(&cmd.words)?;
+            let last = argv.last().cloned();
+            let result = self.run_job_spec(argv, true);
+            if let Some(word) = last {
+                let _ = self.vars.set(b"_", word);
+            }
+            return result;
         }
         let mut pgid = 0;
         let jc = self.job_control();
@@ -916,7 +930,7 @@ impl Shell {
                     false,
                 );
                 self.add_background(job);
-                Ok(())
+                Ok(0)
             }
             Ok(None) => {
                 if !jc {
@@ -1850,7 +1864,24 @@ impl Shell {
         r
     }
 
+    /// A command named by a job specification is shorthand for `fg` or `bg`.
+    fn run_job_spec(&mut self, mut argv: Vec<Vec<u8>>, background: bool) -> Exec {
+        if self.opts.xtrace {
+            self.trace(&[], &argv);
+        }
+        if background {
+            argv.insert(0, b"bg".to_vec());
+            crate::builtins_jobs::bg(self, &argv)
+        } else {
+            argv.insert(0, b"fg".to_vec());
+            crate::builtins_jobs::fg(self, &argv)
+        }
+    }
+
     fn run_argv(&mut self, cmd: &SimpleCommand, argv: Vec<Vec<u8>>, last: bool) -> Exec {
+        if !last && argv[0].starts_with(b"%") {
+            return self.run_job_spec(argv, false);
+        }
         let mut assigns = Vec::with_capacity(cmd.assigns.len());
         // Each assignment is seen by the ones after it (`K=x A=${K#y} cmd`,
         // as bash), until they are all made for the command.
