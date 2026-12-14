@@ -189,6 +189,20 @@ cat saved"#);
 }
 
 #[test]
+fn named_descriptors_honor_the_open_file_limit() {
+    let (out, err, status) = run(r#"ulimit -n 6
+exec {v}</dev/null
+echo "$? ${v-unset}""#);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out, "1 unset\n");
+    assert_eq!(
+        err,
+        "script: redirection error: cannot duplicate fd: Invalid argument\n\
+         script: line 2: /dev/null: Invalid argument\n"
+    );
+}
+
+#[test]
 fn descriptor_variables_accept_array_elements() {
     let (out, err, status) = run(r#"i=2
 exec {fds[i++]}>file

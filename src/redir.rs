@@ -117,6 +117,29 @@ impl Shell {
         Flow::Error(1)
     }
 
+    /// Allocate a named descriptor in the kernel so concurrent opens
+    /// and the descriptor limit are handled by the same operation.
+    fn duplicate_named(&mut self, src: i32, what: &[u8], save: bool) -> Result<i32, Flow> {
+        let fd = sys::dup_above(src, sys::SAVE_FD_BASE).map_err(|e| {
+            let msg = format!(
+                "{}: redirection error: cannot duplicate fd: {}\n",
+                lossy(self.error_name()),
+                sys::strerror(e)
+            );
+            let _ = sys::write_all(2, msg.as_bytes());
+            self.redirect_fail(what, e)
+        })?;
+        if let Err(e) = sys::set_cloexec(fd, false) {
+            sys::close(fd);
+            return Err(self.redirect_fail(what, e));
+        }
+        if save {
+            self.saved_fds.push((fd, None));
+        }
+        Ok(fd)
+    }
+
+    /// An empty target list requests a new named descriptor.
     fn open_onto(
         &mut self,
         path: &[u8],
@@ -124,7 +147,7 @@ impl Shell {
         targets: &[i32],
         save: bool,
         saved: &Saved,
-    ) -> Result<(), Flow> {
+    ) -> Result<i32, Flow> {
         if self.opts.noclobber
             && matches!(mode, OpenMode::Truncate)
             && oscall::fs::metadata(path).is_ok_and(|m| m.is_file())
@@ -137,6 +160,11 @@ impl Shell {
             self.save_fd(t, save, saved)?;
         }
         let fd = sys::open(path, mode).map_err(|e| self.redirect_fail(path, e))?;
+        if targets.is_empty() {
+            let result = self.duplicate_named(fd, path, save);
+            sys::close(fd);
+            return result;
+        }
         for &t in targets {
             if let Err(e) = sys::dup2(fd, t) {
                 sys::close(fd);
@@ -146,7 +174,7 @@ impl Shell {
         if !targets.contains(&fd) {
             sys::close(fd);
         }
-        Ok(())
+        Ok(targets[0])
     }
 
     /// `{name}>file`, `{name}>&-`: the descriptor is chosen (the lowest
@@ -168,13 +196,13 @@ impl Shell {
         } else {
             None
         };
-        let mut target = r.target.clone();
+        let mut chosen = r.clone();
         if matches!(r.op, RedirOp::DupIn | RedirOp::DupOut)
             && let RedirTarget::Word(w) = &r.target
         {
             let expanded = self.expand_redirect_target(w)?;
             if expanded != b"-" {
-                target = RedirTarget::Word(vec![WordPart::Quoted(expanded)]);
+                chosen.target = RedirTarget::Word(vec![WordPart::Quoted(expanded)]);
             } else {
                 let value = match &element {
                     Some((base, sub)) if self.is_assoc(base) => self.var_key(base, sub),
@@ -202,17 +230,7 @@ impl Shell {
                 return Ok(());
             }
         }
-        let mut fd = sys::SAVE_FD_BASE;
-        while sys::is_open(fd) {
-            fd += 1;
-        }
-        let chosen = Redirect {
-            fd: Some(fd),
-            var: None,
-            op: r.op,
-            target,
-        };
-        self.apply_one(&chosen, save && self.shopt.varredir_close, saved)?;
+        let fd = self.apply_fd(&chosen, save && self.shopt.varredir_close, saved)?;
         let value = fd.to_string().into_bytes();
         let bind = |sh: &mut Shell| match element {
             Some((base, sub)) => sh.assign_element(base, &sub, value, false),
@@ -256,6 +274,10 @@ impl Shell {
             }
             return self.apply_var(r, name, save, saved);
         }
+        self.apply_fd(r, save, saved).map(drop)
+    }
+
+    fn apply_fd(&mut self, r: &Redirect, save: bool, saved: &Saved) -> Result<i32, Flow> {
         let input = matches!(
             r.op,
             RedirOp::In
@@ -265,6 +287,8 @@ impl Shell {
                 | RedirOp::HereString
         );
         let fd = r.fd.unwrap_or(if input { 0 } else { 1 });
+        let named = r.var.is_some();
+        let targets: &[i32] = if named { &[] } else { &[fd] };
         let word = match &r.target {
             RedirTarget::Word(w) => Some(w),
             RedirTarget::HereDoc(..) => None,
@@ -277,7 +301,7 @@ impl Shell {
             | RedirOp::ReadWrite => {
                 let path =
                     self.expand_redirect_target(word.expect("file redirection has a word"))?;
-                if output && self.opts.restricted {
+                if r.op != RedirOp::In && self.opts.restricted {
                     return Err(self.restricted_redirect(&path));
                 }
                 let mode = match r.op {
@@ -286,13 +310,13 @@ impl Shell {
                     RedirOp::ReadWrite => OpenMode::ReadWrite,
                     RedirOp::Clobber => {
                         let nc = std::mem::take(&mut self.opts.noclobber);
-                        let res = self.open_onto(&path, OpenMode::Truncate, &[fd], save, saved);
+                        let res = self.open_onto(&path, OpenMode::Truncate, targets, save, saved);
                         self.opts.noclobber = nc;
                         return res;
                     }
                     _ => OpenMode::Truncate,
                 };
-                self.open_onto(&path, mode, &[fd], save, saved)
+                self.open_onto(&path, mode, targets, save, saved)
             }
             RedirOp::OutErr | RedirOp::AppendErr => {
                 let path =
@@ -313,7 +337,7 @@ impl Shell {
                 if target == b"-" {
                     self.save_fd(fd, save, saved)?;
                     self.close_redirect_fd(fd);
-                    return Ok(());
+                    return Ok(fd);
                 }
                 let (num, close_after) = match target.strip_suffix(b"-") {
                     Some(n) => (n, true),
@@ -325,7 +349,7 @@ impl Shell {
                     .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
                     .and_then(|s| s.parse::<i32>().ok())
                 else {
-                    if r.op == RedirOp::DupOut && r.fd.is_none() {
+                    if r.op == RedirOp::DupOut && r.fd.is_none() && !named {
                         if self.opts.restricted {
                             return Err(self.restricted_redirect(&target));
                         }
@@ -341,15 +365,18 @@ impl Shell {
                     self.error(format!("{text}: Bad file descriptor"));
                     return Err(Flow::Error(1));
                 }
-                self.save_fd(fd, save, saved)?;
-                if let Err(e) = sys::dup2(src, fd) {
-                    return Err(self.redirect_fail(num, e));
-                }
+                let fd = if named {
+                    self.duplicate_named(src, num, save)?
+                } else {
+                    self.save_fd(fd, save, saved)?;
+                    sys::dup2(src, fd).map_err(|e| self.redirect_fail(num, e))?;
+                    fd
+                };
                 if close_after && src != fd {
                     self.save_fd(src, save, saved)?;
                     self.close_redirect_fd(src);
                 }
-                Ok(())
+                Ok(fd)
             }
             RedirOp::HereString | RedirOp::HereDoc => {
                 let content = match &r.target {
@@ -363,13 +390,21 @@ impl Shell {
                         self.expand_string(&body)?
                     }
                 };
-                self.save_fd(fd, save, saved)?;
+                if !named {
+                    self.save_fd(fd, save, saved)?;
+                }
                 let rd = self.here_pipe(&content)?;
+                if named {
+                    let result = self.duplicate_named(rd, b"here-document", save);
+                    sys::close(rd);
+                    return result;
+                }
                 let res = sys::dup2(rd, fd);
                 if rd != fd {
                     sys::close(rd);
                 }
-                res.map_err(|e| self.redirect_fail(b"here-document", e))
+                res.map(|_| fd)
+                    .map_err(|e| self.redirect_fail(b"here-document", e))
             }
         }
     }
