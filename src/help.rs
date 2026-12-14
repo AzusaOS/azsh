@@ -492,7 +492,8 @@ const BREAK: Topic = Topic {
         than there are loops ends them all.",
     options: &[],
     operands: &[("n", "How many loops to leave, at least 1 (default 1).")],
-    exit_status: "0, or 1 if N is not a positive number. Outside a loop, \
+    exit_status: "A zero or negative count exits all enclosing loops with status 1. \
+        A nonnumeric count fails with status 2. Outside a loop, \
         `break` does nothing and succeeds.",
 };
 
@@ -751,7 +752,8 @@ const CONTINUE: Topic = Topic {
         leaving the inner ones.",
     options: &[],
     operands: &[("n", "Which loop, counted outwards from 1 (default 1).")],
-    exit_status: "0, or 1 if N is not a positive number. Outside a loop, \
+    exit_status: "A zero or negative count exits all enclosing loops with status 1. \
+        A nonnumeric count fails with status 2. Outside a loop, \
         `continue` does nothing and succeeds.",
 };
 
@@ -1113,7 +1115,9 @@ const HASH: Topic = Topic {
     description: "The shell remembers where it found each program in \
         `PATH`, and how many times it ran it. `hash NAME` looks NAME up \
         now and remembers it; with no operand, prints the table.\n\n\
-        Assigning `PATH` empties the table.",
+        Assigning or unsetting `PATH` empties the table. In POSIX mode or \
+        with `shopt -s checkhash`, a cached command that is no longer \
+        executable triggers a new search.",
     options: &[
         ("-r", "Forget everything."),
         ("-d", "Forget each NAME."),
@@ -1371,6 +1375,9 @@ const PRINTF: Topic = Topic {
         %c %s` and their capital forms, with flags, width and \
         precision, `*` taking them from an argument), and:\n\n\
         | %b     the argument, with its backslash escapes replaced\n\
+        | %n     store the byte count for this format pass in the named variable\n\
+        | %lc    a wide character (also %C)\n\
+        | %ls    a wide string (also %S)\n\
         | %q     the argument quoted so the shell reads it back as it is\n\
         | %Q     the same, the precision applied before quoting\n\
         | %(F)T  the time given as seconds (-1: now, -2: shell start),\n\
@@ -1380,8 +1387,7 @@ const PRINTF: Topic = Topic {
         quote followed by a character, which gives the character's code.",
     options: &[(
         "-v VAR",
-        "Put the output in variable VAR instead of \
-        printing it.",
+        "Store the output in a variable or array element, such as `a[0]`.",
     )],
     operands: &[
         ("format", "The format."),
@@ -1480,7 +1486,10 @@ const READ: Topic = Topic {
         ),
         ("-u FD", "Read from descriptor FD."),
     ],
-    operands: &[("name", "The variables to fill.")],
+    operands: &[(
+        "name",
+        "A variable or array element. Quote subscripts, as in `read 'a[0]'`, to avoid pathname expansion.",
+    )],
     exit_status: "0, or 1 at end of file, a status above 128 when the \
         time runs out, 1 if a variable cannot be set or an option value \
         is invalid. 2 for a usage error.",
@@ -1949,8 +1958,9 @@ const WAIT: Topic = Topic {
     synopsis: "wait [-fn] [-p var] [id ...]",
     summary: "Wait for background jobs to end.",
     description: "Waits until each ID (a process id or a job spec) has \
-        ended. With no ID, waits for all background jobs. A signal that \
-        has a trap set interrupts the wait.",
+        ended. After a process substitution, `wait \"$!\"` collects its \
+        status even if it has already finished. With no ID, waits for all \
+        background jobs. A signal that has a trap set interrupts the wait.",
     options: &[
         (
             "-n",

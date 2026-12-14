@@ -48,6 +48,8 @@ ls is /pkg/main/sys-apps.coreutils.core.9.3.linux.amd64/bin/ls
 
 Lookups are cached as in Bash. Use `hash -r` to clear the cache. A
 temporary `PATH=... command` bypasses the cache for that invocation.
+Enable `shopt -s checkhash` to repeat the search if a cached executable
+disappears. POSIX mode enables that check automatically.
 Use `azsh --system-path` to keep the incoming search path. Set
 `AZSH_SYSTEM_PATH=1` in the environment to apply the same choice to
 nested azsh processes. Any nonempty value enables it.
@@ -196,11 +198,34 @@ applet reference.
   `times`, `enable` and `caller`. Run `help NAME` or see the
   [builtin reference](docs/builtins.md).
 
+### Tracing and process substitution
+
+Set `BASH_XTRACEFD` to an open, writable descriptor to send `set -x`
+output to a separate file. Unsetting the variable or assigning a new
+descriptor closes the old one. Use a dedicated descriptor so standard
+error stays open.
+
+```bash
+exec {trace}>trace.log
+BASH_XTRACEFD=$trace
+set -x
+echo "hello"
+set +x
+unset BASH_XTRACEFD
+```
+
+After a process substitution, `$!` identifies the last producer or
+consumer. Save it before starting another background command. For
+example, `cat <(exit 23)` succeeds when it reads the empty stream, and
+the following `wait "$!"` returns 23.
+
 ## Limits and embedding
 
 Sorting is byte-oriented. Locale-sensitive collation and general
 non-UTF-8 locale handling remain incomplete. The bundled utilities
 implement subsets of their GNU counterparts.
+Known Bash differences include circular namerefs, expansion of some
+quoted array subscripts, and diagnostics for incomplete commands.
 
 The library exposes `azsh::main` and `azsh::Shell`. See the
 [embedding example](docs/embedding.md) for handling `Flow`, exit status

@@ -271,7 +271,7 @@ Ends the innermost enclosing loop, and the shell goes on after its `done`. With 
 
 **Exit status**
 
-0, or 1 if N is not a positive number. Outside a loop, `break` does nothing and succeeds.
+A zero or negative count exits all enclosing loops with status 1. A nonnumeric count fails with status 2. Outside a loop, `break` does nothing and succeeds.
 
 ## `builtin`
 
@@ -478,7 +478,7 @@ Skips the rest of the body of the innermost loop and starts its next turn (a `wh
 
 **Exit status**
 
-0, or 1 if N is not a positive number. Outside a loop, `continue` does nothing and succeeds.
+A zero or negative count exits all enclosing loops with status 1. A nonnumeric count fails with status 2. Outside a loop, `continue` does nothing and succeeds.
 
 ## `declare`
 
@@ -838,7 +838,7 @@ hash [-lr] [-p pathname] [-dt] [name ...]
 
 The shell remembers where it found each program in `PATH`, and how many times it ran it. `hash NAME` looks NAME up now and remembers it; with no operand, prints the table.
 
-Assigning `PATH` empties the table.
+Assigning or unsetting `PATH` empties the table. In POSIX mode or with `shopt -s checkhash`, a cached command that is no longer executable triggers a new search.
 
 **Options**
 
@@ -1112,6 +1112,9 @@ The conversions are those of C (`%d %i %o %u %x %X %f %e %g %a %c %s` and their 
 
 ```
 %b     the argument, with its backslash escapes replaced
+%n     store the byte count for this format pass in the named variable
+%lc    a wide character (also %C)
+%ls    a wide string (also %S)
 %q     the argument quoted so the shell reads it back as it is
 %Q     the same, the precision applied before quoting
 %(F)T  the time given as seconds (-1: now, -2: shell start),
@@ -1123,7 +1126,7 @@ A numeric argument may be a C constant (`0x1F`, `017`), or a quote followed by a
 
 **Options**
 
-- `-v VAR`: Put the output in variable VAR instead of printing it.
+- `-v VAR`: Store the output in a variable or array element, such as `a[0]`.
 
 **Operands**
 
@@ -1205,7 +1208,7 @@ A backslash quotes the next character and joins a line ending in it to the next 
 
 **Operands**
 
-- `name`: The variables to fill.
+- `name`: A variable or array element. Quote subscripts, as in `read 'a[0]'`, to avoid pathname expansion.
 
 **Exit status**
 
@@ -1746,7 +1749,7 @@ Wait for background jobs to end.
 wait [-fn] [-p var] [id ...]
 ```
 
-Waits until each ID (a process id or a job spec) has ended. With no ID, waits for all background jobs. A signal that has a trap set interrupts the wait.
+Waits until each ID (a process id or a job spec) has ended. After a process substitution, `wait "$!"` collects its status even if it has already finished. With no ID, waits for all background jobs. A signal that has a trap set interrupts the wait.
 
 **Options**
 

@@ -12,6 +12,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - azsh uses the host `PATH` automatically when the system apkg mount is
   absent or cannot answer queries.
 
+### Fixed
+
+- Preserve redirected input in background groups, protect saved output
+  descriptors from nested redirections and retain process substitution
+  statuses for `wait`.
+- Honor `BASH_XTRACEFD`, POSIX special builtin precedence, changes to
+  `POSIXLY_CORRECT` and the `checkhash` option.
+- Correct nameref assignments and scope restoration, array destinations
+  in `read` and `printf -v`, and byte counts in `printf %n`.
+- Match Bash quoting in parameter words, recover after malformed array
+  assignments, and count bytes in the C locale.
+- Handle loop-control options, directory-stack arguments, wide printf
+  conversions and descriptor variables stored in arrays.
+
 ## [0.2.0](https://github.com/AzusaOS/azsh/compare/v0.1.0...v0.2.0) - 2026-12-13
 
 ### Other
