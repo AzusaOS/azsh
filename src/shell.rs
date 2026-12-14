@@ -248,7 +248,15 @@ pub struct Shell {
     /// An enclosing compound command supplied explicit standard input.
     compound_stdin: bool,
     /// Variables to restore on return from the current prefixed function.
-    saved_function_env: Vec<(Vec<u8>, Option<crate::vars::Var>)>,
+    saved_function_env: TempAssignments,
+}
+
+#[derive(Default)]
+struct TempAssignments {
+    vars: Vec<(Vec<u8>, Option<crate::vars::Var>)>,
+    // The three shopt flags affected by entering POSIX mode. Other
+    // shopt changes made by a function must survive the call.
+    posix_flags: Option<(bool, bool, bool)>,
 }
 
 /// Bytes of a value, for messages.
@@ -334,7 +342,7 @@ impl Shell {
             xtrace_fd: None,
             saved_fds: Vec::new(),
             compound_stdin: false,
-            saved_function_env: Vec::new(),
+            saved_function_env: TempAssignments::default(),
             misc: Default::default(),
             debug_done: false,
             bash_command: String::new(),
@@ -1846,7 +1854,7 @@ impl Shell {
         let mut assigns = Vec::with_capacity(cmd.assigns.len());
         // Each assignment is seen by the ones after it (`K=x A=${K#y} cmd`,
         // as bash), until they are all made for the command.
-        let mut visible = Vec::new();
+        let mut visible = TempAssignments::default();
         for a in &cmd.assigns {
             if let Some(index) = &a.index {
                 self.error(format!(
@@ -1878,7 +1886,9 @@ impl Shell {
                     // Set as a plain value: no side effects of special
                     // variables (POSIXLY_CORRECT) for an external command.
                     if !readonly && !self.vars.var(&key).is_some_and(|v| v.dynamic) {
-                        visible.push((key.clone(), self.vars.var(&key).cloned()));
+                        visible
+                            .vars
+                            .push((key.clone(), self.vars.var(&key).cloned()));
                         if key == b"PATH" {
                             // Later assignments may themselves run commands.
                             self.resolver.clear();
@@ -1939,7 +1949,7 @@ impl Shell {
                     let r = b(sh, &argv);
                     if matches!(name, b"export" | b"readonly") && !unexport {
                         // Those it exports or makes read-only stay.
-                        saved.retain(|(k, _)| {
+                        saved.vars.retain(|(k, _)| {
                             !argv[1..]
                                 .iter()
                                 .any(|a| a.split(|&c| c == b'=').next() == Some(k.as_slice()))
@@ -1954,7 +1964,7 @@ impl Shell {
                 // In POSIX mode a special builtin's prefix can supersede
                 // the temporary binding used to enter this function.
                 if !matches!(name, b"eval" | b".") && !self.vars.is_local(k) {
-                    self.saved_function_env.retain(|(name, _)| name != k);
+                    self.saved_function_env.vars.retain(|(name, _)| name != k);
                 }
             }
             if !self.specials.interactive_shell {
@@ -2584,18 +2594,28 @@ impl Shell {
 
     /// Whether a prefix assignment supplied this function's binding.
     pub(crate) fn is_temp_function_binding(&self, name: &[u8]) -> bool {
-        self.saved_function_env.iter().any(|(key, _)| key == name)
+        self.saved_function_env
+            .vars
+            .iter()
+            .any(|(key, _)| key == name)
     }
 
     /// Sets assignments for the duration of one command, exported.
     /// Returns what to restore.
-    fn push_temp_assigns(
-        &mut self,
-        assigns: &[(Vec<u8>, Vec<u8>)],
-    ) -> Vec<(Vec<u8>, Option<crate::vars::Var>)> {
-        let mut saved = Vec::with_capacity(assigns.len());
+    fn push_temp_assigns(&mut self, assigns: &[(Vec<u8>, Vec<u8>)]) -> TempAssignments {
+        let mut saved = TempAssignments {
+            vars: Vec::with_capacity(assigns.len()),
+            posix_flags: None,
+        };
         for (k, v) in assigns {
-            saved.push((k.clone(), self.vars.var(k).cloned()));
+            if k == b"POSIXLY_CORRECT" && saved.posix_flags.is_none() {
+                saved.posix_flags = Some((
+                    self.shopt.expand_aliases,
+                    self.shopt.shift_verbose,
+                    self.shopt.inherit_errexit,
+                ));
+            }
+            saved.vars.push((k.clone(), self.vars.var(k).cloned()));
             // A prefix supplies an exported string, even if the caller
             // declared an integer or case-converting variable.
             if self
@@ -2612,12 +2632,15 @@ impl Shell {
         saved
     }
 
-    fn pop_temp_assigns(&mut self, saved: Vec<(Vec<u8>, Option<crate::vars::Var>)>) {
-        if saved.iter().any(|(name, _)| name == b"PATH") {
+    fn pop_temp_assigns(&mut self, saved: TempAssignments) {
+        if saved.vars.iter().any(|(name, _)| name == b"PATH") {
             self.resolver.clear();
         }
-        let restore_posix = saved.iter().any(|(name, _)| name == b"POSIXLY_CORRECT");
-        for (k, old) in saved.into_iter().rev() {
+        let restore_posix = saved
+            .vars
+            .iter()
+            .any(|(name, _)| name == b"POSIXLY_CORRECT");
+        for (k, old) in saved.vars.into_iter().rev() {
             match old {
                 Some(var) => *self.vars.entry(&k) = var,
                 None => {
@@ -2625,8 +2648,13 @@ impl Shell {
                 }
             }
         }
-        if restore_posix {
+        if restore_posix && let Some(flags) = saved.posix_flags {
             self.sync_posix_variable();
+            (
+                self.shopt.expand_aliases,
+                self.shopt.shift_verbose,
+                self.shopt.inherit_errexit,
+            ) = flags;
         }
     }
 

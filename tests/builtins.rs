@@ -1278,3 +1278,32 @@ fn command_hash_listing_follows_bucket_order() {
         0,
     );
 }
+
+#[test]
+fn disabling_the_inactive_editor_preserves_the_current_mode() {
+    check(
+        "set -o vi; set +o emacs; test -o vi && echo vi
+set -o emacs; set +o vi; test -o emacs && echo emacs
+set +o emacs; test -o emacs || echo off",
+        "vi\nemacs\noff\n",
+        0,
+    );
+}
+
+#[test]
+fn temporary_posix_mode_restores_caller_shopt_flags() {
+    check(
+        r#"show() {
+    for name in expand_aliases shift_verbose inherit_errexit nullglob; do
+        shopt -q "$name"; printf %s "$?"
+    done
+    echo
+}
+f() { show; shopt -s nullglob; }
+shopt -s expand_aliases
+POSIXLY_CORRECT=1 true; show
+POSIXLY_CORRECT=1 f; show"#,
+        "0111\n0001\n0110\n",
+        0,
+    );
+}

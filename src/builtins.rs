@@ -461,8 +461,8 @@ const LONG_OPTIONS: &[ShellOption] = &[
         0,
         |s| s.edit.editing && !s.opts.vi,
         |s, on| {
-            s.edit.editing = on;
-            if on {
+            if on || !s.opts.vi {
+                s.edit.editing = on;
                 s.opts.vi = false;
             }
         },
@@ -596,8 +596,10 @@ const LONG_OPTIONS: &[ShellOption] = &[
         0,
         |s| s.edit.editing && s.opts.vi,
         |s, on| {
-            s.opts.vi = on;
-            s.edit.editing = on;
+            if on || s.opts.vi {
+                s.opts.vi = on;
+                s.edit.editing = on;
+            }
         },
     ),
     (
