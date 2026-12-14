@@ -463,8 +463,9 @@ impl<'a> Parser<'a> {
                 ),
             )
         };
-        // After a line ending in `\` (unquoted delimiter), the next line
-        // continues it: it is neither tab-stripped nor the delimiter.
+        // Test the logical line after joining unquoted continuations.
+        // Track its start in the output to avoid copying long lines.
+        let mut logical_start = 0;
         let mut continued = false;
         loop {
             if self.at_eof() {
@@ -485,6 +486,11 @@ impl<'a> Parser<'a> {
             };
             let mut l = line;
             if hd.strip_tabs && !continued {
+                // A quoted delimiter may itself start with a tab.
+                if l == hd.delim {
+                    self.pos = next;
+                    break;
+                }
                 while let Some(b'\t') = l.first() {
                     l = &l[1..];
                 }
@@ -502,16 +508,18 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.pos = next;
-            if !continued && l == hd.delim.as_slice() {
-                break;
-            }
             let backslashes = l.iter().rev().take_while(|&&b| b == b'\\').count();
             continued = !hd.quoted && backslashes % 2 == 1 && line.len() < rest.len();
             if continued {
                 body.extend_from_slice(&l[..l.len() - 1]);
             } else {
                 body.extend_from_slice(l);
+                if body[logical_start..] == hd.delim {
+                    body.truncate(logical_start);
+                    break;
+                }
                 body.push(b'\n');
+                logical_start = body.len();
             }
         }
         let text = body.clone();
@@ -1907,13 +1915,18 @@ impl<'a> Parser<'a> {
             self.check_alias()?;
         }
         let word_start = self.pos;
-        let word = self.parse_word(Mode::Normal)?;
+        let word = self.read_word(Mode::Normal, op == RedirOp::HereDoc)?;
         if word.is_empty() {
             self.pos = self.pos.max(start);
             return self.unexpected();
         }
         let target = if op == RedirOp::HereDoc {
-            let quoted = word.iter().any(|p| !matches!(p, WordPart::Lit(_)));
+            let quoted = word.iter().any(|p| {
+                matches!(
+                    p,
+                    WordPart::Quoted(_) | WordPart::Escaped(_) | WordPart::DQuote(_)
+                )
+            });
             let mut delim = Vec::new();
             flatten_literal(&word, &mut delim);
             // As bash (HEREDOC_MAX): an error that ends the shell.
@@ -1953,6 +1966,12 @@ impl<'a> Parser<'a> {
 
     /// Parses one word in `mode`. Empty when there is none here.
     fn parse_word(&mut self, mode: Mode) -> R<Word> {
+        self.read_word(mode, false)
+    }
+
+    // A here-document delimiter is subject to quote removal only. Parse
+    // substitutions to find their extent, preserving their exact spelling.
+    fn read_word(&mut self, mode: Mode, delimiter: bool) -> R<Word> {
         let mut parts: Word = Vec::new();
         let mut lit: Vec<u8> = Vec::new();
         let mut arith_depth = 0usize;
@@ -2050,10 +2069,15 @@ impl<'a> Parser<'a> {
             }
             if !regex && (mode == Mode::Normal || (in_brace && !dq_word)) && self.at_procsub() {
                 flush(&mut parts, &mut lit, text_quoted);
+                let start = self.pos;
                 let write = b == b'>';
                 self.pos += 2;
                 let prog = self.subst_list()?;
-                parts.push(WordPart::ProcSub(write, prog));
+                if delimiter {
+                    lit.extend_from_slice(&self.src[start..self.pos]);
+                } else {
+                    parts.push(WordPart::ProcSub(write, prog));
+                }
                 continue;
             }
             match mode {
@@ -2169,7 +2193,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let line = self.line();
                     let unescape = std::mem::replace(&mut self.dq_unescape, dq_word);
-                    let inner = self.parse_word(Mode::DQuote);
+                    let inner = self.read_word(Mode::DQuote, delimiter);
                     self.dq_unescape = unescape;
                     let inner = inner.map_err(|mut e| {
                         if e.incomplete && e.msg.ends_with("matching `\"'") {
@@ -2194,16 +2218,29 @@ impl<'a> Parser<'a> {
                         single_in_default = false;
                         continue;
                     }
+                    let start = self.pos;
                     self.pos += 1;
                     match self.parse_dollar(mode)? {
+                        Some(p)
+                            if delimiter
+                                && !matches!(p, WordPart::Quoted(_) | WordPart::DQuote(_)) =>
+                        {
+                            lit.extend_from_slice(&self.src[start..self.pos]);
+                        }
                         Some(p) => parts.push(p),
                         None => lit.push(b'$'),
                     }
                 }
                 b'`' => {
                     flush(&mut parts, &mut lit, text_quoted);
+                    let start = self.pos;
                     self.pos += 1;
-                    parts.push(self.parse_backquote(mode == Mode::DQuote)?);
+                    let part = self.parse_backquote(mode == Mode::DQuote)?;
+                    if delimiter {
+                        lit.extend_from_slice(&self.src[start..self.pos]);
+                    } else {
+                        parts.push(part);
+                    }
                 }
                 _ => {
                     lit.push(b);
@@ -2315,7 +2352,27 @@ impl<'a> Parser<'a> {
         let unescape = std::mem::take(&mut self.dq_unescape);
         let heredoc = std::mem::take(&mut self.heredoc);
         let in_substitution = std::mem::replace(&mut self.in_substitution, true);
+        // Newlines inside a substitution cannot start an outer body.
+        let mut pending = std::mem::take(&mut self.pending);
         let r = self.subst_list_inner();
+        if r.is_ok() {
+            let line = self.line();
+            for doc in &mut pending {
+                doc.line = line;
+            }
+            let n = self.pending.len();
+            if n != 0 {
+                let plural = if n == 1 { "" } else { "s" };
+                self.warnings.push((
+                    line,
+                    format!(
+                        "warning: command substitution: {n} unterminated here-document{plural}"
+                    ),
+                ));
+                pending.append(&mut self.pending);
+            }
+        }
+        self.pending = pending;
         self.in_substitution = in_substitution;
         (self.dq_unescape, self.heredoc) = (unescape, heredoc);
         r.map_err(|mut e| {

@@ -426,6 +426,47 @@ echo "${v+'$(echo yes)'}""#);
 }
 
 #[test]
+fn here_documents_compare_logical_lines_and_keep_substitutions_separate() {
+    let (out, err, status) = run(r#"key=done
+cat <<TAG
+first
+T\
+AG
+cat <<-'	END'
+	second
+	END
+cat <<E`echo marker`D
+$key
+E`echo marker`D
+cat <<${key}
+fourth
+${key}
+cat <<'TAG'
+T\
+AG
+TAG
+cat <<EOF && echo "$(
+echo inner
+)"
+outer
+EOF
+echo "$(cat <<INNER)"
+last
+INNER
+"#);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(
+        out,
+        "first\nsecond\ndone\nfourth\nT\\\nAG\nouter\ninner\nlast\n"
+    );
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.contains("command substitution: 1 unterminated here-document"),
+        "{err}"
+    );
+}
+
+#[test]
 fn missing_here_document_delimiters_warn_and_preserve_input() {
     let (out, err, status) = run("cat <<END\npayload\n");
     assert_eq!((out.as_str(), status), ("payload\n", 0));
