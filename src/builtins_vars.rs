@@ -3,7 +3,7 @@
 
 use crate::params::{array_literal, quote_dq, single_quote};
 use crate::parser::is_name;
-use crate::shell::{Exec, Flow, Shell, lossy};
+use crate::shell::{Exec, Flow, Shell, TempAssignments, lossy};
 use crate::sys;
 use crate::vars::{Assoc, Value, Var, split_subscript};
 
@@ -37,6 +37,7 @@ impl Mode {
 /// Attribute changes asked for with `-x`/`+x`...
 #[derive(Default, Clone, Copy)]
 struct Attrs {
+    inherit: bool,
     indexed: bool,
     assoc: bool,
     remove_indexed: bool,
@@ -82,26 +83,32 @@ impl Attrs {
 
 /// `declare` / `typeset`.
 pub fn declare(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    declare_impl(sh, a, Mode::Declare)
+    declare_impl(sh, a, Mode::Declare, None)
 }
 
 /// `local`.
 pub fn local(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    if sh.func_depth == 0 {
-        sh.error("local: can only be used in a function");
-        return Ok(1);
-    }
-    declare_impl(sh, a, Mode::Local)
+    declare_impl(sh, a, Mode::Local, None)
+}
+
+/// Declarations can adopt a temporary assignment for the name declared.
+pub(crate) fn declare_prefixed(sh: &mut Shell, a: &[Vec<u8>], saved: &mut TempAssignments) -> Exec {
+    let mode = if a[0] == b"local" {
+        Mode::Local
+    } else {
+        Mode::Declare
+    };
+    declare_impl(sh, a, mode, Some(saved))
 }
 
 /// `export`.
 pub fn export(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    declare_impl(sh, a, Mode::Export)
+    declare_impl(sh, a, Mode::Export, None)
 }
 
 /// `readonly`.
 pub fn readonly(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    declare_impl(sh, a, Mode::Readonly)
+    declare_impl(sh, a, Mode::Readonly, None)
 }
 
 /// The `declare -p` line of a variable (without the newline).
@@ -348,7 +355,16 @@ fn parse_compound(text: &[u8]) -> Vec<crate::params::ArrayElem> {
     items
 }
 
-fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
+fn declare_impl(
+    sh: &mut Shell,
+    a: &[Vec<u8>],
+    mode: Mode,
+    mut saved: Option<&mut TempAssignments>,
+) -> Exec {
+    if mode == Mode::Local && sh.func_depth == 0 {
+        sh.error("local: can only be used in a function");
+        return Ok(1);
+    }
     let bname = mode.name(&a[0]);
     let mut attrs = Attrs::default();
     match mode {
@@ -410,7 +426,7 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
                 (Mode::Declare | Mode::Local, b'r') => attrs.readonly = Some(on),
                 (Mode::Declare | Mode::Local, b'x') => attrs.exported = Some(on),
                 (Mode::Declare | Mode::Local, b't') => attrs.trace = Some(on),
-                (Mode::Declare | Mode::Local, b'I') => {}
+                (Mode::Declare | Mode::Local, b'I') => attrs.inherit = on,
                 _ => {
                     sh.error(format!("{bname}: -{}: invalid option", c as char));
                     crate::builtins::usage(&match mode {
@@ -584,7 +600,11 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
         let mut status = 0;
         let buf = Vec::new();
         for name in args {
-            match sh.vars.var(name) {
+            match sh
+                .vars
+                .var(name)
+                .filter(|_| mode != Mode::Local || sh.vars.is_local(name))
+            {
                 Some(v) => {
                     // Written at once: errors come in order.
                     let v = v.clone();
@@ -610,6 +630,10 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
             .split(|&c| matches!(c, b'[' | b'+' | b'='))
             .next()
             .unwrap_or_default();
+        if let Some(saved) = saved.as_deref_mut() {
+            let persist = attrs.readonly == Some(true) || attrs.exported == Some(true);
+            sh.prepare_declaration_prefix(saved, name, global, persist);
+        }
         let declare =
             |sh: &mut Shell| declare_one(sh, arg, &attrs, mode, global, &compound, &bname);
         let result = if global {
@@ -804,13 +828,17 @@ fn declare_one(
         // A global readonly binding cannot be shadowed. A caller's local
         // binding, even one marked readonly, belongs to a different scope.
         if !sh.vars.is_shadowed(name) && sh.vars.var(name).is_some_and(|v| v.readonly) {
+            // A compound has already tried to create the array before
+            // the builtin tries to apply its attributes.
+            if compound.iter().any(|c| c == arg) {
+                sh.error(format!("{}: readonly variable", lossy(name)));
+            }
             sh.error(format!("{bname}: {}: readonly variable", lossy(name)));
             return Err(Flow::Error(1));
         }
         // A prefix assignment belongs to this call. A local declaration
         // starts with that value even without localvar_inherit.
-        let inherit = sh.shopt.localvar_inherit || sh.is_temp_function_binding(name);
-        sh.vars.make_local_with(name, inherit);
+        sh.make_local_binding(name, attrs.inherit || sh.shopt.localvar_inherit);
         Ok(())
     };
     if make_local && !sh.vars.is_local(name) {
@@ -1048,6 +1076,7 @@ fn declare_one(
         }
     }
     {
+        let converting = attrs.assoc && !make_local && sh.vars.var(&target).is_some();
         let v = sh.vars.entry(&target);
         if attrs.assoc || attrs.indexed {
             v.nameref = false;
@@ -1056,7 +1085,13 @@ fn declare_one(
             v.empty_decl = true;
         }
         if attrs.assoc && !v.is_assoc() {
-            let mut a = Assoc::default();
+            // Conversion of a scalar uses the smaller hash table, which
+            // affects key order even after a compound replaces its values.
+            let mut a = if converting {
+                Assoc::for_table(128)
+            } else {
+                Assoc::default()
+            };
             if let Some(Value::Str(s)) = v.value.take() {
                 a.insert(b"0".to_vec(), s);
             }

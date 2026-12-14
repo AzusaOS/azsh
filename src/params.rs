@@ -1582,8 +1582,11 @@ impl Shell {
             return Ok(());
         }
         if self.is_assoc(name) {
-            if !append {
-                let _ = self.vars.set_value(name, Value::Assoc(Assoc::default()));
+            if !append
+                && let Some(Value::Assoc(a)) =
+                    self.vars.var_mut(&resolved).and_then(|v| v.value.as_mut())
+            {
+                a.clear();
             }
             let has_keys = items.iter().any(|i| i.0.is_some());
             let mut pending_key: Option<Vec<u8>> = None;
@@ -1955,8 +1958,7 @@ impl Shell {
             }
             return self.vars.unset_index(base, i).map_err(|_| invalid(self));
         }
-        let r = self.vars.unset_scoped(&resolved, self.shopt.localvar_unset);
-        if r.is_err() {
+        if self.unset_binding(&resolved).is_err() {
             self.error(format!(
                 "unset: {}: cannot unset: readonly variable",
                 lossy(&resolved)

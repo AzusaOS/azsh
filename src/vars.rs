@@ -82,6 +82,12 @@ impl Assoc {
         }
     }
 
+    /// Drop the members while retaining the table's iteration order.
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.seq = 0;
+    }
+
     /// The value of `key`.
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         self.map.get(key).map(|(_, v)| v.as_slice())
@@ -718,8 +724,13 @@ impl Vars {
         let mut out: Vec<Vec<u8>> = self
             .map
             .iter()
-            .filter(|(_, v)| v.exported)
             .filter_map(|(k, v)| {
+                // An unset or unexported local can hide a variable from
+                // shell expansion while its exported outer value still
+                // belongs to the environment of child processes.
+                let v = std::iter::once(v)
+                    .chain(self.scopes.iter().rev().filter_map(|s| s.get(k)?.as_ref()))
+                    .find(|v| v.exported && v.value.is_some())?;
                 let Some(Value::Str(val)) = &v.value else {
                     return None;
                 };
@@ -779,6 +790,14 @@ impl Vars {
         self.make_local_with(name, false)
     }
 
+    /// Adopt a prefix assignment as a local. Its value is already in
+    /// the map, so only the caller's hidden binding needs recording.
+    pub(crate) fn localize_prefix(&mut self, name: &[u8], caller: Option<Var>) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.entry(name.to_vec()).or_insert(caller);
+        }
+    }
+
     /// [`Vars::make_local`]; with `inherit` (`shopt localvar_inherit`)
     /// the local starts with the value and attributes of what it hides,
     /// except the nameref attribute.
@@ -826,7 +845,11 @@ impl Vars {
                     None => self.map.remove(name),
                 };
             }
-            _ => {
+            Some(_) => {
+                // The local remains declared, with no value or attributes.
+                self.map.insert(name.to_vec(), Var::default());
+            }
+            None => {
                 self.map.remove(name);
             }
         }

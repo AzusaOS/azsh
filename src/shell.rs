@@ -261,11 +261,25 @@ pub struct Shell {
 }
 
 #[derive(Default)]
-struct TempAssignments {
+pub(crate) struct TempAssignments {
     vars: Vec<(Vec<u8>, Option<crate::vars::Var>)>,
+    // Names promoted to locals by this function. On the first unset
+    // these retain the export flag from the function's environment.
+    localized: Vec<Vec<u8>>,
     // The three shopt flags affected by entering POSIX mode. Other
     // shopt changes made by a function must survive the call.
     posix_flags: Option<(bool, bool, bool)>,
+}
+
+impl TempAssignments {
+    /// Remove a name from the temporary layer and return the binding it hid.
+    /// For repeated prefixes the first entry holds the original binding.
+    fn take_previous(&mut self, name: &[u8]) -> Option<Option<crate::vars::Var>> {
+        let index = self.vars.iter().position(|(key, _)| key == name)?;
+        let (_, previous) = self.vars.remove(index);
+        self.vars.retain(|(key, _)| key != name);
+        Some(previous)
+    }
 }
 
 /// Bytes of a value, for messages.
@@ -2097,6 +2111,7 @@ impl Shell {
             }
             for (k, v) in &assigns {
                 self.set_var(k, v.clone())?;
+                self.vars.export(k, true);
                 // In POSIX mode a special builtin's prefix can supersede
                 // the temporary binding used to enter this function.
                 if !matches!(name, b"eval" | b".") && !self.vars.is_local(k) {
@@ -2129,6 +2144,14 @@ impl Shell {
                         )))
             {
                 self.posix_special = true;
+            }
+            if !assigns.is_empty() && matches!(name, b"declare" | b"typeset" | b"local") {
+                return self.with_redirects(&cmd.redirects, |sh| {
+                    let mut saved = sh.push_temp_assigns(&assigns);
+                    let result = crate::builtins_vars::declare_prefixed(sh, &argv, &mut saved);
+                    sh.pop_temp_assigns(saved);
+                    result
+                });
             }
             return self.with_command_env(cmd, &assigns, |sh| b(sh, &argv));
         }
@@ -2777,12 +2800,73 @@ impl Shell {
         env
     }
 
-    /// Whether a prefix assignment supplied this function's binding.
-    pub(crate) fn is_temp_function_binding(&self, name: &[u8]) -> bool {
-        self.saved_function_env
-            .vars
+    /// A function prefix belongs to the call itself. When the function
+    /// declares that name, its local scope takes over restoration.
+    fn adopt_function_prefix(&mut self, name: &[u8]) -> bool {
+        let Some(caller) = self.saved_function_env.take_previous(name) else {
+            return false;
+        };
+        self.saved_function_env.localized.push(name.to_vec());
+        self.vars.localize_prefix(name, caller);
+        true
+    }
+
+    pub(crate) fn make_local_binding(&mut self, name: &[u8], inherit: bool) {
+        if !self.adopt_function_prefix(name) {
+            self.vars.make_local_with(name, inherit);
+        }
+    }
+
+    /// Resolve a prefix of the declaration itself, as in `x=1 local x`.
+    /// `declare -g` bypasses it. A local inherits the prefix while its
+    /// scope saves the actual caller value, even for nested prefixes.
+    pub(crate) fn prepare_declaration_prefix(
+        &mut self,
+        saved: &mut TempAssignments,
+        name: &[u8],
+        global: bool,
+        persist: bool,
+    ) {
+        if !global && self.func_depth == 0 && !persist {
+            return;
+        }
+        let Some(previous) = saved.take_previous(name) else {
+            return;
+        };
+        if global {
+            self.restore_binding(name, previous);
+        } else if self.func_depth > 0 && !self.adopt_function_prefix(name) {
+            self.vars.localize_prefix(name, previous);
+        }
+    }
+
+    pub(crate) fn unset_binding(&mut self, name: &[u8]) -> Result<(), crate::vars::ReadOnly> {
+        // Unsetting the prefix exposes the caller's variable. Running
+        // unset_scoped first would remove the caller's own local scope.
+        if !self.vars.var(name).is_some_and(|v| v.readonly)
+            && let Some(caller) = self.saved_function_env.take_previous(name)
+        {
+            self.restore_binding(name, caller);
+            return Ok(());
+        }
+        self.vars.unset_scoped(name, self.shopt.localvar_unset)?;
+        if let Some(index) = self
+            .saved_function_env
+            .localized
             .iter()
-            .any(|(key, _)| key == name)
+            .position(|key| key == name)
+        {
+            self.saved_function_env.localized.swap_remove(index);
+            self.vars.export(name, true);
+        }
+        Ok(())
+    }
+
+    fn restore_binding(&mut self, name: &[u8], previous: Option<crate::vars::Var>) {
+        match previous {
+            Some(var) => *self.vars.entry(name) = var,
+            None => self.vars.remove_transient(name),
+        }
     }
 
     /// Sets assignments for the duration of one command, exported.
@@ -2790,7 +2874,7 @@ impl Shell {
     fn push_temp_assigns(&mut self, assigns: &[(Vec<u8>, Vec<u8>)]) -> TempAssignments {
         let mut saved = TempAssignments {
             vars: Vec::with_capacity(assigns.len()),
-            posix_flags: None,
+            ..TempAssignments::default()
         };
         for (k, v) in assigns {
             if k == b"POSIXLY_CORRECT" && saved.posix_flags.is_none() {
@@ -2829,12 +2913,7 @@ impl Shell {
             if k == b"IGNOREEOF" {
                 self.opts.ignoreeof = old.as_ref().is_some_and(|v| v.value.is_some());
             }
-            match old {
-                Some(var) => *self.vars.entry(&k) = var,
-                None => {
-                    let _ = self.vars.unset_raw(&k);
-                }
-            }
+            self.restore_binding(&k, old);
         }
         if restore_posix && let Some(flags) = saved.posix_flags {
             self.sync_posix_variable();

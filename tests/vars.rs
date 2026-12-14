@@ -906,3 +906,138 @@ declare -p x a b"#;
         )
     );
 }
+
+#[test]
+fn inherited_locals_keep_attributes_and_print_only_in_their_own_scope() {
+    let script = r#"declare -i n=4
+inner(){
+    local -p n
+    echo status=$?
+    local -I n+=2+3
+    local -p n
+}
+outer(){ local -I n; inner; local -p n; }
+outer
+declare -p n"#;
+    let (out, err) = run(script);
+    assert_eq!(err, "sh: line 3: local: n: not found\n");
+    assert_eq!(
+        out,
+        "status=1\ndeclare -i n=\"9\"\ndeclare -i n=\"4\"\ndeclare -i n=\"4\"\n"
+    );
+}
+
+#[test]
+fn exported_outer_values_remain_in_the_child_environment() {
+    let script = r#"export v=global
+f(){
+    local v
+    declare -p v
+    printenv v
+    unset v
+    declare -p v
+    printenv v
+}
+f
+v=temporary f"#;
+    check(
+        script,
+        "declare -x v\nglobal\ndeclare -- v\nglobal\ndeclare -x v=\"temporary\"\ntemporary\ndeclare -x v\nglobal\n",
+    );
+}
+
+#[test]
+fn prefixed_declarations_save_the_caller_binding_once() {
+    let script = r#"v=outside
+f(){
+    v=first v=second typeset -r v
+    declare -p v
+}
+f
+declare -p v
+v=call f
+declare -p v
+v=print declare -p v
+declare -p v
+v=global declare -r v
+declare -p v"#;
+    check(
+        script,
+        r#"declare -rx v="second"
+declare -- v="outside"
+declare -rx v="second"
+declare -- v="outside"
+declare -x v="print"
+declare -- v="outside"
+declare -rx v="global"
+"#,
+    );
+}
+
+#[test]
+fn unset_of_a_function_prefix_leaves_the_caller_local_in_place() {
+    let script = r#"x=global
+inner(){ unset x; declare -p x; }
+outer(){ local x=caller; x=temporary inner; local -p x; }
+outer
+declare -p x"#;
+    check(
+        script,
+        "declare -- x=\"caller\"\ndeclare -- x=\"caller\"\ndeclare -- x=\"global\"\n",
+    );
+}
+
+#[test]
+fn localizing_a_function_prefix_allows_updates_to_its_hidden_global() {
+    let script = r#"x=global
+f(){ local x; declare -g x=updated; declare -p x; }
+x=temporary f
+declare -p x"#;
+    check(
+        script,
+        "declare -x x=\"temporary\"\ndeclare -- x=\"updated\"\n",
+    );
+}
+
+#[test]
+fn posix_special_builtin_prefix_exports_the_current_binding() {
+    let script = r#"set -o posix
+v=outside
+f(){ local v; v=inside :; declare -p v; }
+f
+declare -p v"#;
+    check(
+        script,
+        "declare -x v=\"inside\"\ndeclare -- v=\"outside\"\n",
+    );
+}
+
+#[test]
+fn associative_conversion_retains_key_order_across_compound_replacements() {
+    let script = r#"x=before
+declare -A x=([one]=1 [zero]=0)
+echo "${!x[@]}"
+x=([one]=one [zero]=zero)
+echo "${!x[@]}"
+unset x
+declare -A x=([one]=one [zero]=zero)
+echo "${!x[@]}""#;
+    check(script, "zero one\nzero one\none zero\n");
+}
+
+#[test]
+fn readonly_global_rejects_both_stages_of_a_local_compound_declaration() {
+    let script = r#"readonly x=value
+f(){
+    :
+    local x=(a b)
+    echo "$? $x"
+}
+f"#;
+    let (out, err) = run(script);
+    assert_eq!(out, "1 value\n");
+    assert_eq!(
+        err,
+        "sh: line 4: x: readonly variable\nsh: line 4: local: x: readonly variable\n"
+    );
+}
