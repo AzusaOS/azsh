@@ -203,30 +203,31 @@ fn exit(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     sh.edit.exit_called = true;
     // In a trap: `$?` from before it.
     let status = sh.default_exit_status();
-    let a = if a.get(1).is_some_and(|x| x == b"--") {
-        &a[1..]
-    } else {
-        a
-    };
-    if a.len() > 2 {
-        sh.error("exit: too many arguments");
-        return Err(Flow::Exit(1));
-    }
-    let n = match num_arg(sh, "exit", a.get(1), status as i64) {
+    let args = after_options(a);
+    let n = match num_arg(sh, "exit", args.first(), status as i64) {
         Ok(n) => n,
         // As bash 5.3: the error does not exit.
         Err(_) => return Ok(2),
     };
+    check_single_arg(sh, "exit", args)?;
     Err(Flow::Exit((n & 0xff) as i32))
 }
 
 fn return_(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let args = after_options(a);
+    let status = sh.default_return_status();
+    let n = match num_arg(sh, "return", args.first(), status as i64) {
+        Ok(n) => {
+            check_single_arg(sh, "return", args)?;
+            n
+        }
+        Err(_) if sh.posix_special() => return Ok(2),
+        Err(_) => 2,
+    };
     if sh.func_depth == 0 && sh.source_depth == 0 {
         sh.error("return: can only `return' from a function or sourced script");
         return Ok(2);
     }
-    let status = sh.default_return_status();
-    let n = num_arg(sh, "return", after_options(a).first(), status as i64)?;
     Err(Flow::Return((n & 0xff) as i32))
 }
 
@@ -239,7 +240,18 @@ fn after_options(a: &[Vec<u8>]) -> &[Vec<u8>] {
     }
 }
 
-fn loop_count(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
+/// Excess operands abandon the current command. A script resumes at
+/// the next complete input line with the usage error status.
+fn check_single_arg(sh: &mut Shell, name: &str, args: &[Vec<u8>]) -> Result<(), Flow> {
+    if args.len() > 1 {
+        sh.error(format!("{name}: too many arguments"));
+        sh.usage_error = true;
+        return Err(sh.discard(true));
+    }
+    Ok(())
+}
+
+fn loop_count(sh: &mut Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
     let args = after_options(a);
     let n = num_arg(sh, name, args.first(), 1).map_err(|_| {
         if sh.specials.interactive_shell {
@@ -248,10 +260,7 @@ fn loop_count(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
             Flow::Exit(2)
         }
     })?;
-    if args.len() > 1 {
-        sh.error(format!("{name}: too many arguments"));
-        return Err(sh.discard(true));
-    }
+    check_single_arg(sh, name, args)?;
     if n < 1 {
         sh.error(format!("{name}: {n}: loop count out of range"));
         return Err(Flow::Break(0));
@@ -299,6 +308,12 @@ fn eval(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 
 fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let name = lossy(&a[0]).into_owned();
+    let invalid = || {
+        usage(&format!(
+            "{name}: usage: {name} [-p path] filename [arguments]"
+        ));
+        Ok(2)
+    };
     let mut i = 1;
     let mut search = None;
     while let Some(option) = a.get(i) {
@@ -316,7 +331,7 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     i += 1;
                     let Some(p) = a.get(i) else {
                         sh.error(format!("{name}: -p: option requires an argument"));
-                        return Ok(2);
+                        return invalid();
                     };
                     &p[..]
                 } else {
@@ -325,7 +340,7 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             }
             [b'-', opt, ..] => {
                 sh.error(format!("{name}: -{}: invalid option", *opt as char));
-                return Ok(2);
+                return invalid();
             }
             _ => break,
         }
@@ -333,7 +348,7 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     let Some(file) = a.get(i) else {
         sh.error(format!("{name}: filename argument required"));
-        return Ok(2);
+        return invalid();
     };
     if sh.opts.restricted && file.contains(&b'/') {
         sh.error(format!("{name}: {}: restricted", lossy(file)));
@@ -362,7 +377,7 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             Some(path) => path,
             None if search.is_some() || sh.opts.posix => {
                 sh.error(format!("{name}: {}: file not found", lossy(file)));
-                if sh.opts.posix && !sh.specials.interactive_shell {
+                if sh.posix_special() {
                     return Err(Flow::Exit(1));
                 }
                 return Ok(1);
@@ -376,10 +391,12 @@ fn dot(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
 }
 
 fn shift(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let n = num_arg(sh, "shift", a.get(1), 1)?;
+    let args = after_options(a);
+    let n = num_arg(sh, "shift", args.first(), 1)?;
+    check_single_arg(sh, "shift", args)?;
     if n < 0 || n as usize > sh.positional.len() {
         if n < 0 || sh.shopt.shift_verbose {
-            let count = a.get(1).map_or_else(String::new, |_| format!("{n}: "));
+            let count = args.first().map_or_else(String::new, |_| format!("{n}: "));
             sh.error(format!("shift: {count}shift count out of range"));
         }
         return Ok(1);
@@ -853,14 +870,14 @@ pub(crate) fn change_dir_as(
         }
     };
     let old = sh.vars.get(b"PWD").map(<[u8]>::to_vec);
-    let _ = sh.set_var(b"OLDPWD", old.unwrap_or_default());
-    let _ = sh.set_var(b"PWD", new_pwd.clone());
+    let old_result = sh.set_var(b"OLDPWD", old.unwrap_or_default());
+    let new_result = sh.set_var(b"PWD", new_pwd.clone());
     if print {
         let mut l = new_pwd;
         l.push(b'\n');
         out(&l);
     }
-    Ok(0)
+    Ok(i32::from(old_result.is_err() || new_result.is_err()))
 }
 
 fn cd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
@@ -1577,16 +1594,16 @@ fn parse_timeout(s: &[u8]) -> Option<std::time::Duration> {
     Some(std::time::Duration::new(secs, nanos))
 }
 
-/// `read` and `printf -v` accept a variable name or an array element.
+/// `read`, `wait -p` and `printf -v` accept a variable name or an array element.
 /// Parsing a target must not evaluate its subscript. Expand it once, at
 /// assignment time, when preceding fields may already have changed it.
 pub(crate) enum AssignmentTarget<'a> {
     Variable(&'a [u8]),
-    Element(&'a [u8], &'a [u8], crate::ast::Word),
+    Element(&'a [u8], &'a [u8], Option<crate::ast::Word>),
 }
 
 impl<'a> AssignmentTarget<'a> {
-    pub(crate) fn parse(name: &'a [u8]) -> Option<Self> {
+    pub(crate) fn parse(sh: &Shell, name: &'a [u8]) -> Option<Self> {
         if is_name(name) {
             return Some(Self::Variable(name));
         }
@@ -1594,22 +1611,25 @@ impl<'a> AssignmentTarget<'a> {
         if !is_name(base) || sub.is_empty() {
             return None;
         }
-        Some(Self::Element(
-            base,
-            sub,
-            crate::parser::parse_subscript(sub)?,
-        ))
+        let word = if sh.shopt.assoc_expand_once {
+            if sub.contains(&b']') && !sh.specials.expanded_subscripts.iter().any(|s| s == name) {
+                return None;
+            }
+            None
+        } else {
+            Some(crate::parser::parse_subscript(sub)?)
+        };
+        Some(Self::Element(base, sub, word))
     }
 
-    pub(crate) fn assign(self, sh: &mut Shell, builtin: &str, value: Vec<u8>) -> Result<(), Flow> {
+    pub(crate) fn assign(&self, sh: &mut Shell, builtin: &str, value: Vec<u8>) -> Result<(), Flow> {
         sh.assigning_builtin(builtin, |sh| match self {
             Self::Variable(name) => sh.set_var(name, value),
             Self::Element(name, raw, word) => {
                 let assoc = sh.is_assoc(name);
-                let sub = if assoc && sh.shopt.assoc_expand_once {
-                    raw.to_vec()
-                } else {
-                    sh.expand_string(&word)?
+                let sub = match word {
+                    Some(word) => sh.expand_string(word)?,
+                    None => raw.to_vec(),
                 };
                 if !assoc && matches!(sub.as_slice(), b"@" | b"*") {
                     sh.error(format!(
@@ -1641,7 +1661,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut i = 1;
     let usage = |_: &Shell| {
         crate::builtins::usage(
-            "read: usage: read [-ers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
+            "read: usage: read [-Eers] [-a array] [-d delim] [-i text] [-n nchars] [-N nchars] [-p prompt] [-t timeout] [-u fd] [name ...]",
         );
         Ok(2)
     };
@@ -1660,7 +1680,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             match c {
                 b'r' => raw = true,
                 b's' => silent = true,
-                b'e' => editor = true,
+                b'e' | b'E' => editor = true,
                 b'd' | b'n' | b'N' | b'p' | b't' | b'u' | b'i' | b'a' => {
                     let val = if k < arg.len() {
                         let v = arg[k..].to_vec();
@@ -1749,7 +1769,9 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let names = if i < a.len() { &a[i..] } else { &reply };
     let mut targets = names
         .iter()
-        .map(|n| (n, AssignmentTarget::parse(n)))
+        .map(|n| (n, AssignmentTarget::parse(sh, n)))
+        .collect::<Vec<_>>()
+        .into_iter()
         .peekable();
     // Check the first destination before consuming input. Subsequent
     // destinations are checked as each field is assigned.
@@ -2109,9 +2131,19 @@ fn command_inner(sh: &mut Shell, args: &[Vec<u8>], short: bool, verbose: bool) -
 }
 
 fn builtin(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let Some(name) = a.get(1) else { return Ok(0) };
+    let args = after_options(a);
+    let Some(name) = args.first() else {
+        return Ok(0);
+    };
+    if a[1] != b"--"
+        && let [b'-', opt, ..] = name.as_slice()
+    {
+        sh.error(format!("builtin: -{}: invalid option", *opt as char));
+        usage("builtin: usage: builtin [shell-builtin [arg ...]]");
+        return Ok(2);
+    }
     match special_enabled(sh, name).or_else(|| regular_enabled(sh, name)) {
-        Some(b) => b(sh, &a[1..]),
+        Some(b) => b(sh, args),
         None => {
             sh.error(format!("builtin: {}: not a shell builtin", lossy(name)));
             Ok(1)

@@ -642,7 +642,7 @@ pub fn printf(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     // `-v name` or `-v name[subscript]`.
     let target = match var.as_deref() {
         None => None,
-        Some(v) => match crate::builtins::AssignmentTarget::parse(v) {
+        Some(v) => match crate::builtins::AssignmentTarget::parse(sh, v) {
             Some(target) => Some(target),
             None => {
                 sh.error(format!("printf: `{}': not a valid identifier", lossy(v)));

@@ -269,7 +269,7 @@ fn unary(sh: &mut Shell, op: &[u8], arg: &[u8], expand: bool) -> Result<Option<b
 /// simply false. The subscript of `-v NAME[SUB]` is expanded and
 /// evaluated, and an arithmetic error there is the error returned.
 pub fn unary_shell(sh: &mut Shell, op: &[u8], arg: &[u8]) -> Result<Option<bool>, Flow> {
-    unary(sh, op, arg, true)
+    unary(sh, op, arg, !sh.shopt.assoc_expand_once)
 }
 
 // ---------------------------------------------------------------------
@@ -321,7 +321,7 @@ impl<'a> TestRun<'a> {
         if op == b"-t" {
             return Ok(is_terminal(self.int(arg)?));
         }
-        Ok(unary(self.sh, op, arg, true)?.unwrap_or(false))
+        Ok(unary_shell(self.sh, op, arg)?.unwrap_or(false))
     }
 
     fn binary(&mut self, a: &[u8], op: &[u8], b: &[u8]) -> TestResult {
@@ -755,7 +755,11 @@ fn eval_primary(sh: &mut Shell, p: Primary, negate: bool) -> Exec {
             if op == b"-t" && parse_int(&a).is_none() {
                 return cond_error(sh, format!("{}: integer expected", lossy(&a)));
             }
-            let v = unary(sh, op, &a, false)?.unwrap_or(false);
+            // A literal single-quoted variable reference has not yet
+            // undergone subscript expansion. Values produced by expanding
+            // other operands must not be expanded a second time.
+            let literal_ref = matches!(w.as_slice(), [WordPart::Quoted(_)]);
+            let v = unary(sh, op, &a, literal_ref)?.unwrap_or(false);
             Ok(i32::from(!v))
         }
         Primary::Binary(l, op, r) => {

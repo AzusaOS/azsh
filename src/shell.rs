@@ -27,7 +27,7 @@ pub enum Flow {
     /// expansion or a redirection failed).
     Error(i32),
     /// An error that abandons the whole command line being run, with
-    /// status 1 (bash's "discard": an arithmetic or a bad substitution
+    /// status 1, or 2 for a usage error (an arithmetic or a bad substitution
     /// error, an assignment to a read-only variable...). A script goes on
     /// with its next line, an interactive shell with its next prompt, and
     /// a subshell exits. `true`: one that also abandons the `eval`, `.`
@@ -184,6 +184,10 @@ pub struct Shell {
     pub func_depth: u32,
     /// Nesting of `.`/`source`, for `return`.
     pub source_depth: u32,
+    /// The current builtin has fatal error semantics in POSIX mode.
+    posix_special: bool,
+    /// The builtin abandoned this input line due to excess arguments.
+    pub(crate) usage_error: bool,
     /// `shopt` options.
     pub shopt: crate::shopt::ShoptOptions,
     /// The whole match and the groups of the last `[[ =~ ]]` (what
@@ -332,6 +336,8 @@ impl Shell {
             loop_depth: 0,
             func_depth: 0,
             source_depth: 0,
+            posix_special: false,
+            usage_error: false,
             shopt: crate::shopt::ShoptOptions::default(),
             rematch: Vec::new(),
             procsubs: Vec::new(),
@@ -417,6 +423,12 @@ impl Shell {
     /// Abandons the command line being run (see [`Flow::Discard`]).
     pub fn discard(&self, hard: bool) -> Flow {
         Flow::Discard(hard)
+    }
+
+    /// A directly invoked special builtin in a non-interactive POSIX
+    /// shell. A `command` prefix strips this behavior.
+    pub(crate) fn posix_special(&self) -> bool {
+        self.posix_special
     }
 
     /// An error that ends a non-interactive shell (`${x?}`, `set -u`):
@@ -567,8 +579,7 @@ impl Shell {
                     };
                     // In POSIX mode, one in `eval` or `.` ends a
                     // non-interactive shell too.
-                    let ends_shell = kind != TextKind::Nested
-                        || (self.opts.posix && !self.specials.interactive_shell);
+                    let ends_shell = kind != TextKind::Nested || self.posix_special();
                     if !ends_shell || self.opts.interactive {
                         return Ok(self.status);
                     }
@@ -807,6 +818,7 @@ impl Shell {
                 continue;
             }
             let mark = self.procsubs.len();
+            self.usage_error = false;
             let r = self.run_and_or(&item.and_or);
             if !self.job_notes.is_empty() {
                 self.show_job_notes();
@@ -815,7 +827,7 @@ impl Shell {
                 self.close_procsubs(mark);
             }
             if let Err(Flow::Discard(_)) = r {
-                self.status = 1;
+                self.status = if self.usage_error { 2 } else { 1 };
             }
             let (status, errexit_applies) = r?;
             self.status = status;
@@ -1797,7 +1809,10 @@ impl Shell {
                 .filter(|n| (1..=items.len()).contains(n))
                 .map_or_else(Vec::new, |n| items[n - 1].clone());
             if let Err(f) = self.set_var(var, choice) {
-                break Err(f);
+                break Err(match f {
+                    Flow::Error(_) if self.opts.posix => self.fatal(),
+                    f => f,
+                });
             }
             if let Some(r) = self.loop_body(body, &mut status) {
                 break r;
@@ -1839,7 +1854,9 @@ impl Shell {
             None => cmd,
         };
         let substs = self.substs_run;
-        let argv = match self.expand_words(&cmd.words) {
+        let mut subscripts = Vec::new();
+        let track = self.shopt.assoc_expand_once.then_some(&mut subscripts);
+        let argv = match self.expand_command_words(&cmd.words, track) {
             Ok(a) => a,
             Err(f) => return flow_status(f),
         };
@@ -1857,7 +1874,13 @@ impl Shell {
         }
         // `$_`: the last argument of the previous command.
         let underscore = argv.last().cloned();
+        // Commands in `eval` and `.` determine their own builtin status.
+        let outer_special = std::mem::take(&mut self.posix_special);
+        let outer_subscripts =
+            std::mem::replace(&mut self.specials.expanded_subscripts, subscripts);
         let r = self.run_argv(cmd, argv, last);
+        self.specials.expanded_subscripts = outer_subscripts;
+        self.posix_special = outer_special;
         if let Some(u) = underscore {
             let _ = self.vars.set(b"_", u);
         }
@@ -2011,6 +2034,19 @@ impl Shell {
             {
                 return self.run_exec(&cmd.redirects, &assigns, args, Some(standard));
             }
+            // A direct source or builtin eval also treats errors while
+            // loading the input as fatal. A command prefix suppresses it.
+            if self.opts.posix
+                && !self.specials.interactive_shell
+                && (name == b"source"
+                    || (name == b"builtin"
+                        && matches!(
+                            argv.get(1).map(Vec::as_slice),
+                            Some(b"source" | b"." | b"eval")
+                        )))
+            {
+                self.posix_special = true;
+            }
             return self.with_command_env(cmd, &assigns, |sh| b(sh, &argv));
         }
         let path = if name.contains(&b'/') {
@@ -2121,7 +2157,9 @@ impl Shell {
             Err(Flow::Error(n)) => return Err(Flow::Exit(n)),
             Err(f) => return Err(f),
         };
+        self.posix_special = true;
         let r = b(self, argv);
+        self.posix_special = false;
         self.restore_redirects(saved);
         match r {
             // A usage error (not the status of what `eval` or `.` ran).
@@ -2904,7 +2942,7 @@ impl Shell {
                 } else {
                     self.error(format!("{}: {}", lossy(path), sys::strerror(e)));
                 }
-                if self.opts.posix && !self.specials.interactive_shell {
+                if self.posix_special() {
                     return Err(Flow::Exit(1));
                 }
                 return Ok(1);

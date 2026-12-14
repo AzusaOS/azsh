@@ -182,6 +182,16 @@ pub(crate) fn dequote_controls(value: &mut Vec<u8>, remove_del: bool) {
 impl Shell {
     /// Expands command words into fields.
     pub fn expand_words(&mut self, words: &[Word]) -> Result<Vec<Vec<u8>>, Flow> {
+        self.expand_command_words(words, None)
+    }
+
+    /// Record already-expanded subscripts for builtins when the caller
+    /// requests it. Quoting a whole operand leaves its brackets as data.
+    pub(crate) fn expand_command_words(
+        &mut self,
+        words: &[Word],
+        mut subscripts: Option<&mut Vec<Vec<u8>>>,
+    ) -> Result<Vec<Vec<u8>>, Flow> {
         let mut out = Vec::new();
         let braces = self.opts.braceexpand;
         let words = words.iter().flat_map(|w| {
@@ -194,6 +204,11 @@ impl Shell {
         for w in words {
             if let [WordPart::Assign(a)] = w.as_slice() {
                 let text = self.decl_assign_text_with_args(a, &out)?;
+                if a.index.is_some()
+                    && let Some(list) = &mut subscripts
+                {
+                    list.push(text.clone());
+                }
                 out.push(text);
                 continue;
             }
@@ -204,8 +219,14 @@ impl Shell {
             let mut f = Fields::default();
             self.expand_parts(&w, &mut f, Ctx::Fields, false)?;
             f.finish(false);
+            let start = out.len();
             for (text, pat) in f.done {
                 self.glob_field(text, &pat, &mut out)?;
+            }
+            if let Some(list) = &mut subscripts
+                && matches!(w.first(), Some(WordPart::Lit(prefix)) if prefix.contains(&b'['))
+            {
+                list.extend_from_slice(&out[start..]);
             }
         }
         Ok(out)
@@ -801,9 +822,9 @@ impl Shell {
                                 && self.vars.var(name).is_some_and(|var| {
                                     var.nameref && var.scalar().is_none_or(<[u8]>::is_empty)
                                 });
-                            match &t.index {
-                                None if is_name(name) => self.assign_scalar(name, v, false)?,
-                                Some(Sel::Text(sub)) => self.assign_element(name, sub, v, false)?,
+                            let assigned = match &t.index {
+                                None if is_name(name) => self.assign_scalar(name, v, false),
+                                Some(Sel::Text(sub)) => self.assign_element(name, sub, v, false),
                                 _ => {
                                     self.error(format!(
                                         "${}: cannot assign in this way",
@@ -811,7 +832,11 @@ impl Shell {
                                     ));
                                     return Err(self.discard(false));
                                 }
-                            }
+                            };
+                            assigned.map_err(|err| match err {
+                                Flow::Error(_) => self.discard_posix_fatal(),
+                                other => other,
+                            })?;
                             // The value as stored (attributes applied).
                             let v = if binds_ref {
                                 PVal::One(

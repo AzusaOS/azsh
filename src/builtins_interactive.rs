@@ -170,7 +170,7 @@ pub fn history(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     }
     if rest.len() > 1 {
         sh.error("history: too many arguments");
-        return Ok(1);
+        return Ok(2);
     }
     let h = &sh.edit.history;
     let count = match rest.first() {

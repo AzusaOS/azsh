@@ -604,6 +604,9 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
     for arg in args {
         match declare_one(sh, arg, &attrs, mode, global, &compound, &bname) {
             Ok(()) => {}
+            Err(Flow::Error(n)) if sh.posix_special() && sh.no_errexit == 0 => {
+                return Err(Flow::Exit(n));
+            }
             Err(Flow::Error(n)) => status = n,
             Err(f) => return Err(f),
         }
@@ -1013,8 +1016,17 @@ fn declare_one(
                     sh.error(format!("{}[]: bad array subscript", lossy(name)));
                     return Err(Flow::Error(1));
                 }
-                let sub = sh.expand_element_subscript(name, sub)?;
-                sh.assign_element(name, &sub, val.to_vec(), append)
+                if sh
+                    .specials
+                    .expanded_subscripts
+                    .iter()
+                    .any(|word| word == arg)
+                {
+                    sh.assign_element(name, sub, val.to_vec(), append)
+                } else {
+                    let sub = sh.expand_element_subscript(name, sub)?;
+                    sh.assign_element(name, &sub, val.to_vec(), append)
+                }
             } else {
                 sh.assign_scalar(name, val.to_vec(), append)
             }
@@ -1094,6 +1106,9 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         if !valid {
             if vars_only {
                 sh.error(format!("unset: `{}': not a valid identifier", lossy(name)));
+                if sh.posix_special() && sh.no_errexit == 0 {
+                    return Err(Flow::Exit(1));
+                }
                 status = 1;
             }
             continue;
@@ -1121,6 +1136,9 @@ pub fn unset(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         match sh.unset_var(name) {
             Ok(()) => {}
+            Err(Flow::Error(n)) if sh.posix_special() && sh.no_errexit == 0 => {
+                return Err(Flow::Exit(n));
+            }
             Err(Flow::Error(n)) => status = n,
             Err(f) => return Err(f),
         }

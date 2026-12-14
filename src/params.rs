@@ -65,6 +65,9 @@ pub struct Specials {
     /// Arguments of declaration builtins that were written as array
     /// assignments (`declare a=(...)`), as passed to the builtin.
     pub compound_args: Vec<Vec<u8>>,
+    /// Builtin operands whose subscript was written directly and has
+    /// already been expanded by the command's word expander.
+    pub(crate) expanded_subscripts: Vec<Vec<u8>>,
     /// The shell's own name (its `argv[0]`): an interactive shell's
     /// messages start with it.
     pub shell_name: Vec<u8>,
@@ -135,6 +138,7 @@ impl Default for Specials {
             frames: Vec::new(),
             source: Vec::new(),
             compound_args: Vec::new(),
+            expanded_subscripts: Vec::new(),
             shell_name: b"azsh".to_vec(),
             interactive_shell: false,
             input_name: None,
@@ -687,8 +691,8 @@ impl Shell {
             for name in list.split(|&c| c == b':') {
                 if set_o {
                     crate::builtins::enable_option(self, name);
-                } else if let Some(o) = self.shopt.get_mut(name) {
-                    *o = true;
+                } else {
+                    self.shopt.set(name, true);
                 }
             }
         }

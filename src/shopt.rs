@@ -27,6 +27,20 @@ macro_rules! shopt_options {
         }
 
         impl ShoptOptions {
+            /// `array_expand_once` and its older spelling select one option.
+            pub(crate) fn set(&mut self, name: &[u8], value: bool) -> bool {
+                if matches!(name, b"array_expand_once" | b"assoc_expand_once") {
+                    self.array_expand_once = value;
+                    self.assoc_expand_once = value;
+                    true
+                } else if let Some(flag) = self.get_mut(name) {
+                    *flag = value;
+                    true
+                } else {
+                    false
+                }
+            }
+
             /// The names of all options, sorted as `shopt` lists them.
             pub const NAMES: &'static [&'static str] = &[$($name,)*];
 
@@ -234,12 +248,12 @@ pub fn shopt(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                         status = 1;
                     }
                 } else {
-                    match sh.shopt.get_mut(n) {
-                        Some(_) if n == b"extdebug" => sh.set_extdebug(set),
+                    match n.as_slice() {
+                        b"extdebug" => sh.set_extdebug(set),
                         // Read-only: they tell how the shell started.
-                        Some(_) if n == b"login_shell" || n == b"restricted_shell" => {}
-                        Some(f) => *f = set,
-                        None => {
+                        b"login_shell" | b"restricted_shell" => {}
+                        name if sh.shopt.set(name, set) => {}
+                        _ => {
                             sh.error(format!("shopt: {}: invalid shell option name", lossy(n)));
                             status = 1;
                         }

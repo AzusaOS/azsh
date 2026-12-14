@@ -463,3 +463,55 @@ a=( [$'x\001y\177z']=v )"#);
     assert_ne!(code, 0);
     assert!(err.contains("xy\x7fz: arithmetic syntax error"), "{err}");
 }
+
+#[test]
+fn command_prefix_suppresses_posix_special_builtin_errors() {
+    let (out, err, code) = run(r#"set -o posix
+command eval '(' || echo eval
+command . /missing-path-azsh-no-such-file || echo dot
+command readonly bad-name || echo readonly
+command shift -- 10 || echo shift
+command builtin -- echo done"#);
+    assert_eq!(
+        (out.as_str(), code),
+        ("eval\ndot\nreadonly\nshift\ndone\n", 0),
+        "{err}"
+    );
+    assert!(err.contains("shift: 10: shift count out of range"));
+}
+
+#[test]
+fn numeric_builtin_usage_errors_preserve_status_in_scripts() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_azsh"))
+        .arg("--system-path")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for name in ["exit", "return", "shift", "break", "continue"] {
+        writeln!(
+            input,
+            "for i in once; do {name} 1 2; echo skipped; done\necho $?"
+        )
+        .unwrap();
+    }
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"2\n2\n2\n2\n2\n");
+    assert_eq!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .matches("too many arguments")
+            .count(),
+        5
+    );
+
+    let (out, err, code) = run(r#"f() { return invalid; echo skipped; }; f; echo $?"#);
+    assert_eq!((out.as_str(), code), ("2\n", 0), "{err}");
+}

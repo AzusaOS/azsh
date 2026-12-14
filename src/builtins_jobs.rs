@@ -2,6 +2,7 @@
 //! `suspend`, `wait`, `kill`, `ulimit`, `times` (`trap` is in
 //! [`crate::trap`]).
 
+use crate::builtins::AssignmentTarget;
 use crate::jobs::{JobState, ProcState};
 use crate::shell::{Exec, Shell, lossy};
 use crate::sys::{self, sig};
@@ -501,20 +502,25 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         }
         i += 1;
     }
-    if let Some(v) = &pvar {
-        if !crate::parser::is_name(v) {
+    let pvar = if let Some(v) = &pvar {
+        let Some(target) = AssignmentTarget::parse(sh, v) else {
             sh.error(format!("wait: `{}': not a valid identifier", lossy(v)));
             return Ok(1);
-        }
-        if sh.vars.unset(v).is_err() {
+        };
+        // Only a plain variable is cleared up front. An array subscript
+        // is evaluated once, when the completed pid is available.
+        if matches!(target, AssignmentTarget::Variable(_)) && sh.vars.unset(v).is_err() {
             sh.error(format!(
                 "wait: {}: cannot unset: readonly variable",
                 lossy(v)
             ));
             return Ok(1);
         }
-    }
-    if let Some(st) = wait_inherited(sh, any, &a[i..], pvar.as_deref()) {
+        Some(target)
+    } else {
+        None
+    };
+    if let Some(st) = wait_inherited(sh, any, &a[i..], pvar.as_ref()) {
         return st;
     }
     // The parent's jobs are not this child's to wait for.
@@ -524,7 +530,7 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let args = &a[i..];
 
     if any {
-        return wait_any(sh, args, untraced, pvar.as_deref());
+        return wait_any(sh, args, untraced, pvar.as_ref());
     }
 
     if args.is_empty() {
@@ -588,7 +594,7 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     if let Some(&(_, st)) = sh.jobs.saved.iter().rev().find(|(p, _)| *p == pid) {
                         status = st;
                         if let Some(v) = &pvar {
-                            sh.set_var(v, pid.to_string())?;
+                            v.assign(sh, "wait", pid.to_string().into_bytes())?;
                         }
                     } else {
                         sh.error(format!("wait: pid {pid} is not a child of this shell"));
@@ -622,7 +628,7 @@ fn wait_for(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     && let Some(job) = sh.jobs.get(id)
                 {
                     let shown = pid.unwrap_or_else(|| job.procs.last().map_or(0, |p| p.pid));
-                    sh.set_var(v, shown.to_string())?;
+                    v.assign(sh, "wait", shown.to_string().into_bytes())?;
                 }
                 if sh.jobs.get(id).is_some_and(|j| j.state() == JobState::Done)
                     && let Some(job) = sh.jobs.remove(id)
@@ -647,7 +653,7 @@ fn wait_inherited(
     sh: &mut Shell,
     any: bool,
     args: &[Vec<u8>],
-    pvar: Option<&[u8]>,
+    pvar: Option<&AssignmentTarget<'_>>,
 ) -> Option<Exec> {
     if !sh.jobs_inherited || !sh.in_comsub {
         return None;
@@ -661,7 +667,7 @@ fn wait_inherited(
         .map(|p| p.pid)?;
     let status = if any {
         if let Some(v) = pvar
-            && let Err(f) = sh.set_var(v, first.to_string())
+            && let Err(f) = v.assign(sh, "wait", first.to_string().into_bytes())
         {
             return Some(Err(f));
         }
@@ -682,7 +688,12 @@ fn wait_inherited(
 }
 
 /// `wait -n`: the next job (of `args`, or any) to end.
-fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]>) -> Exec {
+fn wait_any(
+    sh: &mut Shell,
+    args: &[Vec<u8>],
+    untraced: bool,
+    pvar: Option<&AssignmentTarget<'_>>,
+) -> Exec {
     let mut ids = Vec::new();
     let mut substitutions = Vec::new();
     if args.is_empty() {
@@ -719,7 +730,7 @@ fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]
                     && let Some(&(_, st)) = sh.jobs.saved.iter().rev().find(|&&(q, _)| q == p)
                 {
                     if let Some(v) = pvar {
-                        sh.set_var(v, p.to_string())?;
+                        v.assign(sh, "wait", p.to_string().into_bytes())?;
                     }
                     return Ok(st);
                 }
@@ -770,7 +781,7 @@ fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]
             && let Some(&(_, st)) = sh.jobs.saved.iter().rev().find(|(p, _)| *p == pid)
         {
             if let Some(v) = pvar {
-                sh.set_var(v, pid.to_string())?;
+                v.assign(sh, "wait", pid.to_string().into_bytes())?;
             }
             return Ok(st);
         }
@@ -785,7 +796,7 @@ fn wait_any(sh: &mut Shell, args: &[Vec<u8>], untraced: bool, pvar: Option<&[u8]
         j.changed = false;
     }
     if let Some(v) = pvar {
-        sh.set_var(v, pid.to_string())?;
+        v.assign(sh, "wait", pid.to_string().into_bytes())?;
     }
     Ok(status)
 }

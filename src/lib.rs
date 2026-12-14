@@ -741,16 +741,14 @@ fn start_option(sh: &mut Shell, o: StartOpt) -> bool {
             };
             true
         }
-        StartOpt::Set(name, on, true) => match sh.shopt.get_mut(&name) {
-            Some(f) => {
-                *f = on;
+        StartOpt::Set(name, on, true) => {
+            if sh.shopt.set(&name, on) {
                 true
-            }
-            None => {
+            } else {
                 sh.error(format!("{}: invalid shell option name", lossy(&name)));
                 false
             }
-        },
+        }
         StartOpt::Set(name, true, false) if name == b"m" || name == b"monitor" => {
             // An interactive shell turns it on later anyway.
             if !sh.opts.interactive {

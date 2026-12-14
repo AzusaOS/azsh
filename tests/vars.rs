@@ -709,3 +709,70 @@ mapfile ''"#;
          sh: line 12: mapfile: empty array variable name\n"
     );
 }
+
+#[test]
+fn array_expansion_options_are_aliases_for_builtin_destinations() {
+    let script = r#"shopt -s array_expand_once
+shopt -p array_expand_once assoc_expand_once
+declare -A m
+k=key
+printf -v 'm[$k]' fmt
+read 'm[$k]' <<< read
+echo "${m['$k']}"
+x=']'
+printf -v m[$x] bracket
+echo "${m[$x]}"
+i=2
+declare 'a[$i]=ok'
+echo "${a[2]}"
+( test -v 'a[$i]'; echo skipped ) 2>/dev/null
+echo "$?"
+[[ -v 'a[$i]' ]]
+echo "$?"
+shopt -u assoc_expand_once
+shopt -p array_expand_once assoc_expand_once
+test -v 'a[$i]'
+echo "$?""#;
+    assert_eq!(
+        run(script),
+        (
+            "shopt -s array_expand_once\nshopt -s assoc_expand_once\nread\nbracket\nok\n1\n0\nshopt -u array_expand_once\nshopt -u assoc_expand_once\n0\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn wait_accepts_indexed_and_associative_pid_destinations() {
+    let script = r#"a=(left middle right)
+i=1
+: & p=$!
+wait -p 'a[i++]' "$p"
+echo "$? $i ${a[0]} ${a[2]} $((a[1]==p))"
+declare -A m
+k=key
+: & p=$!
+wait -p 'm[$k]' "$p"
+echo "$? $((m[key]==p))"
+"#;
+    assert_eq!(
+        run(script),
+        ("0 2 left right 1\n0 1\n".into(), String::new())
+    );
+}
+
+#[test]
+fn posix_errors_on_direct_special_builtins() {
+    for cmd in [
+        "export bad-name",
+        "readonly bad-name",
+        "unset -v bad-name",
+        "unset -v BASH_SOURCE",
+    ] {
+        let (out, err) = run(&format!(
+            "set -o posix; command {cmd}; echo after; {cmd}; echo skipped"
+        ));
+        assert_eq!(out, "after\n", "{cmd}: {err}");
+        assert_eq!(err.lines().count(), 2, "{cmd}: {err}");
+    }
+}
