@@ -139,11 +139,18 @@ Interactive non-login shells read `$HOME/.azshrc`. Login shells read
 On explicit exit or logout, and when an interactive login session ends,
 a login shell reads `$HOME/.azsh_logout`. When invoked as `bash` or
 `rbash` it reads `$HOME/.bash_logout` instead.
-History goes to `$HOME/.azsh_history`. Interactive POSIX shells use `$ENV`
+Interactive POSIX shells use `$ENV`
 for the rc file. Noninteractive shells outside POSIX mode read `$BASH_ENV`
 before the script. Startup files see the invocation's arguments. Printing
 and string extraction skip startup files and execute no input commands,
 whether input comes from `-c`, a file or standard input.
+
+Interactive history defaults to `$HOME/.azsh_history`. Scripts have no
+default history file. To load and save history in a script, set `HISTFILE`
+before `set -o history`. Use `set -H` on a separate line to enable history
+expansion in subsequent commands. For example, `!!` repeats the previous
+command and `!$` selects its last word. Here-document bodies skip history
+expansion. New history files use mode `0600`, subject to your umask.
 
 ## Compatibility and tests
 
@@ -212,6 +219,8 @@ applet reference.
   Ctrl-Z, `jobs`, `fg`, `bg`, `disown`, `suspend`, `wait -n/-f/-p`,
   signal traps, `EXIT`, `ERR`, `DEBUG` and `RETURN`. During a trap,
   `BASH_TRAPSIG` holds the signal or event number.
+  When a function exits the shell, its arguments and local variables
+  remain visible to the `EXIT` trap.
 - **Interactive features** include Emacs and vi editing, `bind`, inputrc,
   search, undo, UTF-8 and wide characters, history and programmable
   completion. Command completion includes apkg providers.

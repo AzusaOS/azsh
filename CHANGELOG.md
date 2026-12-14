@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [migration note](docs/embedding.md#function-locations-in-the-syntax-tree).
 - Login shells invoked as `bash` or `rbash` read `~/.bash_logout`.
   Other invocation names keep `~/.azsh_logout`.
+- Scripts can opt into history with `set -o history` and use `set -H`
+  for event and word expansion. New history files are private. Rewriting
+  an existing regular history file preserves other hard links.
 
 ### Fixed
 
@@ -26,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repeated `time` prefixes and temporary POSIX option changes.
 - Match POSIX collating symbols, preserve multibyte IFS characters in
   `read` and handle Big5 escape output and character boundaries.
+- Restore redirections and signal handlers when a failed `exec` returns.
+  Respect file limits when allocating named descriptors.
+- Honor local option restoration for `IGNOREEOF` and preserve function
+  scope for `EXIT` traps. Maintain variable attributes across temporary
+  assignments and local declarations.
+- Match here-document delimiters after joining continued lines and
+  isolate pending documents from nested command substitutions.
 
 ## [0.3.0](https://github.com/AzusaOS/azsh/compare/v0.2.0...v0.3.0) - 2026-12-14
 
