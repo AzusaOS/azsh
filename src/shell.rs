@@ -1914,7 +1914,7 @@ impl Shell {
             self.trace(&assigns, &argv);
         }
         let name = argv[0].as_slice();
-        let special = name == b"exec" || builtins::special_enabled(self, name).is_some();
+        let special = builtins::special_enabled(self, name).is_some();
         let assigns = self.drop_readonly_assigns(assigns, special)?;
 
         // POSIXLY_CORRECT on a special builtin takes effect early
@@ -1931,8 +1931,8 @@ impl Shell {
                 result
             });
         }
-        if name == b"exec" {
-            return self.run_exec(cmd, &assigns, &argv[1..]);
+        if name == b"exec" && special {
+            return self.run_exec(&cmd.redirects, &assigns, &argv[1..], None);
         }
         if let Some(b) = builtins::special_enabled(self, name) {
             // Assignments before a special builtin stay, in POSIX mode.
@@ -1973,6 +1973,13 @@ impl Shell {
             return self.with_redirects(&cmd.redirects, |sh| b(sh, &argv));
         }
         if let Some(b) = builtins::regular_enabled(self, name) {
+            if name == b"command"
+                && let Some((args, standard)) = builtins::command_exec(&argv)
+                && !(standard && self.opts.restricted)
+                && builtins::special_enabled(self, b"exec").is_some()
+            {
+                return self.run_exec(&cmd.redirects, &assigns, args, Some(standard));
+            }
             return self.with_command_env(cmd, &assigns, |sh| b(sh, &argv));
         }
         let path = if name.contains(&b'/') {
@@ -2285,11 +2292,14 @@ impl Shell {
         Ok(status)
     }
 
-    fn run_exec(
+    /// A `command` prefix suppresses special builtin semantics. Its
+    /// `-p` flag selects the standard search path for this lookup only.
+    pub(crate) fn run_exec(
         &mut self,
-        cmd: &SimpleCommand,
+        redirects: &[Redirect],
         assigns: &[(Vec<u8>, Vec<u8>)],
         args: &[Vec<u8>],
+        command_prefix: Option<bool>,
     ) -> Exec {
         // exec [-cl] [-a name] [command [arguments]]
         let mut clear_env = false;
@@ -2340,9 +2350,10 @@ impl Shell {
             self.error("exec: restricted");
             return Ok(1);
         }
-        if let Err(f) = self.apply_redirects(&cmd.redirects, false) {
+        if let Err(f) = self.apply_redirects(redirects, false) {
             // A special builtin: POSIX mode ends the shell.
             if let Flow::Error(n) = f
+                && command_prefix.is_none()
                 && self.opts.posix
                 && !self.specials.interactive_shell
             {
@@ -2352,7 +2363,7 @@ impl Shell {
         }
         let Some(name) = args.first() else {
             // Assignments stay, in POSIX mode only.
-            if self.opts.posix {
+            if command_prefix.is_none() && self.opts.posix {
                 for (k, v) in assigns {
                     self.set_var(k, v.clone())?;
                 }
@@ -2361,6 +2372,9 @@ impl Shell {
         };
         let path = if name.contains(&b'/') {
             Some(name.clone())
+        } else if command_prefix == Some(true) {
+            self.resolver
+                .lookup(name, builtins::STD_PATH, false, true, false)
         } else {
             self.resolve_for_exec(name, assigns)
         };

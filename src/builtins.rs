@@ -21,6 +21,9 @@ pub fn special(name: &[u8]) -> Option<Builtin> {
         b"break" => break_,
         b"continue" => continue_,
         b"eval" => eval,
+        // A direct exec also gets the simple command's redirections in
+        // run_argv. A nested `builtin exec` uses the enclosing redirects.
+        b"exec" => |sh, a| sh.run_exec(&[], &[], &a[1..], None),
         b"exit" => exit,
         b"export" => crate::builtins_vars::export,
         b"readonly" => crate::builtins_vars::readonly,
@@ -1120,7 +1123,7 @@ fn classify_all(
         if KEYWORDS.contains(&name) {
             found.push(Kind::Keyword);
         }
-        let special = special_enabled(sh, name).is_some() || name == b"exec";
+        let special = special_enabled(sh, name).is_some();
         if special && sh.opts.posix {
             found.push(Kind::Special);
         }
@@ -1950,7 +1953,16 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     Ok(status)
 }
 
-fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+pub(crate) const STD_PATH: &[u8] = b"/bin:/usr/bin:/sbin:/usr/sbin";
+
+struct CommandOptions<'a> {
+    short: bool,
+    verbose: bool,
+    default_path: bool,
+    args: &'a [Vec<u8>],
+}
+
+fn command_options(a: &[Vec<u8>]) -> Result<CommandOptions<'_>, u8> {
     let mut i = 1;
     let (mut short, mut verbose, mut default_path) = (false, false, false);
     while let Some(arg) = a.get(i) {
@@ -1966,16 +1978,48 @@ fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                 b'v' => short = true,
                 b'V' => verbose = true,
                 b'p' => default_path = true,
-                _ => {
-                    sh.error(format!("command: -{}: invalid option", c as char));
-                    crate::builtins::usage("command: usage: command [-pVv] command [arg ...]");
-                    return Ok(2);
-                }
+                _ => return Err(c),
             }
         }
         i += 1;
     }
-    let args = &a[i..];
+    Ok(CommandOptions {
+        short,
+        verbose,
+        default_path,
+        args: &a[i..],
+    })
+}
+
+/// A chain of `command` prefixes still lets `exec` keep its redirects.
+/// A lookup (`-v` or `-V`) or a usage error never does.
+pub(crate) fn command_exec(mut a: &[Vec<u8>]) -> Option<(&[Vec<u8>], bool)> {
+    let mut standard = false;
+    while a.first()?.as_slice() == b"command" {
+        let opts = command_options(a).ok()?;
+        if opts.short || opts.verbose {
+            return None;
+        }
+        standard |= opts.default_path;
+        a = opts.args;
+    }
+    (a[0] == b"exec").then_some((&a[1..], standard))
+}
+
+fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
+    let CommandOptions {
+        short,
+        verbose,
+        default_path,
+        args,
+    } = match command_options(a) {
+        Ok(opts) => opts,
+        Err(c) => {
+            sh.error(format!("command: -{}: invalid option", c as char));
+            usage("command: usage: command [-pVv] command [arg ...]");
+            return Ok(2);
+        }
+    };
     if args.is_empty() {
         return Ok(0);
     }
@@ -1983,7 +2027,6 @@ fn command(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         sh.error("command: -p: restricted");
         return Ok(1);
     }
-    const STD_PATH: &[u8] = b"/bin:/usr/bin:/sbin:/usr/sbin";
     let saved_path = if default_path {
         let old = sh.vars.get(b"PATH").map(<[u8]>::to_vec);
         if sh.vars.set(b"PATH", STD_PATH).is_ok() {

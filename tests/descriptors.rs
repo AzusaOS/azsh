@@ -177,3 +177,26 @@ cat file"#);
         ("3\nfirst\nsecond\n99999999999999999999999\n", "", 0)
     );
 }
+
+#[test]
+fn command_exec_keeps_redirections_without_special_builtin_assignments() {
+    let (out, err, status) = run(r#"set -o posix
+value=old
+value=new command -- command -p exec 9>log
+echo "$value" >&9
+command -v exec >query
+echo visible
+cat log query
+builtin exec 8>temporary
+{ echo bad >&8; } 2>/dev/null || echo closed
+command exec 9>&-"#);
+    assert_eq!(err, "");
+    assert_eq!(status, 0);
+    assert_eq!(out, "visible\nold\nexec\nclosed\n");
+}
+
+#[test]
+fn command_exec_honors_the_standard_search_path() {
+    let (out, err, status) = run("PATH=/missing command -p exec sh -c 'echo \"$PATH\"'");
+    assert_eq!((out.as_str(), err.as_str(), status), ("/missing\n", "", 0));
+}
