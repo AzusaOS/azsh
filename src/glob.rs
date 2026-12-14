@@ -338,6 +338,95 @@ enum Tok {
     Group(Ext, Vec<usize>),
 }
 
+/// POSIX portable character names in collating symbols and equivalence
+/// classes. A single literal character is also a valid symbol.
+fn collating_symbol(name: &[u8]) -> u32 {
+    if !name.is_empty() {
+        let (c, length) = decode_at(name, 0);
+        if length == name.len() {
+            return c;
+        }
+    }
+    u32::from(match name {
+        b"alert" => 7,
+        b"backspace" => 8,
+        b"tab" => b'\t',
+        b"newline" => b'\n',
+        b"vertical-tab" => 11,
+        b"form-feed" => 12,
+        b"carriage-return" => b'\r',
+        b"space" => b' ',
+        b"exclamation-mark" => b'!',
+        b"quotation-mark" => b'"',
+        b"number-sign" => b'#',
+        b"dollar-sign" => b'$',
+        b"percent-sign" => b'%',
+        b"ampersand" => b'&',
+        b"apostrophe" => b'\'',
+        b"left-parenthesis" => b'(',
+        b"right-parenthesis" => b')',
+        b"asterisk" => b'*',
+        b"plus-sign" => b'+',
+        b"comma" => b',',
+        b"hyphen" | b"hyphen-minus" => b'-',
+        b"period" | b"full-stop" => b'.',
+        b"slash" | b"solidus" => b'/',
+        b"zero" => b'0',
+        b"one" => b'1',
+        b"two" => b'2',
+        b"three" => b'3',
+        b"four" => b'4',
+        b"five" => b'5',
+        b"six" => b'6',
+        b"seven" => b'7',
+        b"eight" => b'8',
+        b"nine" => b'9',
+        b"colon" => b':',
+        b"semicolon" => b';',
+        b"less-than-sign" => b'<',
+        b"equals-sign" => b'=',
+        b"greater-than-sign" => b'>',
+        b"question-mark" => b'?',
+        b"commercial-at" => b'@',
+        b"left-square-bracket" => b'[',
+        b"backslash" | b"reverse-solidus" => b'\\',
+        b"right-square-bracket" => b']',
+        b"circumflex" | b"circumflex-accent" => b'^',
+        b"underscore" => b'_',
+        b"grave-accent" => b'`',
+        b"left-brace" | b"left-curly-bracket" => b'{',
+        b"vertical-line" => b'|',
+        b"right-brace" | b"right-curly-bracket" => b'}',
+        b"tilde" => b'~',
+        b"DEL" => 127,
+        // An unknown symbol matches no character. As an endpoint it
+        // sorts after all characters, including undecodable bytes.
+        _ => return u32::MAX,
+    })
+}
+
+fn bracket_element(pat: &[u8], i: usize) -> Option<(Item, usize)> {
+    let b = *pat.get(i)?;
+    if b == b'['
+        && let Some(&kind @ (b':' | b'=' | b'.')) = pat.get(i + 1)
+    {
+        let rest = &pat[i + 2..];
+        if let Some(end) = rest.windows(2).position(|w| w == [kind, b']']) {
+            let name = &rest[..end];
+            let item = if kind == b':' {
+                Item::Class(Named::parse(name))
+            } else {
+                Item::Char(collating_symbol(name))
+            };
+            return Some((item, i + end + 4));
+        }
+    }
+    let start = i + usize::from(b == b'\\');
+    pat.get(start)?;
+    let (c, n) = decode_at(pat, start);
+    Some((Item::Char(c), start + n))
+}
+
 /// Parses a bracket expression at `pat[i..]` (just after `[`). Returns it
 /// and the index after `]`, or `None` if it is not closed.
 fn parse_bracket(pat: &[u8], mut i: usize) -> Option<(Bracket, usize)> {
@@ -353,57 +442,22 @@ fn parse_bracket(pat: &[u8], mut i: usize) -> Option<(Bracket, usize)> {
             return Some((Bracket { negate, items }, i + 1));
         }
         first = false;
-        if b == b'['
-            && let Some(&kind @ (b':' | b'=' | b'.')) = pat.get(i + 1)
+        let (item, next) = bracket_element(pat, i)?;
+        // A class or equivalence class is a set, not a range endpoint.
+        if let Item::Char(lo) = item
+            && !pat[i..].starts_with(b"[=")
+            && pat.get(next) == Some(&b'-')
+            && pat.get(next + 1).is_some_and(|&x| x != b']')
         {
-            let rest = &pat[i + 2..];
-            if let Some(end) = rest.windows(2).position(|w| w[0] == kind && w[1] == b']') {
-                let inner = &rest[..end];
-                i += 2 + end + 2;
-                if kind == b':' {
-                    items.push(Item::Class(Named::parse(inner)));
-                } else if !inner.is_empty() {
-                    let (c, n) = decode_at(inner, 0);
-                    if n == inner.len() {
-                        items.push(Item::Char(c));
-                    } else {
-                        // A multi-character collating element: matches
-                        // nothing here.
-                        items.push(Item::Class(Named::Invalid));
-                    }
-                }
-                continue;
-            }
-        }
-        let (lo, next) = if b == b'\\' {
-            pat.get(i + 1)?;
-            let (c, n) = decode_at(pat, i + 1);
-            (c, i + 1 + n)
-        } else {
-            let (c, n) = decode_at(pat, i);
-            (c, i + n)
-        };
-        if pat.get(next) == Some(&b'-') && pat.get(next + 1).is_some_and(|&x| x != b']') {
-            let (hi, after) = if pat[next + 1] == b'\\' {
-                pat.get(next + 2)?;
-                let (c, n) = decode_at(pat, next + 2);
-                (c, next + 2 + n)
-            } else if pat[next + 1] == b'['
-                && matches!(pat.get(next + 2), Some(b'.' | b'='))
-                && let Some(end) = pat[next + 3..]
-                    .windows(2)
-                    .position(|w| w[0] == pat[next + 2] && w[1] == b']')
-                && end > 0
+            let (hi, after) = bracket_element(pat, next + 1)?;
+            if let Item::Char(hi) = hi
+                && !pat[next + 1..].starts_with(b"[=")
             {
-                (decode_at(pat, next + 3).0, next + 3 + end + 2)
-            } else {
-                let (c, n) = decode_at(pat, next + 1);
-                (c, next + 1 + n)
-            };
-            items.push(Item::Range(lo, hi));
+                items.push(Item::Range(lo, hi));
+            }
             i = after;
         } else {
-            items.push(Item::Char(lo));
+            items.push(item);
             i = next;
         }
     }
@@ -1001,7 +1055,10 @@ fn components(pat: &[u8], extglob: bool) -> Vec<&[u8]> {
         match pat[i] {
             // A quoted `/` still separates.
             b'\\' if depth == 0 && pat.get(i + 1) == Some(&b'/') => {
-                out.push(&pat[start..i]);
+                // A pattern matched against directory entries retains a
+                // trailing backslash. A literal path is unescaped first.
+                let end = i + usize::from(has_magic_with(&pat[start..i], extglob));
+                out.push(&pat[start..end]);
                 start = i + 2;
                 i += 1;
             }
@@ -1300,6 +1357,15 @@ mod tests {
             ("?", "é", true),
             ("[é]", "é", true),
             ("[[.a.]]b", "ab", true),
+            ("[[.a.]-[.z.]]", "p", true),
+            ("[[.zero.]-[.nine.]]", "4", true),
+            ("[[.hyphen.]-9]", "-", true),
+            ("[[.space.][.tab.]]", "\t", true),
+            ("[[.unknown.]b]", "b", true),
+            ("[[.unknown.]-[.z.]]", "c", false),
+            ("[[.a.]-[.Z.]]", "a", false),
+            ("[[=space=]]", " ", true),
+            ("[[=a=]-[=z=]]", "g", false),
             ("[[=a=]]", "a", true),
             ("[", "[", true),
             ("[a", "[a", true),

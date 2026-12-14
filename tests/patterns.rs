@@ -454,3 +454,17 @@ fn globsort() {
          make_cmd.o mksignames mksyntax ac ab aa\n9 10 100 aa ab ac\n100 10 9\n10 100 9\n"
     );
 }
+
+#[test]
+fn slash_after_a_backslash_in_a_glob_component() {
+    let dir = tree("slash-in-component");
+    let (stdout, stderr, status) = run_in(
+        &dir,
+        r#"bs=\\
+echo d${bs}/e/f/*.c
+echo [d]${bs}/e/f/*.c"#,
+    );
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, "d/e/f/3.c\n[d]\\/e/f/*.c\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
