@@ -1183,3 +1183,26 @@ fn enable_special_listing_and_option_terminator() {
     assert_eq!(err, "");
     assert_eq!(status, 0);
 }
+
+#[test]
+fn invalid_loop_counts_unwind_instead_of_running_the_rest_of_the_body() {
+    for cmd in ["break", "continue"] {
+        check(
+            &format!(
+                "for i in a b; do while :; do echo $i; {cmd} 0; echo bad; break; done; echo bad; done; echo status $?"
+            ),
+            "a\nstatus 1\n",
+            0,
+        );
+        check(
+            &format!("for i in a b; do {cmd} bad; done; echo bad"),
+            "",
+            2,
+        );
+        check(
+            &format!("for i in a b; do {cmd} 1 2; done; echo bad"),
+            "",
+            1,
+        );
+    }
+}

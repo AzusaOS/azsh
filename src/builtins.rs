@@ -242,10 +242,21 @@ fn after_options(a: &[Vec<u8>]) -> &[Vec<u8>] {
 }
 
 fn loop_count(sh: &Shell, name: &str, a: &[Vec<u8>]) -> Result<u32, Flow> {
-    let n = num_arg(sh, name, after_options(a).first(), 1)?;
+    let args = after_options(a);
+    let n = num_arg(sh, name, args.first(), 1).map_err(|_| {
+        if sh.specials.interactive_shell {
+            sh.discard(true)
+        } else {
+            Flow::Exit(2)
+        }
+    })?;
+    if args.len() > 1 {
+        sh.error(format!("{name}: too many arguments"));
+        return Err(sh.discard(true));
+    }
     if n < 1 {
         sh.error(format!("{name}: {n}: loop count out of range"));
-        return Err(Flow::Error(1));
+        return Err(Flow::Break(0));
     }
     Ok(n.min(i64::from(sh.loop_depth.max(1))) as u32)
 }

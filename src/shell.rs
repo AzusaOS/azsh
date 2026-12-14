@@ -14,7 +14,8 @@ use crate::vars::Vars;
 /// Something that stops the normal flow of commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
-    /// `break n`
+    /// `break n`. Zero signals an invalid loop count, unwinding all
+    /// enclosing loops with status 1.
     Break(u32),
     /// `continue n`
     Continue(u32),
@@ -1386,18 +1387,8 @@ impl Shell {
                     if (c == 0) == *until {
                         break Ok(status);
                     }
-                    match self.run_program(body) {
-                        Ok(s) => status = s,
-                        Err(Flow::Break(n)) => {
-                            break if n > 1 {
-                                Err(Flow::Break(n - 1))
-                            } else {
-                                Ok(0)
-                            };
-                        }
-                        Err(Flow::Continue(n)) if n > 1 => break Err(Flow::Continue(n - 1)),
-                        Err(Flow::Continue(_)) => status = 0,
-                        Err(f) => break Err(f),
+                    if let Some(r) = self.loop_body(body, &mut status) {
+                        break r;
                     }
                 };
                 self.loop_depth -= 1;
@@ -1416,7 +1407,7 @@ impl Shell {
                 };
                 let mut status = 0;
                 self.loop_depth += 1;
-                let mut r = Ok(0);
+                let mut r = None;
                 let head = if self.opts.xtrace {
                     loop_head(b"for", var, words.as_deref())
                 } else {
@@ -1431,41 +1422,26 @@ impl Shell {
                         // Skipped by the `DEBUG` trap (`extdebug`).
                         Ok(false) => continue,
                         Err(f) => {
-                            r = Err(f);
+                            r = Some(Err(f));
                             break;
                         }
                     }
                     self.trace_text(&head);
                     if let Err(f) = self.assign_loop_variable(var, item) {
                         // A read-only variable: POSIX mode ends the shell.
-                        r = Err(match f {
+                        r = Some(Err(match f {
                             Flow::Error(_) if self.opts.posix => self.fatal(),
                             f => f,
-                        });
+                        }));
                         break;
                     }
-                    match self.run_program(body) {
-                        Ok(s) => status = s,
-                        Err(Flow::Break(n)) => {
-                            status = 0;
-                            if n > 1 {
-                                r = Err(Flow::Break(n - 1));
-                            }
-                            break;
-                        }
-                        Err(Flow::Continue(n)) if n > 1 => {
-                            r = Err(Flow::Continue(n - 1));
-                            break;
-                        }
-                        Err(Flow::Continue(_)) => status = 0,
-                        Err(f) => {
-                            r = Err(f);
-                            break;
-                        }
+                    if let Some(result) = self.loop_body(body, &mut status) {
+                        r = Some(result);
+                        break;
                     }
                 }
                 self.loop_depth -= 1;
-                r.map(|_| status)
+                r.unwrap_or(Ok(status))
             }
             Compound::Case { word, arms, line } => {
                 self.set_lineno(*line);
@@ -1673,14 +1649,19 @@ impl Shell {
             .map_err(|e| self.arith_error("((: ", &e).unwrap_or(Flow::Error(1)))
     }
 
-    /// Runs one pass of a loop body: `Ok(None)` to go on, `Ok(Some(r))`
-    /// to leave the loop with `r`.
+    /// Runs one pass of a loop body. Return `None` to go on, or
+    /// `Some(r)` to leave the loop with `r`.
     fn loop_body(&mut self, body: &Program, status: &mut i32) -> Option<Exec> {
         match self.run_program(body) {
             Ok(s) => {
                 *status = s;
                 None
             }
+            Err(Flow::Break(0)) => Some(if self.loop_depth > 1 {
+                Err(Flow::Break(0))
+            } else {
+                Ok(1)
+            }),
             Err(Flow::Break(n)) => Some(if n > 1 {
                 Err(Flow::Break(n - 1))
             } else {
