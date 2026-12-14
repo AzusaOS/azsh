@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/AzusaOS/azsh/compare/v0.3.0...v0.4.0) - 2026-12-14
+
+### Other
+
+- Respect escaped apostrophes in ANSI-C strings during history expansion
+- Document script history, EXIT traps and redirection behavior
+- Replace existing history files after a successful write and preserve other hard links
+- Allocate named descriptors with fcntl and report descriptor limits
+- Create history files with private permissions and narrow regular files on rewrite
+- Preserve scope, export state and readonly checks for declaration prefixes
+- Expand and record script history with Bash event, word and modifier handling
+- Restore descriptors and signal handlers after a failed exec returns
+- Compare logical here-document delimiters and isolate pending substitutions
+- Apply history filters to inserted entries and expand against preceding commands
+- Keep IGNOREEOF and the ignoreeof option in sync across scope changes
+- Run EXIT traps while the terminating function frame is still active
+- Document Bash compatibility changes and the function location API migration
+- Resolve global declaration targets separately from local arithmetic inputs
+- Respect nameref attributes, whole-array expansion and invalid array destinations
+- Honor errexit for readonly coprocess destinations
+- Preserve coprocess cleanup on assignment errors and label named descriptor failures
+- Match indexed and associative array expansion and bind BASH_CMDS and BASH_ALIASES to live tables
+- Resolve local self-references against global variables and honor declaration scope
+- Track command locations across multi-line substitutions
+- Preserve associative keys in expansion and handle empty and readonly tables
+- Respect multibyte IFS and Big5 character boundaries in parsing and escape output
+- Distinguish function declaration and body locations in traps and diagnostics
+- Track expanded builtin destinations and correct POSIX special builtin failures
+- Align invocation diagnostics and select the logout file by invocation name
+- Handle job specification shorthand and align job selection and diagnostics
+- Recognize POSIX collating symbols and ranges in glob patterns
+- Match control-byte handling in star slices and array subscripts
+- Keep redirects for command exec and honor command lookup flags
+- Expose BASH_TRAPSIG in trap actions and preserve return status by frame
+- Fix nameref defaults, array unset behavior and invalid declaration diagnostics
+- Combine repeated time and negation prefixes on a single pipeline
+- Preserve editing mode and restore shopt flags after temporary POSIX mode
+- Honor prefix values in function locals and expand declaration subscripts once
+- Diagnose unfinished here-documents at EOF and correct exec usage output
+- List cached commands in Bash bucket order, including hash -l
+
 ### Changed
 
 - Rust embedders matching `Command::FuncDef` now receive the opening
