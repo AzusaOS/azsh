@@ -777,6 +777,11 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let word = &rest[..end];
+        // POSIX reserves these words before alias expansion, including
+        // when a preceding alias ended with whitespace.
+        if self.posix && RESERVED.contains(&word) {
+            return Ok(());
+        }
         let Some(value) = map.get(word) else {
             return Ok(());
         };

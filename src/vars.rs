@@ -608,6 +608,12 @@ impl Vars {
         self.unset_raw(&n)
     }
 
+    /// End-of-options and non-silent errors discard the getopts result
+    /// binding itself, even when OPTARG is readonly or a nameref.
+    pub(crate) fn remove_optarg(&mut self) {
+        self.map.remove(b"OPTARG".as_slice());
+    }
+
     /// Unsets `name` itself, even if it is a nameref (`unset -n`).
     pub fn unset_raw(&mut self, name: &[u8]) -> Result<(), ReadOnly> {
         if self.map.get(name).is_some_and(|v| v.readonly) {

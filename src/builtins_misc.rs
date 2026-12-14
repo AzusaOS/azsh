@@ -229,8 +229,15 @@ pub fn getopts(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
                     return Err(crate::shell::Flow::Exit(n));
                 }
             }
+            None if opt == b"?" => sh.vars.remove_optarg(),
             None => {
-                let _ = sh.vars.unset(b"OPTARG");
+                let target = sh.vars.resolve(b"OPTARG").to_vec();
+                let var = sh.vars.entry(&target);
+                if var.readonly {
+                    sh.error("OPTARG: readonly variable");
+                } else {
+                    var.value = None;
+                }
             }
         }
         if !crate::parser::is_name(&name) {
@@ -772,7 +779,16 @@ pub fn caller(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     };
     let line = |i: usize| lines.get(i).cloned().unwrap_or_else(|| b"0".to_vec());
     let mut buf = Vec::new();
-    match a.get(1) {
+    let arg = match a.get(1).map(Vec::as_slice) {
+        Some(b"--") => a.get(2),
+        Some([b'-', c, ..]) => {
+            sh.error(format!("caller: -{}: invalid option", *c as char));
+            crate::builtins::usage("caller: usage: caller [expr]");
+            return Ok(2);
+        }
+        _ => a.get(1),
+    };
+    match arg {
         None => {
             buf.extend_from_slice(&line(0));
             buf.push(b' ');
@@ -781,13 +797,16 @@ pub fn caller(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         Some(n) => {
             let Some(n) = std::str::from_utf8(n)
                 .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
             else {
                 sh.error(format!("caller: {}: invalid number", lossy(n)));
                 crate::builtins::usage("caller: usage: caller [expr]");
                 return Ok(2);
             };
-            let Some(f) = funcs.get(n + 1) else {
+            let Ok(n) = usize::try_from(n) else {
+                return Ok(1);
+            };
+            let Some(f) = n.checked_add(1).and_then(|i| funcs.get(i)) else {
                 return Ok(1);
             };
             buf.extend_from_slice(&line(n));

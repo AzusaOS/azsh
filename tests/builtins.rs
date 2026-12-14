@@ -1228,3 +1228,44 @@ probe"#,
         0,
     );
 }
+
+#[test]
+fn getopts_discards_its_result_binding_without_unsetting_the_target() {
+    check(
+        r#"readonly OPTARG
+getopts x name
+declare -n OPTARG=opt
+opt=kept
+getopts x name
+echo "$opt ${OPTARG-none}""#,
+        "kept none\n",
+        0,
+    );
+}
+
+#[test]
+fn caller_distinguishes_options_and_out_of_range_frames() {
+    let (out, err, status) = run_full(
+        &[
+            "-c",
+            r#"f(){
+caller -z; echo $?
+caller -- -1; echo $?
+caller 18446744073709551615; echo $?
+}; f"#,
+        ],
+        "",
+    );
+    assert_eq!((out.as_str(), status), ("2\n1\n2\n", 0));
+    assert!(err.contains("caller: -z: invalid option"), "{err}");
+    assert!(err.contains("invalid number"), "{err}");
+}
+
+#[test]
+fn posix_reserved_words_precede_aliases() {
+    check(
+        "set -o posix\nalias lead=' '\nalias for=echo\nlead for word in ok; do echo \"$word\"; done",
+        "ok\n",
+        0,
+    );
+}
