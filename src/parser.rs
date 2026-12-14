@@ -1735,7 +1735,7 @@ impl<'a> Parser<'a> {
         let mut var = None;
         if rest.first() == Some(&b'{')
             && let Some(close) = rest.iter().position(|&b| b == b'}')
-            && is_name(&rest[1..close])
+            && crate::params::valid_ref_target(&rest[1..close])
             && matches!(rest.get(close + 1), Some(b'<' | b'>'))
             && rest.get(close + 2) != Some(&b'(')
         {
@@ -1782,7 +1782,9 @@ impl<'a> Parser<'a> {
                 .and_then(|s| s.parse().ok())
             {
                 Some(n) => Some(n),
-                None => return self.err("bad file descriptor number"),
+                // A decimal word outside the descriptor range is an
+                // ordinary argument immediately before the redirect.
+                None => return Ok(None),
             }
         } else {
             None

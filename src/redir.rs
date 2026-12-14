@@ -149,6 +149,15 @@ impl Shell {
         save: bool,
         saved: &Saved,
     ) -> Result<(), Flow> {
+        let element = if let Some((base, sub)) = crate::vars::split_subscript(name) {
+            let word = crate::parser::parse_subscript(sub).ok_or_else(|| {
+                self.error(format!("{}: bad array subscript", lossy(name)));
+                Flow::Error(1)
+            })?;
+            Some((base, self.expand_string(&word)?))
+        } else {
+            None
+        };
         let mut target = r.target.clone();
         if matches!(r.op, RedirOp::DupIn | RedirOp::DupOut)
             && let RedirTarget::Word(w) = &r.target
@@ -157,9 +166,20 @@ impl Shell {
             if expanded != b"-" {
                 target = RedirTarget::Word(vec![WordPart::Quoted(expanded)]);
             } else {
-                let fd = self
-                    .vars
-                    .get(name)
+                let value = match &element {
+                    Some((base, sub)) if self.is_assoc(base) => {
+                        self.vars.get_key(base, sub).map(<[u8]>::to_vec)
+                    }
+                    Some((base, sub)) => {
+                        let index = self
+                            .arith(sub)
+                            .map_err(|e| self.arith_error("", &e).unwrap_or(Flow::Error(1)))?;
+                        self.var_index(base, index)
+                    }
+                    None => self.var_scalar(name),
+                };
+                let fd = value
+                    .as_deref()
                     .and_then(|v| std::str::from_utf8(v).ok()?.parse::<i32>().ok());
                 match fd {
                     Some(fd) if fd >= 0 => {
@@ -167,8 +187,7 @@ impl Shell {
                         self.close_redirect_fd(fd);
                     }
                     _ => {
-                        let v = self.vars.get(name).unwrap_or_default().to_vec();
-                        self.error(format!("{}: ambiguous redirect", lossy(&v)));
+                        self.error(format!("{}: ambiguous redirect", lossy(name)));
                         return Err(Flow::Error(1));
                     }
                 }
@@ -186,8 +205,15 @@ impl Shell {
             target,
         };
         self.apply_one(&chosen, save && self.shopt.varredir_close, saved)?;
-        self.set_var(name, fd.to_string().into_bytes())
-            .inspect_err(|_| sys::close(fd))
+        let value = fd.to_string().into_bytes();
+        match element {
+            Some((base, sub)) => self.assign_element(base, &sub, value, false),
+            None => self.set_var(name, value),
+        }
+        .inspect_err(|_| {
+            sys::close(fd);
+            self.error(format!("{}: cannot assign fd to variable", lossy(name)));
+        })
     }
 
     /// A restricted shell's refusal of an output redirection to `name`.

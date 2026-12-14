@@ -157,3 +157,23 @@ cat saved"#);
         ("-1 -1\nmessage\nstill-open\n", "", 0)
     );
 }
+
+#[test]
+fn descriptor_variables_accept_array_elements() {
+    let (out, err, status) = run(r#"i=2
+exec {fds[i++]}>file
+echo "$i"
+echo first >&"${fds[2]}"
+exec {fds[2]}>&-
+declare -A stream
+exec {stream[log]}>>file
+echo second >&"${stream[log]}"
+exec {stream[log]}>&-
+cat file
+echo 99999999999999999999999>file
+cat file"#);
+    assert_eq!(
+        (out.as_str(), err.as_str(), status),
+        ("3\nfirst\nsecond\n99999999999999999999999\n", "", 0)
+    );
+}
