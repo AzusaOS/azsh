@@ -81,6 +81,25 @@ fn check_interactive(script: &str, stdout: &str) {
 }
 
 #[test]
+fn exit_trap_observes_terminating_function_once() {
+    check(
+        r#"
+outer() { inner argument; }
+inner() { local value=local; exit 4; }
+trap 'echo "$? ${FUNCNAME[*]} $1 $value"; trap "echo again" EXIT; exit 6' EXIT
+outer
+"#,
+        "4 inner outer argument local\n",
+        6,
+    );
+    check(
+        "f() { exit 2; }; trap 'echo hidden' EXIT; f >/dev/null",
+        "",
+        2,
+    );
+}
+
+#[test]
 fn printf_hex_float() {
     check(
         r#"printf "%a|%A|%.2a|%a\n" 1 255.5 1 0; printf "%c|%c|\n" x abc"#,

@@ -774,6 +774,12 @@ impl Shell {
     /// Runs the `EXIT` trap and returns the final status. The main shell
     /// also hangs up its stopped jobs and gives the terminal back.
     pub fn finish(&mut self, status: i32) -> i32 {
+        let status = self.exit_actions(status);
+        self.hangup_jobs();
+        status
+    }
+
+    fn exit_actions(&mut self, status: i32) -> i32 {
         // A login shell's `~/.azsh_logout` runs first, with `$?` from
         // before `exit`, as bash's.
         if crate::edit::logs_out(self) {
@@ -785,7 +791,9 @@ impl Shell {
             Err(Flow::Exit(n)) => n,
             _ => status,
         };
-        self.hangup_jobs();
+        // A new EXIT trap installed during the action must not run
+        // again as the stack unwinds to finish().
+        self.traps.sig[0] = None;
         status
     }
 
@@ -2875,6 +2883,14 @@ impl Shell {
                 }
             }
             (r, _) => r,
+        };
+        // EXIT observes the terminating function's arguments, variables,
+        // call stack and redirects. Run it before any of those are restored.
+        let r = match r {
+            Err(Flow::Exit(n)) if self.traps.sig[0].is_some() && self.traps.exiting.is_none() => {
+                Err(Flow::Exit(self.exit_actions(n)))
+            }
+            other => other,
         };
         self.compound_line = caller_line;
         self.restore_function_traps(saved_traps);
