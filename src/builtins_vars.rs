@@ -53,8 +53,8 @@ struct Attrs {
 
 impl Attrs {
     /// Whether `v` has every attribute asked for (`declare -p -x`).
-    fn filter(&self, v: &Var) -> bool {
-        (!self.indexed || v.is_indexed())
+    fn filter(&self, sh: &Shell, name: &[u8], v: &Var) -> bool {
+        (!self.indexed || v.is_indexed() || (v.dynamic && sh.is_array(name)))
             && (!self.assoc || v.is_assoc())
             && (self.integer != Some(true) || v.integer)
             && (self.lower != Some(true) || v.lower)
@@ -505,7 +505,7 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
         }
         for (k, v) in sorted_vars(sh) {
             if listing {
-                if !attrs.filter(&v) {
+                if !attrs.filter(sh, &k, &v) {
                     continue;
                 }
                 match listed_as(sh, &k, &v) {
@@ -527,7 +527,23 @@ fn declare_impl(sh: &mut Shell, a: &[Vec<u8>], mode: Mode) -> Exec {
                         continue;
                     }
                 }
-                buf.extend_from_slice(&declare_line(sh, &k, &v));
+                let line = declare_line(sh, &k, &v);
+                if sh.opts.posix && matches!(mode, Mode::Export | Mode::Readonly) {
+                    buf.extend_from_slice(bname.as_bytes());
+                    buf.extend_from_slice(if v.is_indexed() {
+                        b" -a "
+                    } else if v.is_assoc() {
+                        b" -A "
+                    } else {
+                        b" "
+                    });
+                    let mut parts = line.splitn(3, |&c| c == b' ');
+                    if let Some(assignment) = parts.nth(2) {
+                        buf.extend_from_slice(assignment);
+                    }
+                } else {
+                    buf.extend_from_slice(&line);
+                }
                 buf.push(b'\n');
             } else if let Some(l) = set_listing_line(sh, &k, &v) {
                 buf.extend_from_slice(&l);
@@ -593,6 +609,14 @@ fn funcs_impl(
                 if mode != Mode::Declare && mode != Mode::Local {
                     sh.error(format!("{bname}: {}: not a function", lossy(name)));
                 }
+                status = 1;
+                continue;
+            }
+            if mode == Mode::Export
+                && attrs.exported == Some(true)
+                && (name.contains(&b'=') || name.contains(&b'/'))
+            {
+                sh.error(format!("{bname}: {}: cannot export", lossy(name)));
                 status = 1;
                 continue;
             }
@@ -778,7 +802,16 @@ fn declare_one(
     let target = split_subscript(&target).map_or(target.clone(), |(b, _)| b.to_vec());
     {
         let readonly = sh.vars.var(&target).is_some_and(|v| v.readonly);
-        if readonly && (value.is_some() || attrs.readonly == Some(false)) {
+        if readonly
+            && (value.is_some()
+                || attrs.readonly == Some(false)
+                || attrs.nameref.is_some()
+                || attrs.integer.is_some()
+                || attrs.indexed
+                || attrs.assoc
+                || attrs.remove_indexed
+                || attrs.remove_assoc)
+        {
             // export and readonly do not name themselves here.
             let prefix = match mode {
                 Mode::Export | Mode::Readonly => String::new(),
@@ -823,7 +856,7 @@ fn declare_one(
                 sh.error(format!("{bname}: `': not a valid identifier"));
                 return Err(Flow::Error(1));
             }
-            if !val.is_empty() && !crate::params::valid_ref_target(val) {
+            if !crate::params::valid_ref_target(val) {
                 sh.error(format!(
                     "{bname}: `{}': invalid variable name for name reference",
                     lossy(val)
@@ -844,6 +877,9 @@ fn declare_one(
     // x=1+1` stores 2. `export -a name` and `readonly -a name` (no value)
     // do not make arrays.
     let mut attrs = *attrs;
+    if sub.is_some() && value.is_none() && !attrs.assoc && !sh.is_assoc(&target) {
+        attrs.indexed = true;
+    }
     if matches!(mode, Mode::Export | Mode::Readonly) && value.is_none() {
         attrs.indexed = false;
         attrs.assoc = false;
@@ -919,12 +955,14 @@ fn declare_one(
             && !crate::params::valid_ref_target(val)
         {
             sh.error(format!("{bname}: `{}': not a valid identifier", lossy(val)));
+            let _ = sh.vars.unset_raw(name);
             return Err(Flow::Error(1));
         }
         let is_compound = val.first() == Some(&b'(')
             && val.last() == Some(&b')')
-            && sub.is_none()
-            && (attrs.indexed || attrs.assoc || compound.iter().any(|c| c == arg));
+            && (attrs.indexed
+                || attrs.assoc
+                || (sub.is_none() && (sh.is_array(name) || compound.iter().any(|c| c == arg))));
         sh.assigning_builtin(bname, |sh| {
             if is_compound {
                 sh.assign_array(name, parse_compound(val), append)

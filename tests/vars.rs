@@ -546,3 +546,55 @@ echo next $? ${d[*]}"#;
          sh: line 5: [*]=last: cannot assign to non-numeric index\n"
     );
 }
+
+#[test]
+fn associative_pairs_keep_each_word_and_literal_pattern() {
+    let script = r#"
+key='one two'
+value='three four five'
+declare -A d=($key $value * star ? question)
+echo "${#d[@]}" "${d[$key]}" "${d['*']}" "${d['?']}"
+d=($key $value k [x]=1)
+echo "${#d[@]}" "${d[$key]}" "${d[k]}"
+declare d='(a aa b bb)'
+echo "${d[a]} ${d[b]}"
+"#;
+    assert_eq!(
+        run(script),
+        (
+            "3 three four five star question\n2 three four five [x]=1\naa bb\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn function_export_rejects_equals_and_slash_but_processes_other_names() {
+    let script = r#"function a/b { :; }; function foo=bar { :; }; function a.b { :; }
+export -f a/b a.b foo=bar
+echo "$?"
+declare -Fx"#;
+    let (stdout, stderr) = run(script);
+    assert_eq!(stdout, "1\ndeclare -fx a.b\n");
+    assert_eq!(
+        stderr,
+        "sh: line 2: export: a/b: cannot export\nsh: line 2: export: foo=bar: cannot export\n"
+    );
+}
+
+#[test]
+fn invalid_nameref_assignment_keeps_arithmetic_value_and_protects_readonly() {
+    let script = r#"declare -n r
+((r=2))
+echo "$?"
+declare -p r
+declare -r x=y
+declare -n x
+declare -p x"#;
+    let (stdout, stderr) = run(script);
+    assert_eq!(stdout, "0\ndeclare -n r\ndeclare -r x=\"y\"\n");
+    assert_eq!(
+        stderr,
+        "sh: line 2: ((: `2': not a valid identifier\nsh: line 6: declare: x: readonly variable\n"
+    );
+}

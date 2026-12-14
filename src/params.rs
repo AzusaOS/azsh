@@ -303,6 +303,13 @@ impl crate::arith::Env for ShellArith<'_> {
 
     fn set(&mut self, name: &[u8], value: i64) -> Result<(), ArithError> {
         let resolved = self.0.vars.resolve(name).to_vec();
+        if self.0.vars.var(&resolved).is_some_and(|v| v.nameref) {
+            // An unbound reference needs a name, which an integer cannot
+            // supply. The arithmetic expression still yields the integer.
+            self.0
+                .error(format!("{}`{value}': not a valid identifier", self.1));
+            return Ok(());
+        }
         if self.0.is_dynamic(&resolved) {
             return self
                 .0
@@ -666,6 +673,9 @@ impl Shell {
         for name in [&b"BASH_CMDS"[..], b"BASH_ALIASES"] {
             let _ = self.vars.set_value(name, Value::Assoc(Default::default()));
         }
+        for name in [&b"BASH_ARGC"[..], b"BASH_ARGV"] {
+            let _ = self.vars.set_array(name, Vec::new());
+        }
         for (set_o, list) in env_opts {
             for name in list.split(|&c| c == b':') {
                 if set_o {
@@ -845,9 +855,6 @@ impl Shell {
                     return None;
                 }
                 let v = self.call_stack(name);
-                if v.is_empty() {
-                    return None;
-                }
                 list(v)
             }
             _ => None,
@@ -1212,7 +1219,11 @@ impl Shell {
             && !valid_ref_target(&value)
         {
             return Err(self
-                .report_error(format!("`{}': not a valid identifier", lossy(&value)))
+                .report_error(format!(
+                    "{}`{}': not a valid identifier",
+                    self.specials.integer_prefix,
+                    lossy(&value)
+                ))
                 .unwrap_or(Flow::Error(1)));
         }
         let cur = if append {
@@ -1402,9 +1413,11 @@ impl Shell {
                         Some(k) => (k, value),
                     },
                 };
-                self.assign_element(name, &key, value, app)?;
+                if has_keys || !key.is_empty() {
+                    self.assign_element(name, &key, value, app)?;
+                }
             }
-            if let Some(k) = pending_key {
+            if let Some(k) = pending_key.filter(|k| !k.is_empty()) {
                 self.assign_element(name, &k, Vec::new(), false)?;
             }
             return Ok(());
@@ -1461,9 +1474,34 @@ impl Shell {
     }
 
     /// Expands the elements of `name=(...)`.
-    fn expand_array_items(&mut self, items: &[ArrayItem]) -> Result<Vec<ArrayElem>, Flow> {
+    fn expand_array_items(
+        &mut self,
+        items: &[ArrayItem],
+        associative: bool,
+    ) -> Result<Vec<ArrayElem>, Flow> {
         let mut out = Vec::new();
+        // The first word selects alternating key/value or [key]=value
+        // syntax for the entire associative assignment. Neither form
+        // performs field splitting or pathname expansion.
+        let pairs = associative && items.first().is_some_and(|it| it.key.is_none());
         for it in items {
+            if pairs {
+                let mut word = Vec::new();
+                if let Some(k) = &it.key {
+                    word.push(b'[');
+                    word.extend(self.expand_string(k)?);
+                    word.extend_from_slice(if it.append { b"]+=" } else { b"]=" });
+                }
+                word.extend(self.expand_assignment(&it.value)?);
+                if out.len().is_multiple_of(2) && word.is_empty() {
+                    self.error(format!(
+                        "{}: bad array subscript",
+                        crate::print::word(&it.value)
+                    ));
+                }
+                out.push((None, word, false));
+                continue;
+            }
             match &it.key {
                 Some(k) => {
                     let key = self.expand_string(k)?;
@@ -1521,7 +1559,7 @@ impl Shell {
                 return Err(Flow::Error(1));
             }
             (AssignValue::Array(source), None) => {
-                let items = self.expand_array_items(source)?;
+                let items = self.expand_array_items(source, self.is_assoc(&a.name))?;
                 // `set -x` shows the elements as written, as bash does.
                 shown.extend_from_slice(if a.append { b"+=(" } else { b"=(" });
                 for (i, it) in source.iter().enumerate() {
@@ -1547,6 +1585,16 @@ impl Shell {
     /// `name=(...)` with each element quoted (and recorded in
     /// [`Specials::compound_args`]).
     pub(crate) fn decl_assign_text(&mut self, a: &Assign) -> Result<Vec<u8>, Flow> {
+        self.decl_assign_text_with_args(a, &[])
+    }
+
+    /// A declaration's option words specify how to expand a compound
+    /// assignment even when it creates the array for the first time.
+    pub(crate) fn decl_assign_text_with_args(
+        &mut self,
+        a: &Assign,
+        args: &[Vec<u8>],
+    ) -> Result<Vec<u8>, Flow> {
         let mut out = a.name.clone();
         if let Some(idx) = &a.index {
             out.push(b'[');
@@ -1563,7 +1611,11 @@ impl Shell {
                 out.extend_from_slice(&v);
             }
             AssignValue::Array(items) => {
-                let items = self.expand_array_items(items)?;
+                let associative = args
+                    .iter()
+                    .take_while(|arg| arg.as_slice() != b"--")
+                    .any(|arg| arg.starts_with(b"-") && arg.contains(&b'A'));
+                let items = self.expand_array_items(items, associative)?;
                 out.push(b'(');
                 for (i, (k, v, app)) in items.iter().enumerate() {
                     if i > 0 {

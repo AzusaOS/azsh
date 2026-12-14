@@ -173,6 +173,11 @@ impl Shell {
             }
         });
         for w in words {
+            if let [WordPart::Assign(a)] = w.as_slice() {
+                let text = self.decl_assign_text_with_args(a, &out)?;
+                out.push(text);
+                continue;
+            }
             let w = match self.opts.posix {
                 false => assignment_tildes(&w).unwrap_or(w),
                 true => w,
