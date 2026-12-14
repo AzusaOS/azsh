@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Rust embedders matching `Command::FuncDef` now receive the opening
+  line of the function body before the final line. See the
+  [migration note](docs/embedding.md#function-locations-in-the-syntax-tree).
+- Login shells invoked as `bash` or `rbash` read `~/.bash_logout`.
+  Other invocation names keep `~/.azsh_logout`.
+
+### Fixed
+
+- Respect array and nameref targets across local and global declarations,
+  arithmetic, builtin destinations and assignments through references.
+- Keep the alias and command hash arrays synchronized with shell state.
+- Handle job specifications, nested traps, coprocess cleanup and
+  redirections on `command exec`.
+- Correct substitution locations, incomplete here-document diagnostics,
+  repeated `time` prefixes and temporary POSIX option changes.
+- Match POSIX collating symbols, preserve multibyte IFS characters in
+  `read` and handle Big5 escape output and character boundaries.
+
 ## [0.3.0](https://github.com/AzusaOS/azsh/compare/v0.2.0...v0.3.0) - 2026-12-14
 
 ### Other

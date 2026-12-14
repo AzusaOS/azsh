@@ -1682,7 +1682,9 @@ const SHOPT: Topic = Topic {
         `nullglob` and `failglob` (patterns that match nothing), \
         `dotglob`, `globstar` (`**`), `nocaseglob`, `nocasematch`, \
         `expand_aliases`, `lastpipe`, `inherit_errexit`, `histappend`, \
-        `checkwinsize`. `compgen -A shopt` lists them all.",
+        `checkwinsize`. `array_expand_once` and `assoc_expand_once` name \
+        the same option. It suppresses repeated expansion of array \
+        subscripts. `compgen -A shopt` lists all options.",
     options: &[
         ("-s", "Turn each OPTNAME on; alone, list those that are on."),
         (
@@ -1780,7 +1782,9 @@ const TRAP: Topic = Topic {
         Besides signals, SIGNAL_SPEC can be `EXIT` (or 0: when the shell \
         exits), `ERR` (when a command fails, as for `set -e`), `DEBUG` \
         (before each simple command) or `RETURN` (when a function or \
-        sourced file returns).\n\n\
+        sourced file returns). While the action runs, `BASH_TRAPSIG` \
+        holds the signal or event number. The previous value is restored \
+        on return.\n\n\
         With no operand, prints the traps that are set as `trap` \
         commands.",
     options: &[

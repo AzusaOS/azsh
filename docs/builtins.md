@@ -1366,7 +1366,7 @@ Set or show the shell's optional behaviours.
 shopt [-pqsu] [-o] [optname ...]
 ```
 
-Turns the named shell options on (`-s`) or off (`-u`), or shows them. With no OPTNAME, works on all of them. These are a different set from the `set -o` options, which `-o` selects instead. Among them: `extglob` (extended patterns), `nullglob` and `failglob` (patterns that match nothing), `dotglob`, `globstar` (`**`), `nocaseglob`, `nocasematch`, `expand_aliases`, `lastpipe`, `inherit_errexit`, `histappend`, `checkwinsize`. `compgen -A shopt` lists them all.
+Turns the named shell options on (`-s`) or off (`-u`), or shows them. With no OPTNAME, works on all of them. These are a different set from the `set -o` options, which `-o` selects instead. Among them: `extglob` (extended patterns), `nullglob` and `failglob` (patterns that match nothing), `dotglob`, `globstar` (`**`), `nocaseglob`, `nocasematch`, `expand_aliases`, `lastpipe`, `inherit_errexit`, `histappend`, `checkwinsize`. `array_expand_once` and `assoc_expand_once` name the same option. It suppresses repeated expansion of array subscripts. `compgen -A shopt` lists all options.
 
 **Options**
 
@@ -1528,7 +1528,7 @@ trap [-lp] [[action] signal_spec ...]
 
 Sets ACTION as what the shell runs when it gets each SIGNAL_SPEC. ACTION is a string of commands, run as `eval` would. An empty ACTION makes the shell (and its children) ignore the signal; `-` puts the default back. When the first operand is a signal number, every operand is a signal to reset.
 
-Besides signals, SIGNAL_SPEC can be `EXIT` (or 0: when the shell exits), `ERR` (when a command fails, as for `set -e`), `DEBUG` (before each simple command) or `RETURN` (when a function or sourced file returns).
+Besides signals, SIGNAL_SPEC can be `EXIT` (or 0: when the shell exits), `ERR` (when a command fails, as for `set -e`), `DEBUG` (before each simple command) or `RETURN` (when a function or sourced file returns). While the action runs, `BASH_TRAPSIG` holds the signal or event number. The previous value is restored on return.
 
 With no operand, prints the traps that are set as `trap` commands.
 

@@ -164,8 +164,23 @@ the reference with a known Bash version.
 To run the separate upstream suite, pass an extracted Bash 5.3 test
 directory to `tools/bash-suite.sh TESTS_DIR DIFF_DIR`. The script runs
 the `run-*` tests with `THIS_SH` set to azsh and records differences from
-the `.right` files. Results depend on the terminal and Bash build tree.
-The help text, login files and version strings differ from Bash.
+the `.right` files. Results depend on the terminal, locales and Bash build
+tree. Run both shells in the same environment and use separate output
+directories. Each run clears the old diff files in its output directory.
+
+```sh
+cargo build --locked --release
+results=$(mktemp -d)
+sh tools/bash-suite.sh -s /bin/bash "$tests" "$results/bash"
+sh tools/bash-suite.sh -s "${CARGO_TARGET_DIR:-target}/release/azsh" "$tests" "$results/azsh"
+```
+
+Set `tests` to the extracted Bash `tests` directory before running these
+commands. A run exits with status 1 when a counted group differs. Compare
+individual group results against the reference run. The driver's fixed
+list of environment-dependent groups can differ from a local Bash run.
+A group can fail over a single diagnostic. The help text, login files
+and version strings differ from Bash.
 
 `AZSH_REGEN_DOCS=1 cargo test --test docs` updates the builtin reference
 and the applet list in this README. The same tests check coverage of the
@@ -183,16 +198,20 @@ applet reference.
 - **Expansions** include braces, tildes, parameter operators, substitutions,
   field splitting and pathname expansion. Bash 5.3's `${ list; }` captures
   output in the current shell and `${| list; }` takes the local `REPLY`.
+  Bracket expressions support POSIX character classes, collating symbols
+  such as `[[.hyphen.]]` and ranges such as `[[.a.]-[.z.]]`.
   Pattern options include `extglob`, `globstar`, `nullglob`, `failglob`,
   `dotglob`, `nocaseglob` and `GLOBIGNORE`.
 - **Variables** support indexed and associative arrays, `+=`, attributes,
   namerefs and local scope. Special variables include `RANDOM`, `SECONDS`,
   `LINENO`, `FUNCNAME`, `BASH_SOURCE`, `PIPESTATUS`, `BASH_REMATCH` and
   `DIRSTACK`. `BASH_VERSION` reports `5.3.0(1)-release` for compatibility.
-  `AZSH_VERSION` gives azsh's own version.
+  `AZSH_VERSION` gives azsh's own version. The associative arrays
+  `BASH_ALIASES` and `BASH_CMDS` expose aliases and cached command paths.
 - **Job control and traps** cover process groups, terminal handoff,
   Ctrl-Z, `jobs`, `fg`, `bg`, `disown`, `suspend`, `wait -n/-f/-p`,
-  signal traps, `EXIT`, `ERR`, `DEBUG` and `RETURN`.
+  signal traps, `EXIT`, `ERR`, `DEBUG` and `RETURN`. During a trap,
+  `BASH_TRAPSIG` holds the signal or event number.
 - **Interactive features** include Emacs and vi editing, `bind`, inputrc,
   search, undo, UTF-8 and wide characters, history and programmable
   completion. Command completion includes apkg providers.
@@ -225,10 +244,14 @@ the following `wait "$!"` returns 23.
 ## Limits and embedding
 
 Sorting is byte-oriented. Locale-sensitive collation and general
-non-UTF-8 locale handling remain incomplete. The bundled utilities
-implement subsets of their GNU counterparts.
-Known Bash differences include circular namerefs, expansion of some
-quoted array subscripts, and diagnostics for incomplete commands.
+non-UTF-8 locale handling remain incomplete. Big5 support covers
+character boundaries in shell words, `read`, length, slicing and Unicode
+escapes. The mapping in `src/big5.txt` can be regenerated with
+`python3 tools/big5-table.py`. Building azsh uses the checked-in table.
+
+The bundled utilities implement subsets of their GNU counterparts.
+The upstream suite also exercises build-specific behavior such as
+loadable Bash builtins, interactive history and terminal access.
 
 The library exposes `azsh::main` and `azsh::Shell`. See the
 [embedding example](docs/embedding.md) for handling `Flow`, exit status
