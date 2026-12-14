@@ -206,11 +206,15 @@ pub fn stamps(sh: &Shell) -> bool {
 }
 
 /// New history files are private even under a permissive umask. A full
-/// rewrite also narrows an existing regular file's permissions, without
-/// changing permissions on devices such as /dev/null.
+/// rewrite replaces an existing regular file, following symlinks. Append
+/// operations and writes to devices such as /dev/null use the original.
 fn write_history_bytes(file: &[u8], data: &[u8], append: bool) -> std::io::Result<()> {
-    use oscall::fs::{self, unix::MetadataExt};
+    use oscall::fs;
     let io_error = |e: sys::Error| std::io::Error::from_raw_os_error(e.raw_os_error());
+    if !append && fs::metadata(file).is_ok_and(|m| m.is_file()) {
+        let target = fs::canonicalize_vec(file).map_err(io_error)?;
+        return crate::applets::write_replacement(&target, data).map_err(io_error);
+    }
     let opts = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -218,16 +222,6 @@ fn write_history_bytes(file: &[u8], data: &[u8], append: bool) -> std::io::Resul
         .truncate(!append)
         .mode(0o600);
     let handle = fs::open(file, &opts).map_err(io_error)?;
-    if !append {
-        let meta = fs::handle_metadata(&handle).map_err(io_error)?;
-        if meta.is_file() && meta.raw_mode() & 0o177 != 0 {
-            fs::set_handle_permissions(
-                &handle,
-                fs::Permissions::from_mode(meta.raw_mode() & 0o600),
-            )
-            .map_err(io_error)?;
-        }
-    }
     let fd = sys::into_raw(handle);
     sys::write_all(fd, data)
         .and(sys::close_checked(fd))

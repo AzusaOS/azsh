@@ -469,11 +469,23 @@ fn history_output_files_are_private() {
     let d = scratch("history-permissions");
     std::fs::write(d.join("existing"), "previous\n").unwrap();
     std::fs::set_permissions(d.join("existing"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::hard_link(d.join("existing"), d.join("original")).unwrap();
+    std::os::unix::fs::symlink("existing", d.join("link")).unwrap();
     let (_, err, code) = c(
         &d,
-        "umask 000; history -s echo hi; history -a appended; history -w written; history -w existing",
+        "umask 000; history -s echo hi; history -a appended; history -w written; history -w link",
     );
     assert_eq!(code, 0, "{err}");
+    assert!(d.join("link").is_symlink());
+    assert_eq!(std::fs::read(d.join("original")).unwrap(), b"previous\n");
+    assert_eq!(
+        std::fs::metadata(d.join("original"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
     for name in ["appended", "written", "existing"] {
         let path = d.join(name);
         assert_eq!(

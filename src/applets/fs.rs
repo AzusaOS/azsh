@@ -772,6 +772,17 @@ impl Drop for PendingFile {
     }
 }
 
+/// Write a private file beside the destination and publish it only
+/// after a successful close. As with `sed -i`, other hard links keep
+/// the old contents and permissions.
+pub(crate) fn write_replacement(dst: &[u8], data: &[u8]) -> sys::Result<()> {
+    let (mut pending, fd) = PendingFile::create(dst, None)?;
+    sys::write_all(fd, data).and(sys::close_checked(fd))?;
+    fs::rename(&pending.0[..], dst)?;
+    pending.0.clear();
+    Ok(())
+}
+
 /// Distinguish two hard links from two spellings of the same directory
 /// entry. Unlinking the latter would remove the source as well.
 fn same_entry(a: &[u8], b: &[u8]) -> bool {

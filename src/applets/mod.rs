@@ -16,6 +16,7 @@ mod disk;
 mod expr;
 mod find;
 mod fs;
+pub(crate) use fs::write_replacement;
 mod grep;
 mod ls;
 mod misc;
