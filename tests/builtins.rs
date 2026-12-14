@@ -1149,3 +1149,37 @@ fn umask_conditional_execute_uses_the_initial_permissions() {
         0,
     );
 }
+
+#[test]
+fn directory_stack_options_end_at_double_dash() {
+    let (out, err, status) = run_full(
+        &[
+            "-c",
+            r#"HOME=$PWD
+mkdir -- -n +1
+pushd -- -n
+dirs -- -c
+popd --
+pushd -- +1
+popd -- +1
+pushd -x
+echo "status=$?"
+popd -x"#,
+        ],
+        "",
+    );
+    assert_eq!(out, "~/-n ~\n~/-n ~\n~\n~/+1 ~\n~\nstatus=2\n");
+    assert!(err.contains("pushd: -x: invalid number"), "{err}");
+    assert!(err.contains("popd: -x: invalid number"), "{err}");
+    assert_eq!(status, 2);
+}
+
+#[test]
+fn enable_special_listing_and_option_terminator() {
+    let (out, err, status) = run_full(&["-c", "enable -- echo; enable -s"], "");
+    assert!(out.lines().any(|s| s == "enable source"));
+    assert!(out.lines().any(|s| s == "enable times"));
+    assert!(!out.lines().any(|s| s == "enable echo"));
+    assert_eq!(err, "");
+    assert_eq!(status, 0);
+}

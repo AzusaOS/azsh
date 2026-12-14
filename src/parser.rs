@@ -1094,7 +1094,9 @@ impl<'a> Parser<'a> {
         self.skip_blanks();
         let mut name = b"COPROC".to_vec();
         let w = self.peek_bare();
-        if !w.is_empty() && !RESERVED.contains(&w) && is_name(w) {
+        // A name before a compound command is validated when the
+        // coprocess runs, so an invalid identifier does not stop parsing.
+        if !w.is_empty() && !RESERVED.contains(&w) {
             let save = self.pos;
             self.pos += w.len();
             self.skip_blanks();

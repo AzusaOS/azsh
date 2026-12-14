@@ -394,49 +394,64 @@ fn print_stack(sh: &Shell, long: bool, per_line: bool, numbered: bool) -> i32 {
     out(&buf)
 }
 
+fn stack_range_error(sh: &Shell, name: &str, arg: &[u8]) -> Exec {
+    if sh.misc.dirstack.is_empty() {
+        sh.error(format!("{name}: directory stack empty"));
+    } else {
+        let shown = if name == "dirs" { &arg[1..] } else { arg };
+        sh.error(format!(
+            "{name}: {}: directory stack index out of range",
+            lossy(shown)
+        ));
+    }
+    Ok(1)
+}
+
+fn stack_arg_error(sh: &Shell, name: &str, arg: &[u8]) -> Exec {
+    let what = if matches!(arg.first(), Some(b'-' | b'+')) {
+        "number"
+    } else if name == "dirs" {
+        "option"
+    } else {
+        "argument"
+    };
+    sh.error(format!("{name}: {}: invalid {what}", lossy(arg)));
+    crate::builtins::usage(match name {
+        "dirs" => "dirs: usage: dirs [-clpv] [+N] [-N]",
+        "pushd" => "pushd: usage: pushd [-n] [+N | -N | dir]",
+        _ => "popd: usage: popd [-n] [+N | -N]",
+    });
+    Ok(2)
+}
+
 /// `dirs [-clpv] [+N] [-N]`
 pub fn dirs(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
-    let (mut long, mut per_line, mut numbered) = (false, false, false);
+    let (mut long, mut per_line, mut numbered, mut clear) = (false, false, false, false);
     let mut which = None;
     for arg in &a[1..] {
-        if let Some(r) = stack_index(arg, sh.misc.dirstack.len() + 1) {
-            match r {
-                Ok(i) => which = Some(i),
-                Err(()) => {
-                    sh.error(format!(
-                        "dirs: {}: directory stack index out of range",
-                        lossy(arg)
-                    ));
-                    return Ok(1);
-                }
+        match arg.as_slice() {
+            b"--" => break,
+            b"-c" => clear = true,
+            b"-l" => long = true,
+            b"-p" => per_line = true,
+            b"-v" => {
+                per_line = true;
+                numbered = true;
             }
-            continue;
-        }
-        if arg.len() < 2 || arg[0] != b'-' {
-            sh.error(format!("dirs: {}: invalid argument", lossy(arg)));
-            return Ok(1);
-        }
-        for &c in &arg[1..] {
-            match c {
-                b'c' => sh.misc.dirstack.clear(),
-                b'l' => long = true,
-                b'p' => per_line = true,
-                b'v' => {
-                    per_line = true;
-                    numbered = true;
-                }
-                _ => {
-                    sh.error(format!("dirs: -{}: invalid option", c as char));
-                    crate::builtins::usage("dirs: usage: dirs [-clpv] [+N] [-N]");
-                    return Ok(2);
-                }
-            }
+            _ => match stack_index(arg, sh.misc.dirstack.len() + 1) {
+                Some(r) => which = Some((arg, r)),
+                None => return stack_arg_error(sh, "dirs", arg),
+            },
         }
     }
-    if a[1..].iter().any(|x| x.as_slice() == b"-c") {
+    if clear {
+        sh.misc.dirstack.clear();
         return Ok(0);
     }
-    if let Some(i) = which {
+    if let Some((arg, r)) = which {
+        let Ok(i) = r else {
+            return stack_range_error(sh, "dirs", arg);
+        };
         let d = &full_stack(sh)[i];
         let mut shown = if numbered {
             format!("{i:2}  ").into_bytes()
@@ -459,28 +474,45 @@ fn chdir_quiet(sh: &mut Shell, who: &str, dir: &[u8]) -> Exec {
 /// `pushd [-n] [+N | -N | dir]`
 pub fn pushd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut no_cd = false;
-    let mut target: Option<&Vec<u8>> = None;
-    for arg in &a[1..] {
-        if arg == b"-n" {
-            no_cd = true;
-        } else if arg == b"--" {
-            continue;
-        } else if target.is_none() {
-            target = Some(arg);
-        } else {
-            sh.error("pushd: too many arguments");
+    let mut rotation = None;
+    let mut i = 1;
+    while let Some(arg) = a.get(i) {
+        match arg.as_slice() {
+            b"-n" => no_cd = true,
+            b"--" => {
+                i += 1;
+                break;
+            }
+            b"-" => break,
+            [b'+' | b'-', ..] => match stack_index(arg, sh.misc.dirstack.len() + 1) {
+                Some(Ok(index)) => rotation = Some(index),
+                Some(Err(())) => return stack_range_error(sh, "pushd", arg),
+                None => return stack_arg_error(sh, "pushd", arg),
+            },
+            _ => break,
+        }
+        i += 1;
+    }
+    if let Some(index) = rotation {
+        let mut full = full_stack(sh);
+        full.rotate_left(index);
+        // The new top leaves the stack even if changing directory fails.
+        sh.misc.dirstack = full[1..].to_vec();
+        if no_cd {
+            return Ok(0);
+        }
+        if index != 0 && chdir_quiet(sh, "pushd", &full[0])? != 0 {
             return Ok(1);
         }
+        return Ok(print_stack(sh, false, false, false));
     }
-    let len = sh.misc.dirstack.len() + 1;
-    let rotation = match target {
-        None if sh.misc.dirstack.is_empty() => {
+    match &a[i..] {
+        [] if no_cd => return Ok(0),
+        [] if sh.misc.dirstack.is_empty() => {
             sh.error("pushd: no other directory");
             return Ok(1);
         }
-        // `pushd -n` alone changes nothing.
-        None if no_cd => return Ok(0),
-        None => {
+        [] => {
             // Swaps the top two; as bash, the current directory takes
             // the place of the other even if the cd fails.
             let cur = current_dir(sh);
@@ -488,41 +520,28 @@ pub fn pushd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
             if chdir_quiet(sh, "pushd", &top)? != 0 {
                 return Ok(1);
             }
-            return Ok(print_stack(sh, false, false, false));
         }
-        Some(t) => stack_index(t, len),
-    };
-    match (target, rotation) {
-        (_, Some(r)) => {
-            let Ok(i) = r else {
-                let t = target.map(|t| lossy(t).into_owned()).unwrap_or_default();
-                sh.error(format!("pushd: {t}: directory stack index out of range"));
-                return Ok(1);
-            };
-            let mut full = full_stack(sh);
-            full.rotate_left(i);
-            // As bash: the new top leaves the list before the cd, and is
-            // lost if the cd fails.
-            sh.misc.dirstack = full[1..].to_vec();
-            if no_cd {
-                return Ok(0);
-            }
-            if i != 0 && chdir_quiet(sh, "pushd", &full[0].clone())? != 0 {
-                return Ok(1);
-            }
-        }
-        (Some(t), None) => {
-            if no_cd {
-                sh.misc.dirstack.insert(0, t.clone());
-            } else {
-                let cur = current_dir(sh);
-                if chdir_quiet(sh, "pushd", t)? != 0 {
+        [dir] if no_cd => sh.misc.dirstack.insert(0, dir.clone()),
+        [dir] => {
+            let cur = current_dir(sh);
+            let status = if dir == b"-" {
+                let Some(old) = sh.vars.get(b"OLDPWD").map(<[u8]>::to_vec) else {
+                    sh.error("pushd: OLDPWD not set");
                     return Ok(1);
-                }
-                sh.misc.dirstack.insert(0, cur);
+                };
+                crate::builtins::change_dir_as(sh, "pushd", &old, sh.opts.physical, true)?
+            } else {
+                chdir_quiet(sh, "pushd", dir)?
+            };
+            if status != 0 {
+                return Ok(status);
             }
+            sh.misc.dirstack.insert(0, cur);
         }
-        (None, None) => {}
+        _ => {
+            sh.error("pushd: too many arguments");
+            return Ok(1);
+        }
     }
     Ok(print_stack(sh, false, false, false))
 }
@@ -533,23 +552,14 @@ pub fn popd(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut which = None;
     let len = sh.misc.dirstack.len() + 1;
     for arg in &a[1..] {
-        if arg == b"-n" {
-            no_cd = true;
-        } else if let Some(r) = stack_index(arg, len) {
-            match r {
-                Ok(i) => which = Some(i),
-                Err(()) => {
-                    sh.error(format!(
-                        "popd: {}: directory stack index out of range",
-                        lossy(arg)
-                    ));
-                    return Ok(1);
-                }
-            }
-        } else {
-            sh.error(format!("popd: {}: invalid argument", lossy(arg)));
-            crate::builtins::usage("popd: usage: popd [-n] [+N | -N]");
-            return Ok(2);
+        match arg.as_slice() {
+            b"--" => break,
+            b"-n" => no_cd = true,
+            _ => match stack_index(arg, len) {
+                Some(Ok(i)) => which = Some(i),
+                Some(Err(())) => return stack_range_error(sh, "popd", arg),
+                None => return stack_arg_error(sh, "popd", arg),
+            },
         }
     }
     if sh.misc.dirstack.is_empty() {
@@ -667,6 +677,10 @@ pub fn enable(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     const USAGE: &str = "enable: usage: enable [-a] [-dnps] [-f filename] [name ...]";
     let mut args = a[1..].iter();
     while let Some(arg) = args.next() {
+        if names.is_empty() && arg == b"--" {
+            names.extend(args.cloned());
+            break;
+        }
         if arg.len() > 1 && arg[0] == b'-' && names.is_empty() {
             for (k, &c) in arg.iter().enumerate().skip(1) {
                 match c {
@@ -703,7 +717,10 @@ pub fn enable(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
         let mut buf = Vec::new();
         for n in crate::builtins::NAMES {
             let nb = n.as_bytes();
-            if special_only && crate::builtins::special(nb).is_none() && *n != "exec" {
+            if special_only
+                && crate::builtins::special(nb).is_none()
+                && !matches!(*n, "exec" | "source" | "times")
+            {
                 continue;
             }
             let off = sh.misc.disabled.contains(nb);
@@ -1009,6 +1026,10 @@ pub fn time_pipeline(sh: &mut Shell, posix: bool, pl: Option<&Pipeline>) -> Exec
 /// `NAME` becomes an array of the shell's ends of the pipes (`[0]` to
 /// read from, `[1]` to write to), and `NAME_PID` the process id.
 pub fn coproc(sh: &mut Shell, name: &[u8], body: &Command) -> Exec {
+    if !crate::parser::is_name(name) {
+        sh.error(format!("`{}': not a valid identifier", lossy(name)));
+        return Ok(1);
+    }
     // As bash: each end moved to the highest free descriptor under 64.
     let high = |(r, w): (i32, i32)| (below_64(r), below_64(w));
     let (from_child, to_child) = match (sys::pipe().map(high), sys::pipe().map(high)) {
