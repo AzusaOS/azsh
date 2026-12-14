@@ -14,7 +14,7 @@
 //! (see [`for_children`]): the system directories taken out on start, or
 //! the usual ones.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::apkg;
 use crate::sys;
@@ -167,6 +167,9 @@ pub struct Resolver {
     hash: HashMap<Vec<u8>, Vec<u8>>,
     /// How many times each remembered location was used (`hash`).
     hits: HashMap<Vec<u8>, u32>,
+    /// Entries found after a current-directory component. That component
+    /// can start matching after cd or when a local executable is created.
+    check_dot: HashSet<Vec<u8>>,
     /// The apkg mount, opened on first use; `Some(None)` once that failed.
     mount: Option<Option<apkg::Mount>>,
     /// `$HOME` when the mount was looked for, for `~/pkg/main`.
@@ -188,11 +191,13 @@ impl Resolver {
     /// Forgets every remembered location (`hash -r`, or `PATH` changed).
     pub fn clear(&mut self) {
         self.hash.clear();
+        self.check_dot.clear();
         self.hits.clear();
     }
 
     /// Remembers `path` for `name` (`hash -p`).
     pub fn insert(&mut self, name: &[u8], path: &[u8]) {
+        self.check_dot.remove(name);
         self.hash.insert(name.to_vec(), path.to_vec());
         self.hits.insert(name.to_vec(), 0);
     }
@@ -211,6 +216,7 @@ impl Resolver {
 
     /// Forgets `name` (`hash -d`). Returns whether it was remembered.
     pub fn remove(&mut self, name: &[u8]) -> bool {
+        self.check_dot.remove(name);
         self.hits.remove(name);
         self.hash.remove(name).is_some()
     }
@@ -255,12 +261,24 @@ impl Resolver {
         check_hash: bool,
     ) -> Option<Vec<u8>> {
         if cache && let Some(p) = self.hash.get(name) {
-            if !check_hash || sys::is_executable(p) {
+            if self.check_dot.contains(name) {
+                let mut local = b"./".to_vec();
+                local.extend_from_slice(name);
+                if sys::is_executable(&local) {
+                    *self.hits.entry(name.to_vec()).or_default() += 1;
+                    self.hash.insert(name.to_vec(), local.clone());
+                    self.check_dot.remove(name);
+                    return Some(local);
+                }
+            }
+            // Relative entries refer to a different file after cd.
+            if (!check_hash && p.starts_with(b"/")) || sys::is_executable(p) {
                 *self.hits.entry(name.to_vec()).or_default() += 1;
                 return Some(p.clone());
             }
-            self.hash.remove(name);
+            self.remove(name);
         }
+        let mut seen_dot = false;
         let mut denied = None;
         let mut found = None;
         for dir in path.split(|&b| b == b':') {
@@ -288,6 +306,7 @@ impl Resolver {
                 found = Some(full);
                 break;
             }
+            seen_dot |= dir.is_empty() || trim_slashes(dir) == b".";
             if for_exec
                 && denied.is_none()
                 && oscall::fs::metadata(&full[..]).is_ok_and(|m| m.is_file())
@@ -296,6 +315,9 @@ impl Resolver {
             }
         }
         if cache && let Some(p) = &found {
+            if seen_dot {
+                self.check_dot.insert(name.to_vec());
+            }
             self.hash.insert(name.to_vec(), p.clone());
             self.hits.insert(name.to_vec(), 1);
         }

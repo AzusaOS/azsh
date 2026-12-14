@@ -1206,3 +1206,25 @@ fn invalid_loop_counts_unwind_instead_of_running_the_rest_of_the_body() {
         );
     }
 }
+
+#[test]
+fn command_hash_respects_current_directory_after_cd() {
+    check(
+        r#"mkdir fallback elsewhere
+for file in fallback/probe elsewhere/probe; do
+  printf '#!/bin/sh\necho %s\n' "$file" > "$file"
+  chmod +x "$file"
+done
+PATH=.:$PWD/fallback
+probe
+cd elsewhere
+probe
+cd ..
+probe
+hash -p "$PWD/fallback/probe" probe
+cd elsewhere
+probe"#,
+        "fallback/probe\nelsewhere/probe\nfallback/probe\nfallback/probe\n",
+        0,
+    );
+}
