@@ -1090,3 +1090,27 @@ v=(old); read 'v[@]' <<< new; echo "$? ${v[0]}""#,
     );
     assert_eq!(status, 0);
 }
+
+#[test]
+fn printf_wide_text_counts_characters_for_padding_and_bytes_for_n() {
+    check(
+        r#"printf '%4.2S%n|%-4.2ls|%C|%3lc\n' éüx n 世界x abc éü; echo "$n"
+LC_ALL=C; printf '<%4S><%C>\n' abc xyz"#,
+        "  éü|世界  |a|  é\n6\n< abc><x>\n",
+        0,
+    );
+}
+
+#[test]
+fn printf_nested_time_templates_and_invalid_time_suffixes() {
+    let (out, err, status) = run_full(
+        &[
+            "-c",
+            r#"printf '%(%Y (test) %H:%M)T\n' 0; printf '%(text)Z %s' arg"#,
+        ],
+        "",
+    );
+    assert_eq!(out, "1970 (test) 00:00\n%(text)Z arg");
+    assert!(err.contains("invalid time format specification"), "{err}");
+    assert_eq!(status, 0);
+}

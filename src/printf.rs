@@ -1,5 +1,5 @@
 //! The `printf` builtin, as bash has it: every C conversion plus `%b`,
-//! `%q`, `%Q` and `%(fmt)T`, `-v var`, and the format reused until the
+//! `%q`, `%Q`, `%n`, `%S`, `%C` and `%(fmt)T`, `-v var`, and the format reused until the
 //! arguments run out.
 
 use crate::shell::{Exec, Shell, lossy};
@@ -364,15 +364,40 @@ fn pad_str(spec: &Spec, s: &[u8]) -> Vec<u8> {
         Some(p) if p < s.len() => &s[..p],
         _ => s,
     };
-    let mut o = Vec::with_capacity(spec.width.max(s.len()));
-    if !spec.left && spec.width > s.len() {
-        o.resize(spec.width - s.len(), b' ');
+    pad_text(spec, s, s.len())
+}
+
+fn pad_text(spec: &Spec, s: &[u8], width: usize) -> Vec<u8> {
+    let spaces = spec.width.saturating_sub(width);
+    let mut o = Vec::with_capacity(s.len() + spaces);
+    if !spec.left {
+        o.resize(spaces, b' ');
     }
     o.extend_from_slice(s);
-    if spec.left && spec.width > s.len() {
-        o.resize(spec.width, b' ');
+    if spec.left {
+        o.resize(s.len() + spaces, b' ');
     }
     o
+}
+
+/// Width and precision of wide conversions count characters. The output
+/// buffer and %n still count bytes.
+fn wide_text(spec: &Spec, bytes: &[u8], first: bool) -> Vec<u8> {
+    let max = if first { 1 } else { usize::MAX };
+    let limit = spec.prec.unwrap_or(max).min(max);
+    let text = String::from_utf8_lossy(bytes);
+    let mut end = 0;
+    let mut count = 0;
+    for c in text.chars().take(limit) {
+        end += c.len_utf8();
+        count += 1;
+    }
+    // Bash leaves only the padding for an invalid multibyte sequence.
+    let shown = bytes
+        .get(..end)
+        .filter(|s| std::str::from_utf8(s).is_ok())
+        .unwrap_or_default();
+    pad_text(spec, shown, count)
 }
 
 fn fmt_int(spec: &Spec, conv: u8, v: i128) -> Vec<u8> {
@@ -803,34 +828,38 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
                     spec.prec = Some(p);
                 }
             }
-            // Length modifiers mean nothing here.
+            let mut long = false;
             while fmt.get(i).is_some_and(|c| b"hjlLtz".contains(c)) {
+                long |= fmt[i] == b'l';
                 i += 1;
             }
             let mut time_fmt: Option<&[u8]> = None;
             if fmt.get(i) == Some(&b'(') {
-                let Some(close) = fmt[i..].iter().position(|&c| c == b')') else {
-                    perr(
-                        sh,
-                        buf,
-                        stream,
-                        "printf: `(': missing time format specification",
-                    );
-                    status = 1;
-                    break 'outer;
-                };
-                time_fmt = Some(&fmt[i + 1..i + close]);
-                i += close + 1;
-                if fmt.get(i) != Some(&b'T') {
-                    perr(
-                        sh,
-                        buf,
-                        stream,
-                        "printf: `(': missing time format specification",
-                    );
-                    status = 1;
-                    break 'outer;
+                // Parentheses inside the strftime template can be literal.
+                let start = i + 1;
+                let mut depth = 1;
+                i = start;
+                while depth != 0 && i < fmt.len() {
+                    match fmt[i] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
                 }
+                if fmt.get(i) != Some(&b'T') {
+                    let suffix = fmt.get(i).copied().unwrap_or(0) as char;
+                    perr(
+                        sh,
+                        buf,
+                        stream,
+                        format!("printf: warning: `{suffix}': invalid time format specification"),
+                    );
+                    buf.push(b'%');
+                    i = spec_start + 1;
+                    continue;
+                }
+                time_fmt = Some(&fmt[start..i - 1]);
             }
             let Some(&conv) = fmt.get(i) else {
                 perr(
@@ -847,6 +876,28 @@ fn format_to(sh: &mut Shell, fmt: &[u8], args: &[Vec<u8>], buf: &mut Vec<u8>, st
             };
             i += 1;
             let arg = args.get(ai);
+            if matches!(conv, b'S' | b'C')
+                || (long && matches!(conv, b's' | b'c') && sh.utf8_locale())
+            {
+                ai += 1;
+                let first = matches!(conv, b'C' | b'c');
+                let mut bytes = arg.map_or(&[][..], Vec::as_slice);
+                if first && bytes.is_empty() {
+                    bytes = b"\0";
+                }
+                if !sh.utf8_locale() && !(if first { &bytes[..1] } else { bytes }).is_ascii() {
+                    perr(
+                        sh,
+                        buf,
+                        stream,
+                        "printf: Invalid or incomplete multibyte or wide character",
+                    );
+                    status = 1;
+                    break 'outer;
+                }
+                buf.extend_from_slice(&wide_text(&spec, bytes, first));
+                continue;
+            }
             let formatted = match conv {
                 b's' => {
                     ai += 1;

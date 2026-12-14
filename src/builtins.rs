@@ -1764,14 +1764,7 @@ pub(crate) fn read(sh: &mut Shell, a: &[Vec<u8>]) -> Exec {
     let mut line = Vec::new();
     let mut got_eof = true;
     let mut timed_out = false;
-    let utf8 = nchars.is_some()
-        && [&b"LC_ALL"[..], b"LC_CTYPE", b"LANG"]
-            .iter()
-            .find_map(|n| sh.vars.get(n).filter(|v| !v.is_empty()))
-            .is_some_and(|locale| {
-                locale.windows(5).any(|w| w.eq_ignore_ascii_case(b"UTF-8"))
-                    || locale.windows(4).any(|w| w.eq_ignore_ascii_case(b"UTF8"))
-            });
+    let utf8 = nchars.is_some() && sh.utf8_locale();
     let mut count = 0usize;
     let mut remaining = 0;
     let mut escaped = Vec::new();

@@ -435,7 +435,7 @@ impl Shell {
 
     /// Character operations follow the shell's current locale variables,
     /// including assignments that have not been exported.
-    fn utf8_locale(&self) -> bool {
+    pub(crate) fn utf8_locale(&self) -> bool {
         [&b"LC_ALL"[..], b"LC_CTYPE", b"LANG"]
             .into_iter()
             .find_map(|name| self.vars.get(name).filter(|value| !value.is_empty()))
